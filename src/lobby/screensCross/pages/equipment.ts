@@ -84,7 +84,13 @@ export class EquipmentPage {
     c.menu.tab = this.tab;
     const selected = this.entries.find(e => keyOf(e) === c.menu.selected);
     const stats = selected && this.tab === 'weapon' ? weaponStats(idOf(selected), this.redraw) : null;
-    const signature = JSON.stringify([c.loadouts?.data, c.loadouts?.status, c.loadouts?.busy, c.loadouts?.error, this.editing, this.slot, this.iconsReady, mode, this.tab, this.filter, this.search, level, credits, c.menu.selected, c.menu.busy, c.buy?.busy, c.session?.shop.status, c.session?.shop.error, this.entries.map(e => [keyOf(e), idOf(e), e.kind === 'offer' ? e.option.priceGold : p.isEquipped(e.item)]), p.equipPairs(), stats]);
+    const permanentlyOwned = new Set<number>();
+    if (mode === 'shop') {
+      for (const item of p.state.inventory.values()) {
+        if (item.equip === ItemEquipType.Permanent) permanentlyOwned.add(item.itemId);
+      }
+    }
+    const signature = JSON.stringify([c.loadouts?.data, c.loadouts?.status, c.loadouts?.busy, c.loadouts?.error, this.editing, this.slot, this.iconsReady, mode, this.tab, this.filter, this.search, level, credits, c.menu.selected, c.menu.busy, c.buy?.busy, c.session?.shop.status, c.session?.shop.error, this.entries.map(e => [keyOf(e), idOf(e), e.kind === 'offer' ? [e.option.priceGold, permanentlyOwned.has(idOf(e))] : p.isEquipped(e.item)]), p.equipPairs(), stats]);
     if (signature === this.signature) return;
     this.signature = signature;
     const oldScroll = this.body.querySelector('.eq-list')?.scrollTop ?? 0;
@@ -96,7 +102,7 @@ export class EquipmentPage {
     const activeKey = activeButton?.dataset.equipmentKey;
     const actionFocused = activeButton?.classList.contains('eq-action');
     const activeFilter = activeButton?.classList.contains('eq-btn') ? activeButton.textContent : null;
-    const catalogue = this.catalogue(mode), detail = this.detail(selected, level, credits, stats);
+    const catalogue = this.catalogue(mode, permanentlyOwned), detail = this.detail(selected, level, credits, stats, permanentlyOwned);
     if (loadoutView) {
       this.paintPresets();
       catalogue.classList.add('eq-picker');
@@ -115,7 +121,7 @@ export class EquipmentPage {
     if (focused) { const next = this.body.querySelector('input'); next?.focus(); next?.setSelectionRange(caret, caret); }
   }
 
-  private catalogue(mode: 'inventory' | 'shop'): HTMLElement {
+  private catalogue(mode: 'inventory' | 'shop', permanentlyOwned: ReadonlySet<number>): HTMLElement {
     const panel = element('section', 'eq-panel eq-catalogue'), tools = element('div', 'eq-tools'), tabs = element('div', 'eq-tabs');
     panel.setAttribute('aria-label', mode === 'shop' ? 'Available equipment' : 'Owned equipment');
     const setFilter = (filter: WeaponType | 'all'): void => { this.filter = filter; this.ctx.ctl.menu.selected = null; this.redraw(); };
@@ -139,7 +145,7 @@ export class EquipmentPage {
       row.append(artwork(id, mode === 'inventory' ? 50 : 44, mode === 'inventory' ? 160 : 112));
       const info = element('span'); info.append(element('b', '', itemName(id).name), element('small', '', `${labelOf(id)}${mode === 'shop' ? ` · Level ${requiredLevel(id)}` : ''}`)); row.append(info);
       if (entry.kind === 'offer') {
-        const owned = this.ctx.ctl.player?.items().some(it => it.itemId === id && it.equip === ItemEquipType.Permanent);
+        const owned = permanentlyOwned.has(id);
         row.append(element('span', owned ? 'eq-badge' : 'eq-price', owned ? 'Owned' : `${fmtInt(entry.option.priceGold)} Credits`));
       } else if (this.tab === 'weapon' ? this.ctx.ctl.loadouts?.kit(this.editing)[this.slot] === id : this.ctx.ctl.player?.isEquipped(entry.item)) row.append(element('span', 'eq-badge', this.tab === 'weapon' ? 'Assigned' : 'Equipped'));
       list.append(row);
@@ -220,7 +226,7 @@ export class EquipmentPage {
     panel.append(body); return panel;
   }
 
-  private detail(entry: Entry | undefined, level: number, credits: number, stats: ReturnType<typeof weaponStats>): HTMLElement {
+  private detail(entry: Entry | undefined, level: number, credits: number, stats: ReturnType<typeof weaponStats>, permanentlyOwned: ReadonlySet<number>): HTMLElement {
     const c = this.ctx.ctl, panel = element('section', 'eq-panel eq-detail'); panel.setAttribute('aria-label', 'Equipment details');
     if (!entry) { panel.append(element('div', 'eq-empty', 'Select equipment to see its details.')); return panel; }
     const id = idOf(entry);
@@ -232,7 +238,7 @@ export class EquipmentPage {
         const row = element('div', 'eq-requirement'); row.append(element('span', '', label), element('b', '', `Level ${value}`)); requirements.append(row);
       }
       requirements.append(element('div', 'eq-status', met ? '✓ Level requirement met' : `Locked · Reach Level ${required} to unlock`)); panel.append(requirements);
-      const owned = c.player?.items().some(it => it.itemId === id && it.equip === ItemEquipType.Permanent);
+      const owned = permanentlyOwned.has(id);
       const price = entry.option.priceGold, busy = c.buy?.busy || c.menu.busy;
       panel.append(element('div', 'eq-cost', `${fmtInt(price)} Credits`));
       const buy = button(busy ? 'Buying…' : owned ? 'Owned' : !met ? `Requires Level ${required}` : credits < price ? 'Not enough Credits' : `Buy · ${fmtInt(price)} Credits`, () => this.buy(entry), 'eq-action');

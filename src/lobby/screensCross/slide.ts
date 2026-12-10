@@ -4,7 +4,7 @@
 // state machine of its OnUpdate (0x511250, state at +0x3724) and steps (inventory / shop / profile) with ChangeStep
 // (0x5135d0). Pure, no DOM: the smoke (dev/slide.smoke.ts) runs it as is, app.ts moves the windows.
 // Not the 2017 UISlide (removed with the 2017 lobby drawing): other states, offset = W / H * cos / sin (no ratio lerp toward a
-// per-window "out" place), no WaitLoad, no delay; the durations (0.5 s in, 1/3 s out) match.
+// per-window "out" place), no WaitLoad, no delay. The web port uses shorter timings for navigation.
 
 export type CrossPhase = "servers" | "channels" | "lobby" | "room";
 export type CrossStep = "inventory" | "shop" | "profile";
@@ -46,6 +46,8 @@ export function tableSin(x: number, cos = false): number {
 }
 /** pi / 2 as the float the exe multiplies by (double 0xb6a018 = 1.5707963705062866) */
 const HALF_PI = 1.5707963705062866;
+const SLIDE_IN_SECONDS = 0.15;
+const SLIDE_OUT_SECONDS = 0.1;
 
 /** CGuiNotifyReceiver +0x64: 0 shown, 1 hidden (the ctor 0x6fb350 starts here), 2 sliding in, 3 sliding out */
 export type SlideState = 0 | 1 | 2 | 3;
@@ -76,13 +78,13 @@ export class GuiSlide {
 
   /**
    * OnSliding 0x6fba10 (dt in seconds, view = GetViewWidth / GetViewHeight 0xdb50a0 / 0xdb50a4). False when shown or
-   * hidden (nothing changes). In: t += 2 dt (0.5 s), out: t += 3 dt (double 3.0 at 0xb22bc0: 1/3 s); t is clamped to 1
+   * hidden (nothing changes). The original rates were 2 dt in and 3 dt out. The web timings are 150 ms in and 100 ms out. Progress is clamped to 1
    * and t >= 1 ends the slide in that frame. Offset: shown 0, hidden the whole view, in view * cos(t pi/2) (fast, then
    * braking), out view * sin(t pi/2) (from rest, accelerating).
    */
   update(dt: number, viewW: number, viewH: number): boolean {
     if (this.state === 0 || this.state === 1) return false;
-    this.t = Math.fround(this.state === 2 ? this.t + (dt + dt) : this.t + dt * 3);
+    this.t = Math.fround(this.state === 2 ? this.t + dt / SLIDE_IN_SECONDS : this.t + dt / SLIDE_OUT_SECONDS);
     if (!(1 > this.t)) this.t = 1;
     if (this.t >= 1) this.state = this.state === 2 ? 0 : 1;
     const a = Math.fround(this.t * HALF_PI);
@@ -102,7 +104,7 @@ export class GuiSlide {
  * + PlaySound(0)) -> 2; 2 OnEntrancing 0x7bc800 (OnSliding, done when shown) -> 3; 3 OnEntranceEnd + SetEnable(1)
  * (0x51155e) -> 4; 4 idle until a phase is queued (0x511618) -> 5; 5 SetEnable(0) (0x5116f7) + OnExitStart (0x7bc850:
  * SlideOut + PlaySound(1)) -> 6; 6 OnExiting 0x7bc870 (done when hidden) -> 7; 7 OnExitEnd -> 0.
- * So the old phase leaves (1/3 s) before the new one comes in (0.5 s), and a phase takes no input from its exit start to
+ * So the old phase leaves before the new one comes in, and a phase takes no input from its exit start to
  * its entrance end (disabled). After that the phase's own OnUpdate (CGuiNotifyReceiver 0x6fb500) runs OnSliding every
  * frame, which is what moves it when a step opens or closes.
  */

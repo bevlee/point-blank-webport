@@ -164,6 +164,7 @@ export class LobbyScreenCross {
   /** windows the page logic showed but a hidden slide (state 1) took off: drawn again when that slide starts moving */
   private slideHidden = new Set<HTMLElement>();
   private slideLoop = false;
+  private readonly reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
   private equipmentShown = false;
   private roomInviteOpen = () => {};
   private roomAdvancedOpen = () => {};
@@ -1083,7 +1084,7 @@ export class LobbyScreenCross {
   private applySlides(): void {
     const fx = this.slideFx, target = this.slideTarget(), here = target.step ?? target.phase;
     const equipment = this.ctl.page === "connecting" || target.step === "inventory" || target.step === "shop" || target.phase === "room";
-    if (equipment || this.equipmentShown) {
+    if (equipment || this.equipmentShown || this.reducedMotion.matches) {
       fx.snap(target);
       this.slideShown.clear();
     } else fx.want(target);

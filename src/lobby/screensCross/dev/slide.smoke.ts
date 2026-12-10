@@ -1,6 +1,6 @@
 // Smoke of the Cross phase / step slides (screensCross/slide.ts) at 60 Hz in a 1024x768 view: the timeline of
 // window places (design px = .gui place + offset) and sounds for boot -> server list, server list -> channel list
-// (exit 1/3 s, then entrance 0.5 s), and lobby -> inventory -> lobby (step and phase slide in the same frames).
+// (exit 100 ms, then entrance 150 ms), and lobby -> inventory -> lobby (step and phase slide in the same frames).
 //   npx --no-install tsx src/lobby/screensCross/dev/slide.smoke.ts
 import assert from "node:assert/strict";
 import { CrossStage, GuiSlide, tableSin, type CrossTarget } from "../slide.ts";
@@ -23,16 +23,16 @@ const r = (v: number) => Math.round(v * 10) / 10;
 // table sin / cos: 512 entries per turn, within one step of Math.sin
 for (let t = 0; t <= 1; t += 0.01) assert.ok(Math.abs(tableSin(t * Math.PI / 2) - Math.sin(t * Math.PI / 2)) < 0.013);
 
-// one slide: in 0.5 s, out 1/3 s
+// one slide: in 150 ms, out 100 ms
 const g = new GuiSlide();
 g.slideIn();
 let n = 0;
 while (g.state !== 0) { g.update(DT, W, H); n++; }
-assert.equal(n, 30, "slide in = 30 frames at 60 Hz (t += 2 dt)");
+assert.equal(n, 9, "slide in = 9 frames at 60 Hz");
 g.slideOut();
 n = 0;
 while ((g.state as number) !== 1) { g.update(DT, W, H); n++; }
-assert.equal(n, 20, "slide out = 20 frames at 60 Hz (t += 3 dt)");
+assert.equal(n, 6, "slide out = 6 frames at 60 Hz");
 assert.deepEqual([g.x, g.y], [W, H]);
 
 // boot: the server list enters (ssServerListWin y = 35 + offY)
@@ -56,9 +56,9 @@ run(70, (f) => {
   if (inEnd < 0 && ch.state === 0) inEnd = f;
   return (f - f0) % 4 === 0 ? `f+${f - f0} state=${fx.state} serversY=${r(35 + sv.y)} (${sv.state}) channelsX=${r(522 + ch.x)} (${ch.state})` : null;
 });
-assert.equal(exitEnd - f0, 2 + 20, "exit: 1 frame to see the queue, 1 for OnExitStart, then 20 frames");
+assert.equal(exitEnd - f0, 2 + 6, "exit: 1 frame to see the queue, 1 for OnExitStart, then 6 frames");
 assert.equal(inStart - exitEnd, 3, "entrance starts 3 frames after the exit ends (states 7 -> 0 -> 1 -> SlideIn)");
-assert.equal(inEnd - inStart, 30);
+assert.equal(inEnd - inStart, 9);
 assert.deepEqual(sounds, [`${f0 + 2}:out`, `${inStart}:in`]);
 assert.ok(!fx.input("servers") && fx.input("channels"));
 

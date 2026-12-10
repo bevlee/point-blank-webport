@@ -30,6 +30,8 @@ function artwork(id: number, height: number, width: number): HTMLElement {
 
 export class EquipmentPage {
   private root = element('section', 'pb-equipment');
+  private lobbyPortrait = element('div', 'eq-lobby-portrait');
+  private lobbyCharacterId = -1;
   private body = element('div', 'eq-body');
   private wallet = element('div', 'eq-wallet');
   private identity = element('div', 'eq-player');
@@ -53,12 +55,23 @@ export class EquipmentPage {
     const nav = element('nav', 'eq-nav'); nav.setAttribute('aria-label', 'Equipment navigation');
     this.nav = [button('Loadouts', () => { this.tab = 'weapon'; c.click('main', MAIN_BUTTONS.inventory); }), button('Shop', () => c.click('main', MAIN_BUTTONS.shop)), button('Characters', () => { this.tab = 'chara'; c.click('main', MAIN_BUTTONS.inventory); })];
     nav.append(...this.nav); header.append(nav, this.wallet, this.identity, button('Back', () => c.click('main', MAIN_BUTTONS.back)));
-    this.root.append(header, this.presetBar, this.body); ctx.layer.append(this.root);
-    void loadIconIndex().then(() => { this.iconsReady = true; this.redraw(); });
+    this.root.append(header, this.presetBar, this.body);
+    this.lobbyPortrait.hidden = true;
+    ctx.layer.append(this.lobbyPortrait, this.root);
+    void loadIconIndex().then(() => { this.iconsReady = true; this.lobbyCharacterId = -1; this.redraw(); });
   }
 
   paint(): void {
     const c = this.ctx.ctl, p = c.player, mode = c.page;
+    this.lobbyPortrait.hidden = mode !== 'lobby' || !p;
+    this.lobbyPortrait.inert = !!(c.loading || c.loadingRooms || c.msg || c.create || c.pwdPrompt || c.missionDone);
+    if (!this.lobbyPortrait.hidden && p) {
+      const id = p.teamCharas().red;
+      if (id !== this.lobbyCharacterId) {
+        this.lobbyPortrait.replaceChildren(this.characterCard(id));
+        this.lobbyCharacterId = id;
+      }
+    }
     const visible = (mode === 'inventory' || mode === 'shop') && !!p;
     this.root.hidden = !visible;
     this.root.inert = !!(c.msg || c.menu.busy || c.loading || c.buy || c.missionDone || c.loadouts?.busy);
@@ -83,6 +96,8 @@ export class EquipmentPage {
     if (!this.entries.some(e => keyOf(e) === c.menu.selected)) c.menu.selected = first ? keyOf(first) : null;
     c.menu.tab = this.tab;
     const selected = this.entries.find(e => keyOf(e) === c.menu.selected);
+    const teams = p.teamCharas(), equippedCharacter = c.menu.team === 0 ? teams.red : teams.blue;
+    const characterId = selected && equipSlotOf(idOf(selected)) === EquipSlot.Chara ? idOf(selected) : equippedCharacter;
     const stats = selected && this.tab === 'weapon' ? weaponStats(idOf(selected), this.redraw) : null;
     const permanentlyOwned = new Set<number>();
     if (mode === 'shop') {
@@ -90,7 +105,7 @@ export class EquipmentPage {
         if (item.equip === ItemEquipType.Permanent) permanentlyOwned.add(item.itemId);
       }
     }
-    const signature = JSON.stringify([c.loadouts?.data, c.loadouts?.status, c.loadouts?.busy, c.loadouts?.error, this.editing, this.slot, this.iconsReady, mode, this.tab, this.filter, this.search, level, credits, c.menu.selected, c.menu.busy, c.buy?.busy, c.session?.shop.status, c.session?.shop.error, this.entries.map(e => [keyOf(e), idOf(e), e.kind === 'offer' ? [e.option.priceGold, permanentlyOwned.has(idOf(e))] : p.isEquipped(e.item)]), p.equipPairs(), stats]);
+    const signature = JSON.stringify([c.loadouts?.data, c.loadouts?.status, c.loadouts?.busy, c.loadouts?.error, this.editing, this.slot, this.iconsReady, characterId, teams.red, teams.blue, mode, this.tab, this.filter, this.search, level, credits, c.menu.selected, c.menu.busy, c.buy?.busy, c.session?.shop.status, c.session?.shop.error, this.entries.map(e => [keyOf(e), idOf(e), e.kind === 'offer' ? [e.option.priceGold, permanentlyOwned.has(idOf(e))] : p.isEquipped(e.item)]), p.equipPairs(), stats]);
     if (signature === this.signature) return;
     this.signature = signature;
     const oldScroll = this.body.querySelector('.eq-list')?.scrollTop ?? 0;
@@ -110,9 +125,9 @@ export class EquipmentPage {
       detail.querySelector('.eq-art')?.remove(); detail.querySelector('.eq-kind')?.remove(); detail.querySelector('.eq-permanent')?.remove();
       const action = detail.querySelector('.eq-action'); if (action) detail.append(action);
       catalogue.append(detail);
-      this.body.replaceChildren(this.loadoutSlots(), catalogue);
-    } else this.body.replaceChildren(...(mode === 'inventory' ? [this.loadout(), catalogue, detail] : [catalogue, detail]));
-    this.body.querySelectorAll<HTMLElement>('.eq-art').forEach(box => { const sprite = box.firstElementChild; if (sprite instanceof HTMLElement) paintIcon(sprite, Number(box.dataset.itemId), box.clientWidth, box.clientHeight); });
+      this.body.replaceChildren(this.characterCard(equippedCharacter), this.loadoutSlots(), catalogue);
+    } else this.body.replaceChildren(...(mode === 'inventory' ? [this.loadout(characterId), catalogue, detail] : [catalogue, detail]));
+    this.body.querySelectorAll<HTMLElement>('.eq-art:not(.eq-character-card .eq-art)').forEach(box => { const sprite = box.firstElementChild; if (sprite instanceof HTMLElement) paintIcon(sprite, Number(box.dataset.itemId), box.clientWidth, box.clientHeight); });
     const list = this.body.querySelector('.eq-list'); if (list) list.scrollTop = oldScroll;
     const detailEl = this.body.querySelector('.eq-detail'); if (detailEl) detailEl.scrollTop = detailScroll;
     if (activeKey) this.body.querySelector<HTMLButtonElement>(`[data-equipment-key="${activeKey}"]`)?.focus();
@@ -208,10 +223,33 @@ export class EquipmentPage {
     return panel;
   }
 
-  private loadout(): HTMLElement {
+  private characterCard(id: number): HTMLElement {
+    const card = element('section', 'eq-character-card');
+    card.setAttribute('aria-label', 'Character preview');
+    if (id) card.append(artwork(id, 104, 132));
+    card.append(element('b', '', id ? itemName(id).name : 'No character equipped'));
+    card.append(button('Change character', () => {
+      const c = this.ctx.ctl;
+      this.tab = 'chara';
+      this.filter = 'all';
+      this.search = '';
+      if (c.page !== 'inventory') c.click('main', MAIN_BUTTONS.inventory);
+      if (c.page !== 'inventory') return;
+      const teams = c.player?.teamCharas();
+      const current = c.menu.team === 0 ? teams?.red : teams?.blue;
+      c.menu.selected = c.player?.items().find(item => item.itemId === current)?.objectId ?? null;
+      this.redraw();
+      const selected = this.body.querySelector<HTMLButtonElement>('.eq-row[aria-pressed="true"]');
+      (selected ?? this.body.querySelector<HTMLInputElement>('.eq-search'))?.focus();
+    }));
+    return card;
+  }
+
+  private loadout(characterId: number): HTMLElement {
     const p = this.ctx.ctl.player, panel = element('aside', 'eq-panel'); panel.append(element('div', 'eq-heading', 'Appearance'));
     if (!p) return panel;
     const body = element('div', 'eq-loadout');
+    body.append(this.characterCard(characterId));
     const pairs = p.equipPairs();
     const mounts = this.tab === 'chara'
       ? [{ slot: EquipSlot.Chara, label: 'Red team', id: p.teamCharas().red, team: 0 }, { slot: EquipSlot.Chara, label: 'Blue team', id: p.teamCharas().blue, team: 1 }, { slot: EquipSlot.Head, label: 'Head', id: pairs[EquipSlot.Head].itemId, team: 0 }, { slot: EquipSlot.Face, label: 'Face', id: pairs[EquipSlot.Face].itemId, team: 0 }, { slot: EquipSlot.Beret, label: 'Beret', id: pairs[EquipSlot.Beret].itemId, team: 0 }]

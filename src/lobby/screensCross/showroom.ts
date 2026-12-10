@@ -85,8 +85,13 @@ export class CrossShowroom implements PreviewStage {
   }
 
   /** the look the current step wants (CStageReady +0x376c) */
-  setLook(look: CameraLook): void {
+  setLook(look: CameraLook, immediately = false): void {
     this.look = look;
+    if (immediately && this.cams.length) {
+      const next = MOVE[ENDS_AT[this.anim]][look];
+      if (next >= 0) this.anim = next;
+      this.time = this.cams[this.anim].duration;
+    }
   }
 
   frame(dt: number, camera: THREE.PerspectiveCamera, holder: THREE.Object3D): void {

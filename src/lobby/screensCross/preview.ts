@@ -10,8 +10,8 @@ import type { ItemTab } from "../state/itemInfo.ts";
 import { CrossShowroom, type CameraLook } from "./showroom.ts";
 
 /** CStageReady::ChangeStep 0x5135d0: no step (servers, lobby, room) = Idle (0x513a04), profile = Left (0x513a87);
- * CStepInventory (0x842604) and CStepShop (0x84d697) ask Right */
-const LOOK: Record<Page, CameraLook> = { connecting: 0, lobby: 0, room: 0, inventory: 2, shop: 2, profile: 1, clan: 0 };
+ * CStepShop (0x84d697) asks Right. The web inventory uses the static lobby framing. */
+const LOOK: Record<Page, CameraLook> = { connecting: 0, lobby: 0, room: 0, inventory: 0, shop: 2, profile: 1, clan: 0 };
 
 // Background fetch of the models a shop / inventory grid shows, before the player clicks one: the preview loads the clicked
 // model only on click (showroom.ts / preview3d.ts show), so the first click waited for the download. Each grid paint replaces
@@ -66,6 +66,11 @@ export class CrossPreview {
 
   paint(): void {
     const c = this.ctl;
+    if (c.page === "lobby" || c.page === "inventory") {
+      this.showroom.setLook(0, true);
+      void this.view.show(0, true).catch(() => {});
+      return;
+    }
     this.showroom.setLook(LOOK[c.page]);
     if (c.loading) return; // the character on screen stays until the page has loaded
     // no character before a channel is entered (the server list has no preview3d overlay) [INFERIDO]

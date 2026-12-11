@@ -104,7 +104,6 @@ export class MatchRooms {
   private signature = "";
 
   constructor(private ctl: Lobby2017, private rooms: () => RoomInfo[], private mode: (r: RoomInfo) => string) {
-    this.root.dataset.name = "LobbyMatchRooms";
     this.root.hidden = true;
     const header = node("header", "match-header");
     const loadouts = control("Loadouts", () => ctl.click("main", MAIN_BUTTONS.inventory));

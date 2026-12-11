@@ -28,7 +28,8 @@ export const CROSS_SLIDE_WINDOWS: Record<CrossPhase | CrossStep, { axis: "x" | "
   channels: { axis: "x", names: ["ssServerWin"] },
   // lbCreateWin is under "Lobby" too, but the web also opens it on the room page (room settings): left out, it is a modal
   // that the controller closes before any page change
-  lobby: { axis: "x", names: ["LobbyMatchRooms", "lbInfoWin", "lbUserListWin", "lbRoomWin", "lbSpecialWarWin"] },
+  // MatchRooms owns its visibility through the page state, outside the classic window slide.
+  lobby: { axis: "x", names: ["lbInfoWin", "lbUserListWin", "lbRoomWin", "lbSpecialWarWin"] },
   room: { axis: "x", names: ["rrRoomWin", "rrRecordWin"] },
   inventory: { axis: "y", names: ["ivEquipmentWin", "ivCharacterWin", "ivInvenWin"] },
   shop: { axis: "y", names: ["shopWin"] },

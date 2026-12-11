@@ -90,10 +90,14 @@ function matchLimit(room: RoomInfo): string {
   return "";
 }
 
+const isFull = (room: RoomInfo): boolean => room.players >= room.slots;
+
 export class MatchRooms {
   readonly root = node("section", "pb-match-rooms");
   private list = node("div", "match-list");
   private join: HTMLButtonElement;
+  private showFull = node("input");
+  private joinHint = node("span", "match-join-hint");
   private chat: HTMLButtonElement;
   showChat = false;
   private selectedId: number | null = null;
@@ -107,15 +111,20 @@ export class MatchRooms {
     const create = control("Create room", () => ctl.click("roomlist", "btn04"));
     this.join = control("Join room", () => this.activate());
     header.append(node("h2", "", "Match rooms"), loadouts, create);
+    const filter = node("label", "match-full-filter");
+    this.showFull.type = "checkbox";
+    this.showFull.addEventListener("change", () => this.paint());
+    filter.append(this.showFull, "Show full rooms");
     const footer = node("footer", "match-footer");
+    this.joinHint.setAttribute("role", "status");
     this.chat = control("Chat & players", () => {
       this.showChat = !this.showChat;
       ctl.draw();
       this.chat.focus();
     });
     this.chat.className = "match-chat";
-    footer.append(this.join);
-    this.root.append(header, this.list, footer, this.chat);
+    footer.append(this.joinHint, this.join);
+    this.root.append(header, filter, this.list, footer, this.chat);
     void loadIconIndex().then(() => { this.signature = ""; ctl.draw(); });
   }
 
@@ -126,25 +135,30 @@ export class MatchRooms {
     this.root.classList.toggle("match-chat-open", this.showChat);
     this.chat.textContent = this.showChat ? "Back to match rooms" : "Chat & players";
     this.chat.setAttribute("aria-expanded", String(this.showChat));
-    const rooms = this.rooms();
+    const allRooms = this.rooms();
+    const rooms = this.showFull.checked ? allRooms : allRooms.filter(room => !isFull(room));
     const blocked = !!(c.loading || c.loadingRooms || c.busy || c.create || c.pwdPrompt || c.msg);
     this.root.inert = blocked;
-    if (!rooms.some(room => room.roomId === this.selectedId)) this.selectedId = rooms[0]?.roomId ?? null;
-    this.join.disabled = this.selectedId === null || blocked;
-    const signature = JSON.stringify([rooms, c.loadingRooms]);
+    const selected = rooms.find(room => room.roomId === this.selectedId)
+      ?? rooms.find(room => !isFull(room)) ?? rooms[0];
+    const empty = c.loadingRooms ? "Loading rooms…" : allRooms.length ? "All rooms are full." : "No rooms yet. Create a room to start a match.";
+    const signature = JSON.stringify([rooms, empty]);
     if (signature !== this.signature) {
       const current = document.activeElement instanceof HTMLButtonElement && this.list.contains(document.activeElement)
         ? document.activeElement.dataset.roomId : undefined;
       this.signature = signature;
       this.list.replaceChildren(...(rooms.length ? rooms.map(room => this.row(room))
-        : [node("p", "match-empty", c.loadingRooms ? "Loading rooms…" : "No rooms yet. Create a room to start a match.")]));
+        : [node("p", "match-empty", empty)]));
       if (current !== undefined) this.list.querySelector<HTMLButtonElement>(`[data-room-id="${current}"]`)?.focus({ preventScroll: true });
     }
-    this.select(this.selectedId);
+    this.select(selected);
   }
 
-  private select(id: number | null): void {
-    this.selectedId = id;
+  private select(room: RoomInfo | undefined): void {
+    const id = this.selectedId = room?.roomId ?? null;
+    this.join.disabled = this.root.inert || !room || isFull(room);
+    const hint = !room ? "" : isFull(room) ? "Room is full." : room.state === 7 ? "You may spectate before playing." : "";
+    if (this.joinHint.textContent !== hint) this.joinHint.textContent = hint;
     for (const button of this.list.querySelectorAll("button[data-room-id]")) {
       button.setAttribute("aria-pressed", String(Number(button.getAttribute("data-room-id")) === id));
     }
@@ -152,19 +166,24 @@ export class MatchRooms {
 
   private activate(): void {
     if (this.root.inert || this.ctl.page !== "lobby") return;
-    const index = this.rooms().findIndex(room => room.roomId === this.selectedId);
+    const index = this.rooms().findIndex(room => room.roomId === this.selectedId && !isFull(room));
     if (index >= 0) this.ctl.listActivate("rooms", index);
   }
 
   private row(room: RoomInfo): HTMLButtonElement {
-    const row = control("", () => this.select(room.roomId));
+    const row = control("", () => this.select(room));
     row.className = "match-row";
     row.dataset.roomId = String(room.roomId);
     row.ondblclick = () => this.activate();
     const map = room.flag & STAGE_RANDOM_MAP ? "Random map" : stageName(room.mapId);
-    const state = room.state === 1 ? "Waiting" : room.state === 7 ? "In progress" : "Starting";
+    const state = room.state === 1 ? "open" : room.state === 7 ? "live" : "starting";
+    row.dataset.matchState = state;
+    const status = node("span", "match-state", state === "open" ? "Open" : state === "live" ? "In progress" : "Starting");
+    const title = node("span", "match-room-title");
+    title.append(node("b", "", room.name), status);
+    if (isFull(room)) title.append(node("span", "match-full", "Full"));
     const info = node("span", "match-room-info");
-    info.append(node("b", "", room.name), node("small", "", `${map} · ${this.mode(room)} · ${state}${room.flag & STAGE_PASSWORD ? " · Password" : ""}`));
+    info.append(title, node("small", "", `${map} · ${this.mode(room)}${room.flag & STAGE_PASSWORD ? " · Password" : ""}`));
     row.append(thumbnail(room), info, matchStatus(room), weaponRules(room), node("span", "match-limit", matchLimit(room)));
     return row;
   }

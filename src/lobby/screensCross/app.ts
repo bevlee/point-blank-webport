@@ -28,6 +28,7 @@ import { T } from "../core/strings.ts";
 import { UI_CLICK_SELECT, UI_POPUP_CLOSE, UI_POPUP_OPEN, UI_SCROLL_IN, UI_SCROLL_OUT, playUiSound } from "../../ui/uiClick.ts";
 import { confirmMatchLoadout } from "../equipment/matchLoadout.ts";
 import { enforceRoomWeapons } from "../../game/respawnSelect.ts";
+import { MatchRooms } from "./pages/matchRooms.ts";
 import { CrossPages } from "./pages/index.ts";
 import { nickCss, setIcon } from "./pages/common.ts";
 import { CROSS_SLIDE_WINDOWS, CrossStage, type CrossPhase, type CrossStep, type CrossTarget } from "./slide.ts";
@@ -116,6 +117,7 @@ export class LobbyScreenCross {
   private roomAddPending = false;
   private optionWindow: ClassicOptionWindow | null = null;
   /** inventory / shop / profile pages and the 3D character (pages/) */
+  private matchRooms: MatchRooms | null = null;
   private pages: CrossPages | null = null;
   private bgm: HTMLAudioElement | null = null;
   private bgmName = "";
@@ -334,6 +336,8 @@ export class LobbyScreenCross {
     this.wireRoom();
     this.wireChat("lb");
     this.wireChat("rr");
+    this.matchRooms = new MatchRooms(this.ctl, () => this.rooms(), r => this.listMode(r.rule, r.stage, r.roomType));
+    this.stage.design.insertBefore(this.matchRooms.root, gui.get("MenuBar")?.el ?? null);
     this.pages = new CrossPages(this.stage.design, gui.get("MenuBar")?.el, this.ctl, (k, f) => this.str(k, f), (nick) => void this.addFriend(nick), (nick) => this.inviteFriend(nick), (e, f, items) => this.openContext(e, f.nick, -1, items), { invite: () => this.roomInviteOpen(), advanced: () => this.roomAdvancedOpen() });
     const commBtn = gui.button("mbCommunity", () => { playUiSound(UI_CLICK_SELECT); this.stopCommunityAlarm(); this.pages?.openCommunity(); });
     this.repaints.push(() => { commBtn(); if (this.commFrame) gui.setState("mbCommunity", 3); });
@@ -1012,9 +1016,10 @@ export class LobbyScreenCross {
     const page: Page = c.page;
     const loading = c.loading ?? (c.loadingRooms && page === "lobby" && !c.roomScreen ? T.loadingRooms : null);
     const chrome = c.chrome();
-    for (const w of ["lbUserListWin", "lbRoomWin"]) gui.show(w, page === "lobby");
+    const lobbyChat = page === "lobby" && !!this.matchRooms?.showChat;
+    for (const w of ["lbUserListWin", "lbRoomWin"]) gui.show(w, lobbyChat);
     // 0x836850: no room picked (this+0x698 == -1) -> 0x834450 clears the values and hides lbInfoWin (vf +0x110, 0 at 0x834594)
-    gui.show("lbInfoWin", page === "lobby" && !!this.rooms()[c.roomSel]);
+    gui.show("lbInfoWin", lobbyChat && !!this.rooms()[c.roomSel]);
     gui.show("rrRoomWin", false);
     gui.show("rrRecordWin", page === "room" && !!c.inspect);
     // the owner's windows close when the page leaves the room; the end-of-mission windows take the 2361 the controller holds, in the
@@ -1043,9 +1048,10 @@ export class LobbyScreenCross {
     gui.setText("mbNcCoinValue", chrome.cash.toLocaleString("pt-BR"));
     gui.setText("mbAnnounce", c.log.at(-1) ?? "");
     this.rankIcon("mbRankMark", chrome.nickname ? chrome.rank : null);
-    if (page === "lobby") this.paintLobby();
+    if (lobbyChat) this.paintLobby();
+    this.matchRooms?.paint();
     if (page === "room") this.paintRoom();
-    if (page === "lobby" || page === "room") this.paintChat(page === "lobby" ? "lb" : "rr");
+    if (lobbyChat || page === "room") this.paintChat(lobbyChat ? "lb" : "rr");
     this.paintCreate();
     this.paintPopups(loading);
     this.pages?.paint();

@@ -1,3 +1,4 @@
+import { ROOM_MATCH_SUMMARY_BYTES, ROOM_MATCH_SUMMARY_V1 } from "./roomSummary.ts";
 // Game server flow: CONNECT_ACK -> USER_ENTER (+ pushes up to 3082, collectEnterPushes) -> GET_CHANNELLIST
 // -> SELECT_CHANNEL -> LOBBY_ENTER -> LOBBY_GET_ROOMLIST (paged; server rotates the page on every request, >= 1s apart).
 import { PbConnection, defaultServerUrl, enterTickets, type TcpTarget } from "./connection.ts";
@@ -20,6 +21,8 @@ export interface RoomInfo {
   weaponsFlag: number;
   flag: number;
   leaderAddr: string;
+  match?: { killTime: number; redPlayers: number; bluePlayers: number; redScore: number; blueScore: number };
+
 }
 
 /** PROTOCOL_LOBBY_GET_ROOMINFOADD_ACK (2568): the room's option half, for the lobby's Info panel. */
@@ -103,6 +106,14 @@ export function parseRoomList(r: PacketReader): RoomListPage {
     const nation = r.readC();
     r.skip(1 + 4 + 1 + 1); // 0, namecard id, nick border color, 0
     players.push({ sessionId, clanLogo, clanName, rank, nickColor, nickname, nation });
+  }
+  if (rooms.length && r.remaining >= 4 + rooms.length * ROOM_MATCH_SUMMARY_BYTES && r.readD() === ROOM_MATCH_SUMMARY_V1) {
+    for (const room of rooms) {
+      room.match = {
+        killTime: r.readH(), redPlayers: r.readC(), bluePlayers: r.readC(),
+        redScore: r.readH(), blueScore: r.readH(),
+      };
+    }
   }
   return { totalRooms, roomPage, rooms, totalPlayers, playerPage, players };
 }

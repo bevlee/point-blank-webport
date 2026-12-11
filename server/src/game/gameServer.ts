@@ -3,6 +3,7 @@
 // shop. Rooms/battle live in ./roomHandlers.ts. Wire format identical to the .NET GameClient (tcpSession.ts).
 import net from "node:net";
 import { equipmentPurchaseAllowed } from "../shared/equipmentShop.ts";
+import { ROOM_MATCH_SUMMARY_BYTES, ROOM_MATCH_SUMMARY_V1 } from "../../../src/net/roomSummary.ts";
 import { PacketWriter, type PacketReader } from "../../../src/net/packet.ts";
 import { readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
@@ -18,7 +19,7 @@ import { getIdStatics } from "../shared/items.ts";
 import { pointCashAck, channelListAck, gameServerStateAck, accountKickAck, serverMessageErrorAck, SChannelType, parseEnum, type ChannelEntry, type ServerEntry } from "../auth/packets.ts";
 import { getCharaInfoAck, equipmentDataChara } from "../auth/metaPackets.ts";
 import { ChannelModel, GameServerState, loadChannels, type PlayerSession } from "./channel.ts";
-import { RoomModel, RoomState, SlotState, loadMaps } from "./roomModel.ts";
+import { RoomCondition, RoomModel, RoomState, SlotState, Team, loadMaps } from "./roomModel.ts";
 import * as gp from "./packets.ts";
 import * as rp from "./roomPackets.ts";
 import * as rh from "./roomHandlers.ts";
@@ -247,7 +248,14 @@ function handleGetRoomList(c: GameClient): void {
   const rs = p.lastRoomPage * (p.lastRoomPage === 0 ? 10 : 11), ps = p.lastPlayerPage * (p.lastPlayerPage === 0 ? 8 : 9);
   const rsel = rooms.slice(rs).filter(Boolean).slice(0, 10), psel = wait.slice(ps).slice(0, 8);
   const cat = (l: Uint8Array[]) => { const n = l.reduce((a, b) => a + b.length, 0), o = new Uint8Array(n); let i = 0; for (const b of l) { o.set(b, i); i += b.length; } return o; };
-  c.session.send(gp.roomListAck(rooms.length, wait.length, p.lastRoomPage++, p.lastPlayerPage++, rsel.length, psel.length, cat(rsel.map(roomListEntry)), cat(psel.map(lobbyPlayerEntry))));
+  const summaries = new PacketWriter(4 + rsel.length * ROOM_MATCH_SUMMARY_BYTES).writeD(ROOM_MATCH_SUMMARY_V1);
+  for (const room of rsel) {
+    const rounds = room.roomType === RoomCondition.Bomb;
+    summaries.writeH(room.killTime).writeC(room.getVisiblePlayers(Team.FR)).writeC(room.getVisiblePlayers(Team.CT))
+      .writeH(rounds ? room.frRounds : room.frKills).writeH(rounds ? room.ctRounds : room.ctKills);
+  }
+  c.session.send(gp.roomListAck(rooms.length, wait.length, p.lastRoomPage++, p.lastPlayerPage++, rsel.length, psel.length,
+    cat(rsel.map(roomListEntry)), cat(psel.map(lobbyPlayerEntry)), summaries.toBytes()));
 }
 
 /** PROTOCOL_LOBBY_GET_ROOMINFOADD_REQ (2567): `D roomId`; no answer for a missing room or one without leader (C#) */

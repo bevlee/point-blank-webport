@@ -68,9 +68,9 @@ export const changeEquipAck = () => W(8).writeH(6150).writeD(0).writeH(0).toByte
 export const roomInfoEnterAck = () => W(8).writeH(3673).writeD(0).writeC(68).toBytes();
 export const roomInfoLeaveAck = () => W(8).writeH(3675).writeD(0).toBytes();
 
-export function roomListAck(roomCount: number, waitCount: number, roomPage: number, playerPage: number, nR: number, nP: number, rooms: Uint8Array, players: Uint8Array): Uint8Array {
-  return W(64 + rooms.length + players.length).writeH(2588).writeD(roomCount).writeD(roomPage).writeD(nR).writeB(rooms)
-    .writeD(waitCount).writeD(playerPage).writeD(nP).writeB(players).toBytes();
+export function roomListAck(roomCount: number, waitCount: number, roomPage: number, playerPage: number, nR: number, nP: number, rooms: Uint8Array, players: Uint8Array, summaries: Uint8Array): Uint8Array {
+  return W(64 + rooms.length + players.length + summaries.length).writeH(2588).writeD(roomCount).writeD(roomPage).writeD(nR).writeB(rooms)
+    .writeD(waitCount).writeD(playerPage).writeD(nP).writeB(players).writeB(summaries).toBytes();
 }
 
 /** SyncServerPacket.WriteU for lobby entries: UTF-16LE copied into at most count-2 bytes, zero padded. */

@@ -291,9 +291,9 @@ export class RoomModel {
   }
 
   /** players a normal account may see: GetCountPlayers without the hidden GM observers (room list / room info head count) */
-  getVisiblePlayers(): number {
+  getVisiblePlayers(team: number = Team.ALL): number {
     let n = 0;
-    for (const s of this.slots) if (s.playerId > 0n && !s.stealth) { const a = this.svc.getAccount(s.playerId); if (a && a.slotId !== -1) n++; }
+    for (const s of this.slots) if (s.playerId > 0n && !s.stealth && (team === Team.ALL || s.team === team)) { const a = this.svc.getAccount(s.playerId); if (a && a.slotId !== -1) n++; }
     return n;
   }
 

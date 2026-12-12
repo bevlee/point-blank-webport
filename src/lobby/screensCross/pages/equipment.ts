@@ -3,6 +3,7 @@ import { KIT_SLOTS, parseSavedLoadouts, type KitSlot } from '../../equipment/loa
 import { MAIN_BUTTONS } from '../../core/model.ts';
 import { isEquipment, playerLevel, requiredLevel, weaponType, WEAPON_TYPES, type WeaponType } from '../../equipment/rules.ts';
 import { fmtInt, inventoryData, isUnequippableSlot } from '../../screens/model.ts';
+import { ItemPreview } from '../../screens/preview3d.ts';
 import { loadIconIndex, paintIcon } from '../../screens/icons.ts';
 import { equipSlotOf, tabOf, type ItemTab } from '../../state/itemInfo.ts';
 import { itemName } from '../../state/itemNames.ts';
@@ -31,7 +32,8 @@ function artwork(id: number, height: number, width: number): HTMLElement {
 
 export class EquipmentPage {
   private root = element('section', 'pb-equipment');
-  private lobbyPortrait = element('div', 'eq-lobby-portrait');
+  private lobbyCharacter = element('div', 'eq-lobby-character');
+  private model?: ItemPreview;
   private lobbyCharacterId = -1;
   private body = element('div', 'eq-body');
   private wallet = element('div', 'eq-wallet');
@@ -57,19 +59,23 @@ export class EquipmentPage {
     this.nav = [button('Loadouts', () => { this.tab = 'weapon'; c.click('main', MAIN_BUTTONS.inventory); }), button('Shop', () => c.click('main', MAIN_BUTTONS.shop)), button('Characters', () => { this.tab = 'chara'; c.click('main', MAIN_BUTTONS.inventory); })];
     nav.append(...this.nav); header.append(nav, this.wallet, this.identity, button('Back', () => c.click('main', MAIN_BUTTONS.back)));
     this.root.append(header, this.presetBar, this.body);
-    this.lobbyPortrait.hidden = true;
-    ctx.layer.append(this.lobbyPortrait, this.root);
+    this.lobbyCharacter.hidden = true;
+    ctx.layer.append(this.lobbyCharacter, this.root);
     void loadIconIndex().then(() => { this.iconsReady = true; this.lobbyCharacterId = -1; this.redraw(); });
   }
 
   paint(): void {
     const c = this.ctx.ctl, p = c.player, mode = c.page;
-    this.lobbyPortrait.hidden = mode !== 'lobby' || !p;
-    this.lobbyPortrait.inert = !!(c.loading || c.loadingRooms || c.msg || c.create || c.pwdPrompt || c.missionDone);
-    if (!this.lobbyPortrait.hidden && p) {
+    this.lobbyCharacter.hidden = mode !== 'lobby' || !p;
+    this.lobbyCharacter.inert = !!(c.loading || c.loadingRooms || c.msg || c.create || c.pwdPrompt || c.missionDone);
+    // Move one canvas between cards so changing menus preserves the pose and drag angle.
+    if (this.lobbyCharacter.hidden) this.lobbyCharacterId = -1;
+    if (mode !== 'inventory' && this.lobbyCharacter.hidden) void this.model?.show(0, true);
+    if (!this.lobbyCharacter.hidden && p) {
       const id = p.teamCharas().red;
+      this.showCharacter(id);
       if (id !== this.lobbyCharacterId) {
-        this.lobbyPortrait.replaceChildren(this.characterCard(id));
+        this.lobbyCharacter.replaceChildren(this.characterCard(id));
         this.lobbyCharacterId = id;
       }
     }
@@ -99,6 +105,7 @@ export class EquipmentPage {
     const selected = this.entries.find(e => keyOf(e) === c.menu.selected);
     const teams = p.teamCharas(), equippedCharacter = c.menu.team === 0 ? teams.red : teams.blue;
     const characterId = selected && equipSlotOf(idOf(selected)) === EquipSlot.Chara ? idOf(selected) : equippedCharacter;
+    if (mode === 'inventory') this.showCharacter(characterId);
     const stats = selected && this.tab === 'weapon' ? weaponStats(idOf(selected), this.redraw) : null;
     const permanentlyOwned = new Set<number>();
     if (mode === 'shop') {
@@ -224,10 +231,24 @@ export class EquipmentPage {
     return panel;
   }
 
+  private showCharacter(id: number): void {
+    if (id && !this.model) {
+      this.model = new ItemPreview(132, 284);
+      this.model.el.hidden = true;
+      this.model.el.title = 'Drag to rotate';
+      this.model.el.setAttribute('aria-label', '3D character preview. Drag to rotate.');
+    }
+    void this.model?.show(id, true, this.ctx.ctl.player?.weaponLoadout().primary);
+  }
+
   private characterCard(id: number): HTMLElement {
     const card = element('section', 'eq-character-card');
     card.setAttribute('aria-label', 'Character preview');
-    if (id) card.append(artwork(id, 104, 132));
+    if (id && this.model) {
+      const viewport = element('div', 'eq-character-model');
+      viewport.append(this.model.el, artwork(id, 104, 132));
+      card.append(viewport);
+    }
     card.append(element('b', '', id ? itemName(id).name : 'No character equipped'));
     card.append(button('Change character', () => {
       const c = this.ctx.ctl;

@@ -14,7 +14,7 @@ import * as dao from "../shared/dao.ts";
 import { handleGetUserInfo, handleGetInvenInfo, handleGetOption } from "./meta.ts";
 import { clanMemberInfoAck, refreshAccount } from "../game/socialHandlers.ts";
 import { kickGameSession } from "../game/gameServer.ts";
-import { mintEnterTicket } from "../web/signalTicket.ts";
+import { mintEnterTicket } from "../web/matchTicket.ts";
 import {
   EventError, ChannelType, SChannelType, parseEnum, validateKey, loginAck, pointCashAck, gameServerStateAck,
   channelListAck, userLeaveAck, disconnectionSuccessAck, accountKickAck, serverMessageErrorAck,

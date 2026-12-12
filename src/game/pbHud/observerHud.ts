@@ -7,6 +7,7 @@ import { HELP_BAND, HP_GAUGE, observedNickColor } from "../observer.ts";
 import { idBadgeCell } from "../observerGm.ts";
 import { placeBox, placeText } from "./charaPanel.ts";
 import type { I3Text, RGB } from "./hudText.ts";
+import { viewH, viewW } from "../../ui/viewport.ts";
 
 export interface ObsRow { team: 0 | 1; nick: string; score: number; weapon: string; fill: number; seat?: number }
 export interface ObsHelp { next: string; prev: string; weapon: string; view: string; title: string }
@@ -51,8 +52,8 @@ export class ObserverHud {
     this.help = box(this.extras, "display:none");
   }
 
-  get width(): number { return window.innerWidth; }
-  get height(): number { return window.innerHeight; }
+  get width(): number { return viewW(); }
+  get height(): number { return viewH(); }
 
   /** the four help lines (STBL_IDX_OBSERVER_NEXT / _PREV / _WEAPON "%s %s" with the key / _VIEW) and the HP list title */
   setHelp(t: ObsHelp): void { this.helpText = t; }

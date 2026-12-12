@@ -5,6 +5,7 @@ import type { Caption, Control, SceneJson } from "./format.ts";
 import type { LoadedSheet } from "./assets.ts";
 import { ensureUiFont, FONTS } from "./assets.ts";
 import { INTERACTIVE, buildSkin, wireStates, type SkinHandle } from "./Skin.ts";
+import { pageRect, toPage, viewH, viewW } from "../../ui/viewport.ts";
 
 const CSS = `
 .pbui-stage{position:absolute;inset:0;overflow:hidden;background:#000;user-select:none;-webkit-user-select:none}
@@ -210,7 +211,7 @@ export class Stage {
   }
 
   fit(): void {
-    const W = this.el.clientWidth || window.innerWidth, H = this.el.clientHeight || window.innerHeight;
+    const W = this.el.clientWidth || viewW(), H = this.el.clientHeight || viewH();
     if (this.stretch === "px") {
       this.scale = this.scaleY = 1;
       this.design.style.transform = "none";
@@ -232,8 +233,8 @@ export class Stage {
 
   /** window px -> design px (for popups/tooltips positioned from pointer events) */
   toDesign(clientX: number, clientY: number): { x: number; y: number } {
-    const r = this.design.getBoundingClientRect();
-    return { x: (clientX - r.left) / this.scale, y: (clientY - r.top) / (this.stretch ? this.scaleY : this.scale) };
+    const r = pageRect(this.design.getBoundingClientRect()), p = toPage(clientX, clientY);
+    return { x: (p.x - r.left) / this.scale, y: (p.y - r.top) / (this.stretch ? this.scaleY : this.scale) };
   }
 
   destroy(): void {

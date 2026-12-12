@@ -151,6 +151,8 @@ export interface PropHit {
 }
 
 export interface LoadedMapProps {
+  serverOwned: boolean;
+  propAt(handle:number): MapProp | null;
   group: THREE.Group;
   props: MapProp[];
   debugMeshes: THREE.Mesh[];
@@ -503,11 +505,12 @@ export async function loadMapProps(
     pr.life = 0;
     breakProp(pr);
     api.onBreak?.(pr, remote);
-    if (pr.def.explosion) api.blast(pr.center, pr.def.explosion.range, pr.def.explosion.damage); // chain reaction
+    if (pr.def.explosion && !api.serverOwned) api.blast(pr.center, pr.def.explosion.range, pr.def.explosion.damage); // chain reaction
     return { prop: pr, broke: true };
   };
 
   const api: LoadedMapProps = {
+    serverOwned:false, propAt:handle=>byHandle.get(handle)??null,
     group, props, debugMeshes, onBreak: null, onObjectiveHit: null,
     setObjectiveLife(index, life) {
       const pr = props[index];
@@ -529,6 +532,7 @@ export async function loadMapProps(
       }
     },
     damage(handle, dmg) {
+      if(api.serverOwned)return null;
       const pr = byHandle.get(handle);
       if (pr?.objective) { api.onObjectiveHit?.(pr, dmg); return { prop: pr, broke: false }; } // the life is the server's bar (setObjectiveLife)
       return pr ? hurt(pr, dmg) : null;
@@ -584,6 +588,7 @@ export async function loadMapProps(
       if (pr?.def.breakable) hurt(pr, Infinity, true);
     },
     blast(pos, radius, dmg, slope = 1) {
+      if(api.serverOwned)return;
       for (const pr of props) {
         if (!pr.def.breakable || pr.broken || pr.objective) continue;
         const d = pr.center.distanceTo(pos);

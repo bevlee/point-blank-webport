@@ -374,6 +374,7 @@ export interface WeaponDropInfo {
 }
 
 export interface ActionOut {
+  mission?: { time: number; bomb: number };
   actionState?: { action: number; value: number; weaponFlag: number };
   posRot?: PosRot;
   hp?: number;
@@ -448,6 +449,7 @@ export function encodeUserAction(slot: number, a: ActionOut): Uint8Array {
     flags |= Ev.HpSync;
     body.writeH(a.hp);
   }
+  if (a.mission) { flags |= Ev.MissionData; body.writeT(a.mission.time).writeC(a.mission.bomb); }
   if (a.drop) {
     flags |= Ev.DropWeapon;
     writeDropInfo(body, a.drop);
@@ -550,7 +552,7 @@ function decodeEvents(r: PacketReader, flags: number, a: ActionIn): void {
   if (has(Ev.WeaponRecoil)) r.skip(20 + 1 + 4 + 2);
   if (has(Ev.HpSync)) a.hp = r.readH();
   if (has(Ev.Suicide)) r.skip(r.readC() * (6 + 4 + 2 + 4));
-  if (has(Ev.MissionData)) return; // layout not modelled
+  if (has(Ev.MissionData)) r.skip(5);
   if (has(Ev.DropWeapon)) a.drop = readDropInfo(r);
   if (has(Ev.GetWeaponForClient)) a.pickup = readDropInfo(r);
   if (has(Ev.FireData)) {

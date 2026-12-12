@@ -1,3 +1,7 @@
+import {encodeCombatRequest,type CombatAction,type CombatState,type CombatEvent} from "./combat.ts";
+import type { PropState } from "./propState.ts";
+import type { MovementState } from "./movement";
+import { PB_CAPSULE } from "../gameplay/pbConfig.ts";
 // NetAdapter (src/game/netAdapter.ts) on top of the PB Match UDP link (matchUdpLink.ts).
 //
 // Mapping PlayerState <-> PB action events (Server.Match relays them after re-encoding, see
@@ -41,17 +45,14 @@
 //                    on the victim, who already knows. Local alive-again -> BATTLE_RESPAWN_REQ.
 // Remote states are buffered and exposed interpolated (INTERP_DELAY_MS behind) via onRemoteState,
 // fired from an internal 60 Hz ticker, so game code can just set actor transforms.
-// Transport: the match is hosted in the room leader's tab; the datagrams are the
-// Server.Match ones.
-import type { DroppedSyncEvent, HitEvent, KillEvent, NetAdapter, PlayerState, RadioEvent, ServerHpEvent, ThrowEvent, Vec3, WeaponDropEvent } from "../game/netAdapter";
+// Transport: every player connects to the server match over WebSocket.
+import type { DroppedSyncEvent, HitEvent, KillEvent, NetAdapter, PlayerState, RadioEvent, ServerHpEvent, ThrowEvent, Vec3, WeaponDropEvent } from "../game/netAdapter.ts";
 import { PB_DROP, dropFlags, parseDropFlags } from "../gameplay/pbDrop.ts";
-import type { HitZone, Team } from "../game/types";
+import type { HitZone, Team } from "../game/types.ts";
 import { MatchLink, type MatchSession } from "./matchUdpLink.ts";
-import { ServerMatchTransport } from "./serverMatch.ts";
+import { connectMatch } from "./connectMatch.ts";
 import { Ev, GrenadeState, type ActionIn, type ActionOut, type WeaponDropInfo } from "./matchUdp.ts";
 import type { RoomClient } from "./roomClient.ts";
-import type { P2PHandle, P2POptions } from "../p2p/session.ts";
-import type { HandoffEnvelope } from "../p2p/handoff.ts";
 import { itemName } from "../lobby/state/itemNames.ts";
 import { botNameOfSlot } from "../game/botNames.ts";
 import { jsonOnce } from "../jsonOnce.ts";
@@ -129,8 +130,6 @@ export interface BattleNetOptions {
   interpDelayMs?: number; // default 100
   /** TCP room session: enables kill reporting (DEATH_REQ/ACK) and auto RESPAWN_REQ. */
   room?: RoomClient;
-  /** P2P extras (tests: RTCPeerConnection implementation, Worker factory, leader flag, match data) */
-  p2p?: Partial<P2POptions>;
 }
 
 const POSTURE_MASK = 0x0003;
@@ -152,14 +151,9 @@ const FLAG_AIRBORNE = 0x0100; // web extension (slots only use bits 2-4): the se
 const FLAG_SILENCER = 0x0200;
 const FLAG_MOVING = 0x4000;
 const FLAG_RUNNING = 0x8000;
-/** web extension (slots only use bits 2-4): this record is an AI slot simulated by the match host. Every peer learns "this slot is
- *  a bot" from it (no registry on the wire): kills involving a bot come from the dead-state mark, not from Server.Game's DEATH_ACK. */
+/** Server-owned AI seat marker. */
 const FLAG_BOT = 0x0020;
-/** kill mark (ActionState.value & 0x7f) of a death with no killer slot (fall, world): killer slot 126 can never be a player */
-const MARK_NO_KILLER = 0x7f;
-/** AI records per datagram (the core relays <= 18 records a datagram; also keeps one under any WebRTC message limit) */
-const BOT_RECORDS_PER_DATAGRAM = 6;
-/** an AI slot silent this long is gone (the host died and nobody adopted the bots yet / they were released) */
+/** Remove a bot actor when the server stops publishing its seat. */
 const BOT_SILENT_MS = 8000;
 /** ObjectType.User: the match core applies the damage (server-hosted match) */
 const OBJECT_USER = 1;
@@ -183,7 +177,7 @@ export const decodeHitPart = (part: number): { zone: HitZone; helmetBlocked: boo
   ({ zone: PART_ZONE(part & PART_ZONE_MASK), helmetBlocked: (part & PART_HELMET_BIT) !== 0 });
 
 /** PlayerState -> the events every state packet carries (ActionState + PosRotation + HpSync); `mark` = the dead-state kill marker */
-function packState(s: PlayerState, mark: number, bot: boolean): ActionOut {
+function packState(s: PlayerState, mark: number): ActionOut {
   const speed = Math.hypot(s.vel[0], s.vel[2]);
   const moving = s.moving ?? speed > 0.15;
   const running = s.running ?? speed > 3.5;
@@ -192,7 +186,6 @@ function packState(s: PlayerState, mark: number, bot: boolean): ActionOut {
   const action =
     (s.crouch ? POSTURE_CROUCH : 0) |
     ((wslot & 7) << WEAPON_SLOT_SHIFT) |
-    (bot ? FLAG_BOT : 0) |
     (s.silencer ? FLAG_SILENCER : 0) |
     (s.airborne ? FLAG_AIRBORNE : 0) |
     ((torso & TORSO_MASK) << TORSO_SHIFT) |
@@ -204,6 +197,8 @@ function packState(s: PlayerState, mark: number, bot: boolean): ActionOut {
     actionState: { action, value, weaponFlag: s.alive ? wslot << 4 : 0 },
     posRot: { x: s.pos[0], y: s.pos[1], z: s.pos[2], yaw: s.yaw, pitch: s.pitch, area: 0 },
     hp: Math.max(0, Math.round(s.alive ? s.hp : 0)),
+    // BombFlag Start 1 / Defuse 4, site area in the high nibble (matchCore MissionData)
+    ...(s.alive && s.mission ? { mission: { time: s.mission.id, bomb: ((s.mission.site & 15) << 4) | (s.mission.defuse ? 4 : 1) } } : {}),
   };
 }
 
@@ -214,7 +209,7 @@ function toHitInfos(hits: HitEvent[], inHand: number, serverApplies: (victimSlot
     const victimSlot = idSlot(h.victimId);
     const server = victimSlot >= 0 && h.dealt !== undefined && serverApplies(victimSlot);
     return {
-      start: h.point, end: h.point,
+      start: h.origin ?? h.point, end: h.point,
       victimSlot,
       damage: server ? Math.max(0, Math.min(2047, Math.round(h.dealt!))) : Math.max(1, Math.min(2047, Math.round(h.baseDamage * (h.falloff || 1)))),
       part: encodeHitPart(h.zone, !!h.helmetBlocked),
@@ -245,10 +240,8 @@ export class PbBattleNet implements NetAdapter {
   private pendingDrops: WeaponDropEvent[] = [];
   private pendingPickups: WeaponDropEvent[] = [];
   private pendingRadio: RadioEvent[] = [];
-  private pendingPropBreaks: number[] = [];
   /** Destroy: a hit on an enemy objective (server MapStructure object id, damage); rides a HitData of ObjectType.Object */
-  private pendingObjectiveHits: { objectId: number; damage: number; point: Vec3 }[] = [];
-  private propBreakCbs = new Set<(index: number) => void>();
+  private pendingObjectiveHits: { objectId: number; damage: number; point: Vec3; origin?: Vec3 }[] = [];
   private pendingThrows: ThrowEvent[] = [];
   /** latest position per own drop index (coalesced between two sends) */
   private pendingDropped = new Map<number, DroppedSyncEvent>();
@@ -266,9 +259,7 @@ export class PbBattleNet implements NetAdapter {
   readonly dropMaxIndex = PB_DROP.serverMaxIndex;
   private lastSend = 0;
   private lastWeapon = "";
-  /** victim slot -> weaponId of our last hit on it (the kill feed icon of the kill that follows) */
-  private lastHitWeapon = new Map<number, number>();
-  private lastWeaponId = -1;
+    private lastWeaponId = -1;
   private lastWeaponAt = 0;
   private ticker: ReturnType<typeof setInterval> | null = null;
   private sendIntervalMs: number;
@@ -280,48 +271,22 @@ export class PbBattleNet implements NetAdapter {
   private wasAlive = true;
   private lastState: PlayerState | null = null;
   private deathHold: { until: number; pos: Vec3 } | null = null;
-  private reportedVictims = new Set<number>();
   /** 18 equip pairs for BATTLE_RESPAWN_REQ (weapons from the respawn weapon change); null = legacy zero body. */
   private respawnEquip: { itemId: number; objectId: number }[] | null = null;
   /** equipped character per slot from RESPAWN 5138 (PlayerState.chara) */
   private charas = new Map<number, number>();
   private equipAskAt = 0;
-  private readonly p2pOpts: Partial<P2POptions>;
-  /** the leader's host (Worker + WebRTC) or the guest's link */
-  p2p: P2PHandle | null = null;
-  /** room leader slot the P2P link was opened to (the host); a link that dies while it is still the leader is a stall */
-  private hostSlot = -1;
   private readonly serverHpCbs = new Set<(e: ServerHpEvent) => void>();
-  private failingOver = false;
+  private reconnecting = false;
   private disposed = false;
   private readonly lifetime = new AbortController();
 
-  // ---- AI slots (AI rooms): the bots live in ONE client, the P2P match host, and travel as ordinary slot records
-  /** AI slots this client simulates (it is the match host) */
-  private ownBots = new Set<number>();
-  /** every AI slot known: ours + the ones whose records carry FLAG_BOT */
+  /** Bot records originate in the server simulation. */
   private botSlots = new Set<number>();
-  /** hits of our bots waiting for their next record (the record slot is the attacker) */
-  private botHits = new Map<number, HitEvent[]>();
-  /** objective hits of our bots (Destroy), the same records as botHits */
-  private botObjHits = new Map<number, { objectId: number; damage: number; point: Vec3 }[]>();
-  /** killer of our dead bots: the mark their dead-state records carry */
-  private botDeath = new Map<number, { killer: number; headshot: boolean }>();
-  private botWeaponAt = new Map<number, { id: number; at: number }>();
-  private botLastSend = 0;
-  private botDirty = false;
-  /** last state per AI slot (sent by us / received): what a new host starts its bots from */
-  private botSnap = new Map<number, PlayerState>();
-  /** AI deaths already turned into a kill (cleared when the slot is alive again) */
   private reportedBots = new Set<number>();
-  /** last hit per victim slot (any attacker): the weapon of the kill an AI mark announces */
   private lastHitBy = new Map<number, { by: number; weaponId: number }>();
-  private botHostCbs = new Set<(host: boolean) => void>();
-  private botYieldCbs = new Set<(id: string) => void>();
-  private wasBotHost = false;
 
   constructor(opts: BattleNetOptions) {
-    this.p2pOpts = opts.p2p ?? {};
     this.link = new MatchLink(opts.session, opts.serverUrl);
     this.localId = slotId(opts.session.slot);
     // the first kill of the match must already find the weapon's name (the fetch used to start on that kill)
@@ -365,193 +330,66 @@ export class PbBattleNet implements NetAdapter {
 
   /** Registers on Server.Match (opcode 65 -> 66) and starts the interpolation ticker. */
   async connect(): Promise<void> {
-    if (this.serverMatch) {
-      const t = await ServerMatchTransport.connect(this.link.serverUrl, this.link.session, { signal: this.lifetime.signal });
-      if (this.disposed) { t.close(); throw new Error("match start cancelled"); }
-      this.link.transport = () => t;
-      this.hostSlot = this.room?.leaderSlot ?? -1;
-      const prevClose = this.link.onClose;
-      this.link.onClose = (why) => { prevClose?.(why); this.onLinkClosed(why); };
-      await this.link.open();
-      this.wasBotHost = this.isBotHost;
-      this.ticker = setInterval(() => this.tick(), 1000 / 60);
-      return;
-    }
-    const { openP2P } = await import("../p2p/session.ts"); // its own chunk, loaded when a battle starts
-    this.p2p = await openP2P({
-      session: this.link.session, serverUrl: this.link.serverUrl, room: this.room,
-      bridge: { reportKill: (v, w, hs, kp, vp) => this.reportKillOnce(v, w, hs, kp, vp) },
-      ...this.p2pOpts,
-      signal: this.lifetime.signal,
-    });
-    if (this.disposed) { this.p2p.stop(); throw new Error("match start cancelled"); }
-    const t = this.p2p.transport;
+    const t = await connectMatch(this.link.serverUrl, this.link.session, { signal: this.lifetime.signal });
+    if (this.disposed) { t.close(); throw new Error("match start cancelled"); }
     this.link.transport = () => t;
-    this.hostSlot = this.room?.leaderSlot ?? -1;
     const prevClose = this.link.onClose;
     this.link.onClose = (why) => { prevClose?.(why); this.onLinkClosed(why); };
+    this.link.onVisibility = s=>{
+      if(s.revision<=this.visibilityRevision)return;this.visibilityRevision=s.revision;
+      const old=this.visibilityMask;this.visibilityMask=s.mask;
+      for(let i=0;i<18;i++)if((old^s.mask)&(1<<i)){if(!(s.mask&(1<<i))){this.buffers.delete(i);this.movementStates.delete(i);}for(const cb of this.visibilityCbs)cb(slotId(i),!!(s.mask&(1<<i)));}
+    };
+    this.link.onCombat = s=>{
+      const old=this.combatState;if(old&&(s.generation<old.generation||s.generation===old.generation&&s.revision<=old.revision))return;
+      if(old?.generation!==s.generation){this.combatPending=[];this.combatSeq=s.ack;}
+      this.combatPending=this.combatPending.filter(p=>p.seq>s.ack);this.combatSeq=Math.max(this.combatSeq,s.ack);this.combatState=s;
+      for(const cb of this.combatCbs)cb(this.projectCombat(s));
+    };
+    this.link.onCombatEvent = e=>{for(const cb of this.combatEventCbs)cb(e);};
+    this.link.onProps = s => {
+      const old=this.propState;if(old&&(s.round<old.round||s.round===old.round&&s.revision<=old.revision))return;
+      this.propState=s;for(const cb of this.propStateCbs)cb(s);
+    };
+    this.link.onMovement = s => {
+      if(s.slot!==this.link.session.slot&&!(this.visibilityMask&(1<<s.slot)))return;
+      const previous = this.movementStates.get(s.slot);
+      if (previous && (s.generation < previous.generation || s.generation === previous.generation && s.tick <= previous.tick)) return;
+      this.movementStates.set(s.slot, s);
+      if (s.slot === this.link.session.slot) { for (const cb of this.movementCbs) cb(s); }
+      else {
+        const flags = s.state[6], crouch = !!(flags & 2), moving = Math.hypot(s.state[3], s.state[5]) > .1;
+        const previousAction = this.movementActions.get(s.slot);
+        const action = (previousAction?.action ?? 0) & ~(POSTURE_MASK | FLAG_MOVING | FLAG_AIRBORNE | FLAG_RUNNING);
+        this.onActions([{ slot: s.slot, flags: Ev.PosRotation | Ev.ActionState, actionState: { action: action | (crouch ? POSTURE_CROUCH : 0) | (moving ? FLAG_MOVING : 0) | (!(flags & 1) ? FLAG_AIRBORNE : 0) | (!(flags & 4) ? FLAG_RUNNING : 0), value: previousAction?.value ?? 0, weaponFlag: previousAction?.weaponFlag ?? 0 }, posRot: { x: s.state[0], y: s.state[1] - (crouch ? PB_CAPSULE.halfHeightCrouch : PB_CAPSULE.halfHeightStand) - PB_CAPSULE.radius, z: s.state[2], yaw: s.yaw, pitch: s.pitch, area: 0 } }]);
+      }
+    };
     await this.link.open();
-    this.wasBotHost = this.isBotHost; // the game reads isBotHost when it starts; only a later change is announced
     this.ticker = setInterval(() => this.tick(), 1000 / 60);
   }
 
-  // ------------------------------------------------------------------ AI slots
-
-  /** The match host runs the room's AI (the leader's tab, or whoever took over); guests only render it. */
-  get isBotHost(): boolean {
-    // server-hosted match: the room leader's client still runs the AI seats (its link may carry their records)
-    if (this.serverMatch) return !!this.room && this.room.leaderSlot === this.link.session.slot;
-    return !!this.p2p?.host;
-  }
-
   /** the match runs on the server (/match): it owns players' HP and kills */
-  get serverMatch(): boolean { return this.link.session.matchMode === "server"; }
-  get serverAuthoritative(): boolean { return this.serverMatch; }
+  readonly serverAuthoritative = true;
   onServerHp(cb: (e: ServerHpEvent) => void): () => void { this.serverHpCbs.add(cb); return () => this.serverHpCbs.delete(cb); }
 
-  onBotHost(cb: (host: boolean) => void): () => void { this.botHostCbs.add(cb); return () => this.botHostCbs.delete(cb); }
 
-  /** A seat of ours (a bot) was taken by a player: the game drops that bot. */
-  onBotYield(cb: (id: string) => void): () => void { this.botYieldCbs.add(cb); return () => this.botYieldCbs.delete(cb); }
-
-  /** The server seats a player on a slot a bot holds (a bot never leaves a room slot empty, the server does not know it: a player
-   *  who joins or comes back later takes the lowest empty seat, which can be one of the bots'). The room slot list is the truth:
-   *  the player wins, the bot goes, or the player would sit behind a bot of the same id for the match host (invisible, unhittable). */
-  private yieldBotSeats(): void {
-    for (const slot of this.ownBots) {
-      const seat = this.room?.slots[slot];
-      if (!seat?.nick || seat.state < SLOT_LOAD) continue;
-      this.ownBots.delete(slot);
-      this.botSlots.delete(slot);
-      for (const m of [this.botSnap, this.botHits, this.botObjHits, this.botDeath, this.botWeaponAt, this.buffers, this.lastSeen]) m.delete(slot);
-      this.reportedBots.delete(slot);
-      console.warn(`[bots] slot ${slot} is taken by ${seat.nick}: the bot leaves`);
-      for (const cb of this.botYieldCbs) cb(slotId(slot));
-    }
-  }
-
-  private notifyBotHost(): void {
-    const host = this.isBotHost;
-    if (host === this.wasBotHost) return;
-    this.wasBotHost = host;
-    if (!host) this.releaseBots();
-    for (const cb of this.botHostCbs) cb(host);
-  }
-
-  /** Free slots for bots of these teams (slot parity = team, the same rule every peer reads a roster team by): top-down from 15, so
-   *  a player joining later still finds a low seat; 16 / 17 stay clear (the observer seats). Fewer slots than asked when none is left. */
-  allocBotSlots(teams: Team[]): number[] {
-    const taken = new Set<number>([this.link.session.slot, ...this.roster.keys(), ...this.botSlots]);
-    this.room?.slots.forEach((s, i) => { if (s?.nick) taken.add(i); });
-    const out: number[] = [];
-    for (const team of teams) {
-      let slot = -1;
-      for (let k = 15; k >= 0; k--) if (k % 2 === team && !taken.has(k)) { slot = k; break; }
-      if (slot < 0) continue; // this team's seats are full; the other team may still have one
-      taken.add(slot);
-      out.push(slot);
-    }
-    this.claimBots(out);
-    return out;
-  }
-
-  /** These AI slots are simulated here from now on (first allocation, or the host change adopting the old host's bots). */
-  claimBots(slots: number[]): void {
-    for (const slot of slots) {
-      this.ownBots.add(slot);
-      this.botSlots.add(slot);
-      this.buffers.delete(slot); // no more interpolated states of a remote copy
-      this.lastSeen.delete(slot);
-    }
-  }
-
-  /** The host role is gone: the bots here stop (their next states come from the new host). */
-  releaseBots(): void {
-    this.ownBots.clear();
-    this.botHits.clear();
-    this.botObjHits.clear();
-    this.botDeath.clear();
-  }
-
-  /** Last known state of every AI slot (own or received), for a new host to start its bots from. */
-  botSnapshot(): PlayerState[] {
-    return [...this.botSnap.values()];
-  }
-
-  botSendDue(): boolean {
-    return this.ownBots.size > 0 && (this.botDirty || Date.now() - this.botLastSend >= this.sendIntervalMs);
-  }
-
-  /** One record per bot (same ActionState / PosRotation / HpSync / WeaponSync / HitData as a player), batched per datagram. */
-  sendBotStates(states: PlayerState[]): void {
-    const now = Date.now();
-    this.botLastSend = now;
-    this.botDirty = false;
-    const recs: { slot: number; a: ActionOut }[] = [];
-    for (const s of states) {
-      const slot = idSlot(s.id);
-      if (slot < 0 || !this.ownBots.has(slot)) continue;
-      let mark = 0;
-      if (s.alive) this.botDeath.delete(slot);
-      else {
-        const d = this.botDeath.get(slot);
-        if (d) mark = ((d.killer + 1) & 0x7f) | (d.headshot ? 0x80 : 0);
-      }
-      const a = packState(s, mark, true);
-      const weaponId = s.weaponId ?? WEAPON_IDS[s.weapon] ?? 0;
-      const last = this.botWeaponAt.get(slot);
-      if (weaponId && (!last || last.id !== weaponId || now - last.at >= WEAPON_RESEND_MS)) {
-        this.botWeaponAt.set(slot, { id: weaponId, at: now });
-        a.weapon = { weaponId };
-      }
-      const hits = this.botHits.get(slot);
-      if (hits?.length) {
-        a.hits = toHitInfos(hits.splice(0), weaponId);
-        for (const h of a.hits) this.lastHitBy.set(h.victimSlot, { by: slot, weaponId: h.weaponId });
-      }
-      const objs = this.botObjHits.get(slot);
-      if (objs?.length) {
-        a.hits = [...(a.hits ?? []), ...objs.splice(0, 16).map((h) => ({
-          start: h.point, end: h.point, victimSlot: h.objectId, damage: h.damage, part: 1, objectType: OBJECT_OBJECT, weaponId,
-        }))];
-      }
-      this.botSnap.set(slot, { ...s, bot: true });
-      recs.push({ slot, a });
-    }
-    for (let i = 0; i < recs.length; i += BOT_RECORDS_PER_DATAGRAM) this.link.sendRecords(recs.slice(i, i + BOT_RECORDS_PER_DATAGRAM));
-  }
-
-  /** A bot of ours died: its dead-state records carry the killer (and the headshot bit) like a player's death mark, and every
-   *  peer turns that into the kill (no DEATH_REQ: Server.Game only takes the killer's own report and knows no AI slot). */
-  sendBotKill(e: KillEvent): void {
-    const victim = idSlot(e.victimId);
-    if (!this.ownBots.has(victim)) return;
-    const killer = e.killerId ? idSlot(e.killerId) : -1;
-    this.botDeath.set(victim, { killer: killer >= 0 ? killer : MARK_NO_KILLER - 1, headshot: e.headshot });
-    this.botDirty = true;
-  }
-
-  /** The P2P link died with the battle still running (host tab frozen / closed / crashed): "troca de host". The server
-   * hands the room to a new leader when the old one drops; that leader hosts a fresh match core (last RESPAWN_ACK of
-   * every slot replayed, src/host/bridge.ts replay), the others reconnect to it and register again. Lost with the old
-   * core: current hp / dead flags (everyone comes back at full life until the next respawn). */
+  /** A dropped server link reconnects without moving the match simulation. */
   private onLinkClosed(why: string): void {
-    if (this.disposed || this.failingOver || !this.room || why.startsWith("1001")) return; // 1001 = match over
-    if (this.serverMatch) { this.startReconnect(why); return; }
-    this.startFailover(why, false);
+    if (this.disposed || this.reconnecting || !this.room || why.startsWith("1001")) return; // 1001 = match over
+    this.startReconnect(why);
   }
 
   /** Server-hosted match: the server is the host, so a dropped link is only ours. Link again with the same ticket; the server
    *  re-arms the slot from its last RESPAWN (serverMatch.ts attach). 4003 (kicked) / 4004 (left the battle) end it for good. */
   private startReconnect(why: string): void {
     if (/^400[345] /.test(why)) { console.warn(`[match] link closed for good: ${why}`); return; }
-    this.failingOver = true;
+    this.reconnecting = true;this.combatPending=[];this.combatState=null;
     console.warn(`[match] link to the server lost (${why}); reconnecting`);
     const deadline = Date.now() + 60000;
     const attempt = async (): Promise<void> => {
       while (!this.disposed && Date.now() < deadline) {
         try {
-          const t = await ServerMatchTransport.connect(this.link.serverUrl, this.link.session, { signal: this.lifetime.signal });
+          const t = await connectMatch(this.link.serverUrl, this.link.session, { signal: this.lifetime.signal });
           if (this.disposed) { t.close(); return; }
           await this.link.reopen(() => t);
           console.warn("[match] back on the server match");
@@ -563,82 +401,7 @@ export class PbBattleNet implements NetAdapter {
         }
       }
     };
-    attempt().finally(() => { this.failingOver = false; });
-  }
-
-  /** The room's leader changed while the link to the host is still up (a vote,: SLOTINFO 3595
-   * / 5149 moved `leaderSlot`): the same takeover as a dropped link, but the old host is alive. RoomClient has a single
-   * `onChange` that the lobby owns, so this polls `leaderSlot` from the 60 Hz ticker instead of hooking it. */
-  private watchLeader(): void {
-    const room = this.room;
-    if (!room || this.disposed || this.failingOver || this.hostSlot < 0) return;
-    const now = room.leaderSlot;
-    if (now < 0 || now >= 18 || now === this.hostSlot) return;
-    // server-hosted match: nothing moves but the AI seats, which follow the new leader
-    if (this.serverMatch) { this.hostSlot = now; this.notifyBotHost(); return; }
-    this.startFailover(`room leader moved from slot ${this.hostSlot} to ${now}`, true);
-  }
-
-  private startFailover(why: string, voluntary: boolean): void {
-    if (this.failingOver) return; // one takeover at a time: the link closing after a leader change lands here
-    this.failingOver = true;
-    this.failover(why, voluntary).catch((e: unknown) => console.warn("[p2p] host change failed:", e)).finally(() => { this.failingOver = false; });
-  }
-
-  /** `voluntary`: the leader changed with the old host alive (leaderSlot trigger), so it can hand its match core over
-   *. Without a snapshot (old
-   * host dead or frozen, ~2 s) or on any failure it is the plain takeover below. */
-  private async failover(why: string, voluntary = false): Promise<void> {
-    const room = this.room!;
-    const lost = this.hostSlot;
-    const me = this.link.session.slot;
-    const wait = (ms: number) => new Promise<void>((r) => setTimeout(r, ms));
-    const deadline = Date.now() + 180000;
-    console.warn(voluntary ? `[p2p] ${why}; taking over` : `[p2p] link to host slot ${lost} lost (${why}); waiting for the new leader`);
-    let restore: HandoffEnvelope | null = null;
-    if (voluntary) {
-      const next = room.leaderSlot;
-      if (this.p2p?.host && next !== me && next >= 0 && next < 18 && room.slots[next]?.nick) {
-        // old host: give the new leader the core, then become its guest
-        try { await this.p2p.host.handoff(next); } catch (e) { console.warn("[p2p] handoff failed, the new leader starts a fresh core:", (e as Error).message); }
-      } else if (next === me && !this.p2p?.host) {
-        // new leader: the snapshot comes before the host role opens on /signal (the old host's socket holds it until then)
-        const { awaitHandoff } = await import("../p2p/session.ts");
-        restore = await awaitHandoff({ serverUrl: this.link.serverUrl, session: this.link.session, log: this.p2pOpts.log });
-      }
-    }
-    this.p2p?.stop();
-    this.p2p = null;
-    this.notifyBotHost(); // the old host stops simulating the bots now; the new host's states take over
-    // the leader may be alive and only this link blipped (then it is the same host and we just reconnect); give the server a
-    // moment to hand the room over when the host is gone
-    for (let t = 0; !this.disposed && room.leaderSlot === lost && t < 2500; t += 250) await wait(250);
-    while (!this.disposed && Date.now() < deadline) {
-      const leader = room.leaderSlot === this.link.session.slot;
-      try {
-        const { openP2P } = await import("../p2p/session.ts");
-        const h = await openP2P({
-          session: this.link.session, serverUrl: this.link.serverUrl, room, leader,
-          bridge: { reportKill: (v, w, hs, kp, vp) => this.reportKillOnce(v, w, hs, kp, vp) },
-          hostWaitMs: 4000, // short: re-read room.leaderSlot often (the server may elect the next leader meanwhile)
-          ...(leader && restore ? { restore } : {}),
-          ...this.p2pOpts,
-        });
-        if (this.disposed) { h.stop(); return; }
-        this.p2p = h;
-        await this.link.reopen(() => h.transport);
-        h.host?.bridge?.replay(); // slots restored from a handoff are skipped: the core already has their state
-        this.hostSlot = room.leaderSlot;
-        this.notifyBotHost(); // taking over: the game adopts the bots from botSnapshot()
-        console.warn(`[p2p] back on the match: ${leader ? "hosting" : `guest of slot ${this.hostSlot}`}`);
-        return;
-      } catch (e) {
-        console.warn("[p2p] reconnect attempt failed:", (e as Error).message);
-        this.p2p?.stop();
-        this.p2p = null;
-        await wait(1000);
-      }
-    }
+    attempt().finally(() => { this.reconnecting = false; });
   }
 
   /** Roster entry; a player who joined after the battle began is not in the start roster: read the live room slot. */
@@ -663,6 +426,39 @@ export class PbBattleNet implements NetAdapter {
     this.link.respawn = n & 0xff;
   }
 
+  private visibilityMask=(1<<18)-1;private visibilityRevision=0;
+  private visibilityCbs=new Set<(id:string,visible:boolean)=>void>();
+  onRemoteVisibility(cb:(id:string,visible:boolean)=>void):()=>void{this.visibilityCbs.add(cb);for(let i=0;i<18;i++)cb(slotId(i),!!(this.visibilityMask&(1<<i)));return()=>this.visibilityCbs.delete(cb);}
+  private combatState:CombatState|null=null;
+  private combatSeq=0;
+  private combatPending:{seq:number;action:CombatAction}[]=[];
+  private combatCbs=new Set<(s:CombatState)=>void>();
+  private combatEventCbs=new Set<(e:CombatEvent)=>void>();
+  onCombat(cb:(s:CombatState)=>void):()=>void{this.combatCbs.add(cb);if(this.combatState)cb(this.projectCombat(this.combatState));return()=>this.combatCbs.delete(cb);}
+  onCombatEvent(cb:(e:CombatEvent)=>void):()=>void{this.combatEventCbs.add(cb);return()=>this.combatEventCbs.delete(cb);}
+  sendCombat(action:CombatAction):void{
+    const s=this.combatState;if(!s||this.combatPending.length>=128)return;
+    const seq=++this.combatSeq;this.combatPending.push({seq,action});
+    this.link.sendRaw(encodeCombatRequest({slot:this.link.session.slot,generation:s.generation,seq,action}),true);
+  }
+  private projectCombat(s:CombatState):CombatState{
+    const out={...s,items:s.items.map(i=>({...i}))};
+    for(const p of this.combatPending){const a=p.action;if(a.kind==='switch')out.weapon=a.weapon;else if(a.kind==='reload')out.reloading=true;else if(a.kind==='fire'||a.kind==='throw'){const i=out.items.find(i=>i.weapon===out.weapon);if(i)i.ammo=Math.max(0,i.ammo-1);}}
+    return out;
+  }
+  private propState: PropState | null = null;
+  private propStateCbs = new Set<(state:PropState)=>void>();
+  onProps(cb:(state:PropState)=>void):()=>void {this.propStateCbs.add(cb);if(this.propState)cb(this.propState);return()=>this.propStateCbs.delete(cb);}
+  private movementCbs = new Set<(state: MovementState) => void>();
+  private movementStates = new Map<number, MovementState>();
+  private movementActions = new Map<number, NonNullable<ActionIn["actionState"]>>();
+  onMovement(cb: (state: MovementState) => void): () => void {
+    this.movementCbs.add(cb);
+    const s = this.movementStates.get(this.link.session.slot); if (s) cb(s);
+    return () => this.movementCbs.delete(cb);
+  }
+  sendMovement(bytes: Uint8Array): void { this.link.sendRaw(bytes); }
+
   sendState(s: PlayerState): void {
     const now = Date.now();
     // Instant respawn (coupon) flips alive back before any dead packet went out, so the killer never sees the death
@@ -671,14 +467,13 @@ export class PbBattleNet implements NetAdapter {
     else this.deathHold = null;
     this.lastState = s;
     const events = this.pendingHits.length || this.pendingDrops.length || this.pendingPickups.length || this.pendingRadio.length
-      || this.pendingPropBreaks.length || this.pendingObjectiveHits.length || this.pendingThrows.length || this.pendingDropped.size;
+      || this.pendingObjectiveHits.length || this.pendingThrows.length || this.pendingDropped.size;
     if (now - this.lastSend < this.sendIntervalMs && !events) return;
     this.lastSend = now;
     if (s.alive && !this.wasAlive) this.onLocalRespawn();
     this.wasAlive = s.alive;
     const mark = !s.alive && this.deathMark ? ((this.deathMark.killerSlot + 1) & 0x7f) | (this.deathMark.headshot ? 0x80 : 0) : 0;
-    const a = packState(s, mark, false);
-    this.lastLocalPos = [s.pos[0], s.pos[1], s.pos[2]];
+    const a = packState(s, mark);
     // one drop / pick-up / radio per record; a drop or pick-up record carries no WeaponSync (CheckDataFlags)
     const drop = this.pendingDrops.shift();
     const pickup = drop ? undefined : this.pendingPickups.shift();
@@ -708,26 +503,17 @@ export class PbBattleNet implements NetAdapter {
       for (const d of a.dropped) this.pendingDropped.delete(d.idx);
     }
     if (this.pendingHits.length) {
-      // server-hosted match: our hits on players are applied by the server; an AI seat is still its host client's to apply
-      a.hits = toHitInfos(this.pendingHits.splice(0), this.lastWeaponId, (v) => this.serverMatch && !this.botSlots.has(v) && !this.ownBots.has(v));
+      // The server applies hits on human and AI seats.
+      a.hits = toHitInfos(this.pendingHits.splice(0), this.lastWeaponId, () => true);
       // the kill is reported when the victim's death mark arrives, maybe after a weapon swap: keep the weapon of the hit
       for (const h of a.hits) {
-        this.lastHitWeapon.set(h.victimSlot, h.weaponId);
         this.lastHitBy.set(h.victimSlot, { by: this.link.session.slot, weaponId: h.weaponId });
       }
-    }
-    if (this.pendingPropBreaks.length) {
-      const p = this.lastState?.pos ?? [0, 0, 0];
-      const props = this.pendingPropBreaks.splice(0, 16).map((i) => ({
-        start: p as Vec3, end: p as Vec3, victimSlot: PROP_ID_BASE + i, damage: 1, part: 1, objectType: OBJECT_OBJECT,
-        weaponId: Math.max(0, this.lastWeaponId), // antiScript checks the weapon of every hit
-      }));
-      a.hits = [...(a.hits ?? []), ...props];
     }
     if (this.pendingObjectiveHits.length) {
       // the host's matchCore applies it to the object (sabotageDestroy -> 5166 -> 5167 bars); no death, no hit marker
       const objs = this.pendingObjectiveHits.splice(0, 16).map((h) => ({
-        start: h.point, end: h.point, victimSlot: h.objectId, damage: h.damage, part: 1, objectType: OBJECT_OBJECT,
+        start: h.origin ?? h.point, end: h.point, victimSlot: h.objectId, damage: h.damage, part: 1, objectType: OBJECT_OBJECT,
         weaponId: Math.max(0, this.lastWeaponId),
       }));
       a.hits = [...(a.hits ?? []), ...objs];
@@ -735,34 +521,18 @@ export class PbBattleNet implements NetAdapter {
     this.link.send(a);
   }
 
-  sendPropBreak(index: number): void {
-    this.pendingPropBreaks.push(index);
+  /** movement trace batches (net/moveTrace.ts) for the server's movement shadow */
+  sendMoveTrace(bytes: Uint8Array): void {
+    this.link.sendRaw(bytes);
   }
 
-  sendObjectiveHit(objectId: number, damage: number, point: Vec3): void {
-    this.pendingObjectiveHits.push({ objectId, damage: Math.max(1, Math.min(2047, Math.round(damage))), point });
+  sendObjectiveHit(objectId: number, damage: number, point: Vec3, origin?: Vec3): void {
+    if(this.combatState)return;
+    this.pendingObjectiveHits.push({ objectId, damage: Math.max(1, Math.min(2047, Math.round(damage))), point, origin });
   }
-  /** a bot of ours hit an enemy objective: it goes in that bot's next record (sendBotStates), like sendObjectiveHit for us */
-  sendBotObjectiveHit(slot: number, objectId: number, damage: number, point: Vec3): void {
-    if (!this.ownBots.has(slot)) return;
-    const q = this.botObjHits.get(slot) ?? [];
-    q.push({ objectId, damage: Math.max(1, Math.min(2047, Math.round(damage))), point });
-    this.botObjHits.set(slot, q);
-    this.botDirty = true;
-  }
-  onRemotePropBreak(cb: (index: number) => void): () => void { this.propBreakCbs.add(cb); return () => this.propBreakCbs.delete(cb); }
 
   sendHit(e: HitEvent): void {
-    // a hit of one of our bots rides that bot's own record (the record slot is the attacker the others see)
-    const by = idSlot(e.attackerId);
-    if (this.ownBots.has(by)) {
-      const q = this.botHits.get(by) ?? [];
-      q.push(e);
-      this.botHits.set(by, q);
-      this.botDirty = true;
-      return;
-    }
-    this.pendingHits.push(e);
+    if(!this.combatState)this.pendingHits.push(e);
   }
 
   sendDrop(e: WeaponDropEvent): void {
@@ -775,9 +545,10 @@ export class PbBattleNet implements NetAdapter {
     this.pendingRadio.push(e);
   }
   sendThrow(e: ThrowEvent): void {
-    this.pendingThrows.push(e);
+    if(!this.combatState)this.pendingThrows.push(e);
   }
   sendDropped(e: DroppedSyncEvent): void {
+    if(this.combatState)return;
     this.pendingDropped.set(e.idx, e);
   }
   onRemoteThrow(cb: (e: ThrowEvent) => void): () => void { this.throwCbs.add(cb); return () => this.throwCbs.delete(cb); }
@@ -791,7 +562,7 @@ export class PbBattleNet implements NetAdapter {
     const killer = e.killerId ? idSlot(e.killerId) : -1;
     const mySlot = this.link.session.slot;
     if (killer < 0 || killer === mySlot) {
-      this.room?.reportKill(mySlot, weaponIdOfName(e.weapon), false); // suicide: killer == victim
+      this.room?.reportWorldDeath(weaponIdOfName(e.weapon)); // suicide: killer == victim
       return;
     }
     this.deathMark = { killerSlot: killer, headshot: e.headshot };
@@ -857,12 +628,13 @@ export class PbBattleNet implements NetAdapter {
     if (this.ticker) clearInterval(this.ticker);
     this.ticker = null;
     this.link.close();
-    this.p2p?.stop();
-    this.p2p = null;
+    this.visibilityCbs.clear();
+    this.combatCbs.clear();this.combatEventCbs.clear();
+    this.propStateCbs.clear();
+    this.movementCbs.clear(); this.movementStates.clear(); this.movementActions.clear();
     this.stateCbs.clear();
     this.hitCbs.clear();
     this.serverHpCbs.clear();
-    this.propBreakCbs.clear();
     this.killCbs.clear();
     this.leaveCbs.clear();
     this.dropCbs.clear();
@@ -870,9 +642,6 @@ export class PbBattleNet implements NetAdapter {
     this.radioCbs.clear();
     this.throwCbs.clear();
     this.droppedCbs.clear();
-    this.botHostCbs.clear();
-    this.botYieldCbs.clear();
-    this.ownBots.clear();
   }
 
   // ------------------------------------------------------------------ incoming
@@ -881,11 +650,32 @@ export class PbBattleNet implements NetAdapter {
     const now = Date.now();
     const me = this.link.session.slot;
     for (const a of actions) {
+      if(!a.dropped&&!a.grenade&&a.slot<18&&a.slot!==this.link.session.slot&&!(this.visibilityMask&(1<<a.slot)))continue;
+      const movement = this.movementStates.get(a.slot);
+      if (a.actionState) {
+        this.movementActions.set(a.slot, a.actionState);
+        if (movement) {
+          const flags = movement.state[6], moving = Math.hypot(movement.state[3], movement.state[5]) > .1;
+          a.actionState = { ...a.actionState, action: (a.actionState.action & ~(POSTURE_MASK | FLAG_MOVING | FLAG_AIRBORNE | FLAG_RUNNING))
+            | (flags & 2 ? POSTURE_CROUCH : 0) | (moving ? FLAG_MOVING : 0) | (!(flags & 1) ? FLAG_AIRBORNE : 0) | (!(flags & 4) ? FLAG_RUNNING : 0) };
+        }
+      }
+      if (a.posRot && movement) {
+        const crouch = !!(movement.state[6] & 2);
+        a.posRot = { x: movement.state[0], y: movement.state[1] - (crouch ? PB_CAPSULE.halfHeightCrouch : PB_CAPSULE.halfHeightStand) - PB_CAPSULE.radius, z: movement.state[2], yaw: movement.yaw, pitch: movement.pitch, area: a.posRot.area };
+      }
       if (a.grenade || a.dropped) {
         this.objectRecord(a);
         continue;
       }
-      if (a.actionState && (a.actionState.action & FLAG_BOT) && a.slot !== me && !this.ownBots.has(a.slot)) this.botSlots.add(a.slot);
+      if (a.actionState && a.slot !== me) {
+        if (a.actionState.action & FLAG_BOT) this.botSlots.add(a.slot);
+        else if (this.botSlots.delete(a.slot)) {
+          this.buffers.delete(a.slot);
+          this.reportedBots.delete(a.slot);
+          this.roster.delete(a.slot);
+        }
+      }
       if (a.slot !== me && a.weaponId) {
         // the server's own WeaponSync (EVENTS_ACTION type 6: this flag alone, built from the RESPAWN loadout) is only a
         // fallback: the player's WeaponSync carries what is really in hand (picked-up weapons, skins)
@@ -893,7 +683,7 @@ export class PbBattleNet implements NetAdapter {
         else this.clientWeapon.set(a.slot, a.weaponId);
       }
       // the server-hosted match's HP sync of our own slot (EVENTS_ACTION type 2): the authoritative HP, and the death at 0
-      if (a.slot === me && this.serverMatch && a.hp !== undefined && (a.flags === Ev.HpSync || a.flags === (Ev.HpSync | Ev.GetWeaponForHost))) {
+      if (a.slot === me && a.hp !== undefined && (a.flags === Ev.HpSync || a.flags === (Ev.HpSync | Ev.GetWeaponForHost))) {
         const k = a.death?.killerSlot;
         const ev: ServerHpEvent = { hp: a.hp, ...(a.death ? { death: { killerId: k === undefined || k >= 18 ? null : slotId(k), headshot: a.death.deathType === CHARA_DEATH_HEADSHOT } } : {}) };
         for (const cb of this.serverHpCbs) cb(ev);
@@ -906,7 +696,7 @@ export class PbBattleNet implements NetAdapter {
       if (a.hits) {
         for (const h of a.hits) {
           if (h.objectType === OBJECT_OBJECT) {
-            if (h.victimSlot >= PROP_ID_BASE && a.slot !== me) for (const cb of this.propBreakCbs) cb(h.victimSlot - PROP_ID_BASE);
+
             continue;
           }
           const { zone, helmetBlocked } = decodeHitPart(h.part);
@@ -972,7 +762,6 @@ export class PbBattleNet implements NetAdapter {
       while (buf.length > 32) buf.shift();
       this.buffers.set(a.slot, buf);
       this.lastSeen.set(a.slot, now);
-      if (s.bot) this.botSnap.set(a.slot, s);
     }
   }
 
@@ -987,7 +776,7 @@ export class PbBattleNet implements NetAdapter {
       for (const cb of this.throwCbs) cb(e);
     } else if (a.dropped) {
       const d = a.dropped;
-      if (d.owner === me) return;
+      if (d.owner === me && !this.combatState) return;
       const f = parseDropFlags(d.flags);
       const e: DroppedSyncEvent = { actorId: slotId(d.owner), idx: a.slot, weaponId: d.weaponId, slot: f.slot, death: f.death,
         ammo: d.ammo, extra: d.extra, reserve: d.reserve, pos: d.pos, resting: d.resting };
@@ -1005,24 +794,18 @@ export class PbBattleNet implements NetAdapter {
     if (a.pickup) for (const cb of this.pickupCbs) cb(fromDropInfo(id, a.pickup, pos, yaw));
   }
 
-  /** Victim's death mark addressed to us -> report the kill (once per victim life) over TCP. */
+  /** Bot deaths are represented by marks; human kills arrive from the server. */
   private checkKillMark(a: ActionIn): void {
     if (a.hp! > 0) {
-      this.reportedVictims.delete(a.slot);
       this.reportedBots.delete(a.slot);
       return;
     }
     const v = a.actionState?.value ?? 0;
     if (!v) return;
     const killer = (v & 0x7f) - 1;
-    // an AI victim or an AI killer: the mark is the whole kill report, every peer reads it (Server.Game has no AI slot)
+    // A repeated bot death snapshot supplements the authoritative death event for late receivers.
     if (this.botSlots.has(a.slot) || this.botSlots.has(killer)) { this.botKillMark(a.slot, killer, v); return; }
-    if (killer !== this.link.session.slot) return;
-    const victim = this.latest(a.slot)?.pos ?? [0, 0, 0];
-    // WEAPON_IDS only knows the default loadout: any other (shop) weapon reported id 0 = "0" in the kill feed
-    const weaponId = this.lastHitWeapon.get(a.slot) ?? WEAPON_IDS[this.lastWeapon] ?? Math.max(0, this.lastWeaponId);
-    this.lastHitWeapon.delete(a.slot);
-    this.reportKillOnce(a.slot, weaponId, (v & 0x80) !== 0, this.lastLocalPos, victim as [number, number, number]);
+
   }
 
   /** A dead-state record with a kill mark where the victim or the killer is an AI slot: one kill event per life of the victim. */
@@ -1038,19 +821,7 @@ export class PbBattleNet implements NetAdapter {
     });
   }
 
-  /** DEATH_REQ once per victim life: from the victim's kill mark, or (P2P host) from the match core's own damage. */
-  private reportKillOnce(victimSlot: number, weaponId: number, headshot: boolean, killerPos: [number, number, number], victimPos: [number, number, number]): void {
-    if (this.serverMatch) return; // the server's core declared the kill already (no client DEATH_REQ)
-    if (this.reportedVictims.has(victimSlot)) return;
-    this.reportedVictims.add(victimSlot);
-    this.room?.reportKill(victimSlot, weaponId, headshot, killerPos, victimPos);
-  }
-
-  private lastLocalPos: [number, number, number] = [0, 0, 0];
-
   private tick(): void {
-    this.watchLeader();
-    if (this.ownBots.size) this.yieldBotSeats();
     const now = Date.now();
     const renderAt = now - this.interpDelayMs;
     // a player whose character we still do not know (5138 missed): ask again, every 3 s
@@ -1059,6 +830,7 @@ export class PbBattleNet implements NetAdapter {
       for (const slot of this.buffers.keys()) if (!this.charas.has(slot) && !this.botSlots.has(slot)) this.room?.requestEquip?.(slot);
     }
     for (const [slot, buf] of this.buffers) {
+      if(!(this.visibilityMask&(1<<slot)))continue;
       // A remote leaves when the server says its slot left the battle (GIVEUPBATTLE / disconnect -> slot info below
       // LOAD). Silence alone is not a leave: a background tab (requestAnimationFrame paused), a hitch or a lost burst
       // used to drop the player after 5 s, and a 1v1 then ended as "no enemy left". Without room info (offline

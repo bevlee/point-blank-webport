@@ -113,9 +113,7 @@ export interface CreateRoomOptions {
   weaponsFlag?: number;
   /** 0 -> server waits 5.25 s before spawning, else 3.25 s. */
   cdFlag?: number;
-  /** AI room (stage 2/4/6, RoomModel.IsBotMode): trailing AiCount / AiLevel / AiType bytes of ROOM_CREATE_REQ.
-   * `allies` [RECRIADO]: bots on the leader's own team; the server has no concept of it (bots are always the
-   * other team's slots), so it never goes on the wire, only kept locally like count/level already are for the leader. */
+  /** AI count, difficulty and allied seats are sent to the server with room settings. */
   ai?: { count: number; level: number; type?: number; allies?: number };
 }
 
@@ -151,13 +149,13 @@ export interface RoomChange {
   flag?: number; limit?: number; watchRuleFlag?: number; randomMaps?: Uint8Array;
   /** TeamBalance (Plugin.Core/Enums/TeamBalance.cs): 0 None, 1 Count, 2 Rank */
   balanceType?: number;
-  ai?: { count: number; level: number };
+  ai?: { count: number; level: number; allies?: number };
   /** "" clears the password, a string sets it (max 4 chars); undefined keeps the room's */
   password?: string;
 }
 
 /** Body of ROOM_CHANGE_ROOMINFO_REQ (3640), field order of the C# PROTOCOL_ROOM_CHANGE_ROOMINFO_REQ.Read(). */
-export function buildChangeRoomInfoBody(room: RoomSummary, ch: RoomChange, ai: { count: number; level: number } | null): PacketWriter {
+export function buildChangeRoomInfoBody(room: RoomSummary, ch: RoomChange, ai: { count: number; level: number; allies?: number } | null): PacketWriter {
   const o = room.opts;
   const w = new PacketWriter(260);
   w.writeD(room.roomId).writeU(ch.name ?? room.name, 46)
@@ -170,7 +168,7 @@ export function buildChangeRoomInfoBody(room: RoomSummary, ch: RoomChange, ai: {
   const a = ch.ai ?? ai;
   w.writeC(a?.count ?? 0).writeC(a?.level ?? 0);
   // web extension (server readChangeRoomInfo): apply byte + password; "" clears it, undefined keeps the room's
-  if (ch.password !== undefined) w.writeC(1).writeS(ch.password, 4);
+  w.writeC(ch.password !== undefined ? 1 : 0).writeS(ch.password ?? "", 4).writeC(a?.allies ?? 0);
   return w;
 }
 
@@ -241,10 +239,9 @@ export interface MatchEndpoint {
   port: number;
   uniqueRoomId: number;
   roomSeed: number;
-  /** /signal proof for this battle and slot (server text frame sent just before our 5130; undefined from a non-web server) */
+  /** /match proof for this battle and slot (server text frame sent just before our 5130; undefined from a non-web server) */
   signalTicket?: string;
   /** who hosts the match (the ticket's text frame) */
-  matchMode?: "server" | "p2p";
 }
 
 /** the account's clan at the end of the match (5140 own record, server ClanModel): grade = `rank`, emblem = `logo` (D, 0xFFFFFFFF = none) */
@@ -371,14 +368,11 @@ export class RoomClient {
    *  (Spectator) but carries a GM observer's seat like any other (C# GetSlotsFlag), so the GM observer is checked first. */
   sitsOutRound(slotsFlag: number): boolean { return this.gmObserver || !((slotsFlag >>> this.mySlot) & 1); }
   leaderSlot = -1;
-  /** latest RESPAWN_ACK per slot of the running battle: a guest that becomes the P2P host replays them into its match core */
-  readonly respawnAcks = new Map<number, RespawnAck>();
   /** Other slots' character / parts from USER_EQUIPMENT 3667 (sent to us at LOADING_START): what a player who (re)joins a
    * running battle knows before anyone respawns. Shaped like a RespawnAck for the onRespawnAck listeners only (spawn
    * counts 0: never fed to the match core). */
   readonly equipAcks = new Map<number, RespawnAck>();
-  /** AiCount / AiLevel sent at create (the 246-byte RoomInfo block has no AI fields; guests only get them from
-   * ROOM_CHANGE_ROOMINFO_ACK, not parsed yet). `allies` [RECRIADO]: leader-only local choice, same limitation. */
+  /** Server-owned AI settings, updated by ROOM_CHANGE_ROOMINFO_ACK. */
   ai: { count: number; level: number; allies?: number } | null = null;
   slots: SlotInfo[] = Array.from({ length: 18 }, (_, i) => ({ slot: i, state: 0, team: i % 2, nick: "", rank: 0 }));
   endpoint: MatchEndpoint | null = null;
@@ -428,7 +422,7 @@ export class RoomClient {
       if (b && n && !this.isLeader && (b.name !== n.name || b.mapId !== n.mapId || b.rule !== n.rule || b.stage !== n.stage || b.roomType !== n.roomType
         || b.weaponsFlag !== n.weaponsFlag || b.slotCount !== n.slotCount || b.killTime !== n.killTime)) this.onRulesChanged?.();
       // bot rooms append AiCount / AiLevel (roomPackets.ts changeRoomInfoAck): guests learn them here
-      if (this.isBotRoom && r.remaining >= 2) this.ai = { count: r.readC(), level: r.readC(), allies: this.ai?.allies };
+      if (this.isBotRoom && r.remaining >= 2) this.ai = { count: r.readC(), level: r.readC(), allies: r.remaining ? r.readC() : 0 };
       this.changed();
     });
     h(RoomOp.ROOM_GET_SLOTINFO_ACK, (r) => this.parseSlotInfo(r));
@@ -505,7 +499,6 @@ export class RoomClient {
       r.pos = at; // the whole body (weapons, character, parts) for the loadout; short / synthetic bodies stop above
       let a: RespawnAck | null = null;
       try { a = parseRespawnAck(r); } catch { /* truncated body: slot + spawns only */ }
-      if (a) this.respawnAcks.set(a.slot, a);
       if (a) this.onRespawnAck?.(a);
     });
     h(RoomOp.BATTLE_DEATH_ACK, (r) => {
@@ -579,7 +572,6 @@ export class RoomClient {
       this.onEndBattle?.({ winner, ...(this.lastRoundEnd ?? {}), ...extra });
       this.lastRoundEnd = null;
       this.endpoint = null;
-      this.respawnAcks.clear();
       this.equipAcks.clear();
     });
     h(RoomOp.SERVER_MESSAGE_KICK_PLAYER_ACK, () => this.onRoomKicked?.());
@@ -670,7 +662,7 @@ export class RoomClient {
       .writeH(o.weaponsFlag ?? 0x1ff).writeD(o.flag ?? 0).writeH(0).writeD(0).writeH(0)
       .writeU("", 66).writeD(o.killTime ?? 0x63).writeC(o.limit ?? 0).writeC(o.watchRule ?? 0).writeH(0)
       .writeB(o.randomMaps ?? new Uint8Array(24)).writeC(o.cdFlag ?? 1).zeros(4).writeC(0).writeH(0)
-      .writeS(o.password ?? "", 4).zeros(68).writeC(o.ai?.count ?? 0).writeC(o.ai?.level ?? 0).writeC(o.ai?.type ?? 0);
+      .writeS(o.password ?? "", 4).zeros(68).writeC(o.ai?.count ?? 0).writeC(o.ai?.level ?? 0).writeC(o.ai?.type ?? 0).writeC(o.ai?.allies ?? 0);
     this.ai = o.ai ? { count: o.ai.count, level: o.ai.level, allies: o.ai.allies } : null;
     // Account ctor sets LastCreateRoom = now, so the server silently drops creates for 4 s after
     // USER_ENTER (and 4 s after each create): retry a few times instead of failing.
@@ -842,7 +834,7 @@ export class RoomClient {
     const port = r.readH();
     const uniqueRoomId = r.readD();
     const roomSeed = r.readD();
-    this.endpoint = { slot, udpType, ip, port, uniqueRoomId, roomSeed, signalTicket: this.game.conn.signalTicket ?? undefined, matchMode: this.game.conn.matchMode ?? undefined };
+    this.endpoint = { slot, udpType, ip, port, uniqueRoomId, roomSeed, signalTicket: this.game.conn.signalTicket ?? undefined };
     return this.endpoint;
   }
 
@@ -875,14 +867,12 @@ export class RoomClient {
     return this.mySpawns;
   }
 
-  /** BATTLE_DEATH_REQ: must be sent by the killer (killerSlot == mySlot). */
-  reportKill(victimSlot: number, weaponId: number, headshot: boolean, killerPos: [number, number, number] = [0, 0, 0], victimPos: [number, number, number] = [0, 0, 0]): void {
+  /** Report only this player's world death; other kills are owned by the match core. */
+  reportWorldDeath(weaponId: number): void {
     const w = new PacketWriter(64).writeC(0).writeC(1).writeC(this.mySlot).writeD(weaponId)
-      .writeT(killerPos[0]).writeT(killerPos[1]).writeT(killerPos[2]).writeC(0).writeC(0);
-    const deathType = headshot ? 3 : 1; // CharaDeath.HEADSHOT / DEFAULT
-    w.writeC(victimSlot).writeC(Math.floor(weaponId / 100000) % 100).writeC((deathType << 4) | (victimSlot & 15)).writeH(0).writeC(0)
-      .writeT(victimPos[0]).writeT(victimPos[1]).writeT(victimPos[2])
-      .writeC(this.mySlot).zeros(4); // assist = killer (no assist); server indexes Slots[assist], 255 throws
+      .writeT(0).writeT(0).writeT(0).writeC(0).writeC(0);
+    w.writeC(this.mySlot).writeC(Math.floor(weaponId / 100000) % 100).writeC(0x10 | (this.mySlot & 15)).writeH(0).writeC(0)
+      .writeT(0).writeT(0).writeT(0).writeC(this.mySlot).zeros(4);
     this.game.conn.send(RoomOp.BATTLE_DEATH_REQ, w);
   }
 
@@ -898,13 +888,7 @@ export class RoomClient {
     this.game.conn.send(RoomOp.BATTLE_MISSION_BOMB_INSTALL_REQ, new PacketWriter(24).writeD(slot).writeC(zone).writeD(0).writeT(pos[0]).writeT(pos[1]).writeT(pos[2]));
   }
 
-  /** GENERATOR_INFO_REQ 5166 (Destroy, sent by the match host's leader): H bar1, H bar2, 18 x H cumulative damage per slot.
-   *  The server answers everyone with 5167 (onGenerator) and ends the round when a bar is 0. */
-  generatorInfo(bar1: number, bar2: number, damage: number[]): void {
-    const w = new PacketWriter(40).writeH(bar1).writeH(bar2);
-    for (let i = 0; i < 18; i++) w.writeH(damage[i] ?? 0);
-    this.game.conn.send(RoomOp.BATTLE_MISSION_GENERATOR_INFO_REQ, w);
-  }
+
 
   /** BOMB_UNINSTALL_REQ 5158: D slot. The server answers everyone with 5159 and ends the round for the defenders. */
   bombUninstall(slot = this.mySlot): void {

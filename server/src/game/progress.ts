@@ -4,6 +4,7 @@
 // level-skip purchases (8453/8454 REQ -> 8455, season goods in GOODS_BUY -> 8455/8458) and GrantRankRewards.
 import { PacketWriter } from "../../../src/net/packet.ts";
 import { pool } from "../db.ts";
+import { config } from "../config.ts";
 import type { Account } from "../shared/account.ts";
 import * as dao from "../shared/dao.ts";
 import { data, activeSeason, bpLevelInfo, getMissionCards, getMissionCardAward, getMissionAward, getMissionItems, type BattlePassCard, type MissionCardModel } from "../shared/data.ts";
@@ -14,7 +15,7 @@ import { tryCreateItem, removeBonuses, checkEquipedItems, equipmentColumns } fro
 import { seasonChangeAck, seasonChallengeInfoAck } from "../auth/metaPackets.ts";
 import { inventoryGetInfoAck, changeInventoryAck } from "./packets.ts";
 import { badgesPacket, createCharacterGame } from "./profileHandlers.ts";
-import type { RoomModel, SlotModel } from "./roomModel.ts";
+import { RoomCondition, SlotState, type RoomModel, type SlotModel } from "./roomModel.ts";
 import type { FragInfo } from "./roomPackets.ts";
 import type { GameClient } from "./gameServer.ts";
 
@@ -27,7 +28,7 @@ const pct = (t: number, p: number) => Math.trunc((t * p) / 100);
 export const MT = {
   NA: 0, C4_PLANT: 1, C4_DEFUSE: 2, WIN: 13, DEFEAT: 14, KILL: 15, DEATH: 16, HEADSHOT: 27, DOUBLE_KILL: 28, PIERCING: 29, TRIPLE_KILL: 30,
   MASS_KILL: 31, KILL_WEAPONCLASS: 40, DOUBLE_KILL_WEAPONCLASS: 41, TRIPLE_KILL_WEAPONCLASS: 42, CHAINKILLER: 44, CHAINSLUGGER: 45,
-  CHAINSTOPPER: 46, CHAINHEADSHOT: 47, DEATHBLOW: 49, KILL_MAN: 55,
+  CHAINSTOPPER: 46, CHAINHEADSHOT: 47, DEATHBLOW: 49, KILL_ASSIST: 54, KILL_MAN: 55,
 } as const;
 const KM = { Piercing: 1, MassKill: 2, ChainStopper: 4, Headshot: 8, ChainHeadshot: 16, ChainSlugger: 32 };
 
@@ -60,13 +61,62 @@ function updateMissionProgress(p: Account, c: MissionCardModel, list: Uint8Array
   const i = c.arrayIdx;
   if (list[i] + 1 > c.missionLimit) return;
   send(p, questChangeAck(list[i], c));
-  list[i] = (list[i] + progress) & 0xff;
-  if (list[i] > c.missionLimit) list[i] = c.missionLimit;
+  list[i] = Math.min(c.missionLimit, list[i] + progress);
   send(p, questChangeAck(list[i], c));
 }
 
 const weaponOk = (c: MissionCardModel, t: number, bt: number, id: number) =>
   (c.weaponReqId !== 0 && c.weaponReqId !== id) || (c.weaponReq !== 0 && c.weaponReq !== t && c.weaponReq !== bt) ? 0 : 1;
+
+/** Only confirmed combat, objectives and final outcomes reach the quest matcher. */
+export type ProgressEvent =
+  | { kind: "kill"; killer: SlotModel; kill: FragInfo }
+  | { kind: "objective"; slot: SlotModel; action: "plant" | "defuse" }
+  | { kind: "outcome"; slot: SlotModel; winner: number };
+
+export function recordProgressEvent(r: RoomModel, event: ProgressEvent): void {
+  if (!config.server.EnableMissions || r.isBotMode()) return;
+  const eligible = (s: SlotModel) => s.state === SlotState.BATTLE && !s.specGM && !s.spectator;
+  switch (event.kind) {
+    case "kill": {
+      const { killer, kill } = event;
+      for (const frag of kill.frags) {
+        const victim = r.getSlot(frag.victim);
+        if (victim && eligible(victim)) completeMission(r, victim, MT.DEATH, 0);
+        const assist = r.getSlot(frag.assist);
+        if (assist && eligible(assist) && assist.id !== killer.id && assist.id !== frag.victim
+          && enemyFrag(r, assist, frag.victim)) completeMission(r, assist, MT.KILL_ASSIST, kill.weapon);
+      }
+      if (eligible(killer)) completeMissionKills(r, killer, kill, MT.NA, 0);
+      return;
+    }
+    case "objective":
+      if (eligible(event.slot)) completeMission(r, event.slot, event.action === "plant" ? MT.C4_PLANT : MT.C4_DEFUSE, 0);
+      return;
+    case "outcome": {
+      const s = event.slot;
+      if (!eligible(s) || s.missionOutcomeCounted) return;
+      s.missionOutcomeCounted = true;
+      const p = r.svc.getAccount(s.playerId);
+      if (p) endMatchMission(r, p, s, event.winner);
+      return;
+    }
+    default: { const exhaustive: never = event; return exhaustive; }
+  }
+}
+
+function enemyFrag(r: RoomModel, killer: SlotModel, victim: number): boolean {
+  return victim !== killer.id && (r.roomType === RoomCondition.FreeForAll || (r.getSlot(victim)?.team ?? victim % 2) !== killer.team);
+}
+
+export function playerMatchOutcome(r: RoomModel, s: SlotModel, winner: number): "win" | "loss" | "draw" {
+  if (r.roomType !== RoomCondition.FreeForAll) return winner === 2 ? "draw" : s.team === winner ? "win" : "loss";
+  const fighters = r.slots.filter(x => x.playerId > 0n && x.state === SlotState.BATTLE && !x.specGM && !x.spectator);
+  const best = Math.max(0, ...fighters.map(x => x.allKills));
+  const leaders = fighters.filter(x => x.allKills === best);
+  if (leaders.length !== 1) return "draw";
+  return leaders[0].id === s.id ? "win" : "loss";
+}
 
 /** AllUtils.CompleteMission(room, slot, kills, autoComplete, moreInfo) (DEATH_REQ). */
 export function completeMissionKills(r: RoomModel, s: SlotModel, k: FragInfo, auto: number, moreInfo: number): void {
@@ -77,15 +127,13 @@ export function completeMissionKills(r: RoomModel, s: SlotModel, k: FragInfo, au
     if (setId <= 0 || m.selectedCard) return;
     const cards = getMissionCards(setId, m.current.currentCard);
     if (!cards.length) return;
-    let flags = 0;
-    for (const f of k.frags) flags |= f.killFlag;
     const list = m.current.progress;
     const wt = getIdStatics(k.weapon, 2), bwt = baseClass(wt), wid = getIdStatics(k.weapon, 3);
-    const swt = moreInfo > 0 ? getIdStatics(k.weapon, 2) : 0, sbwt = moreInfo > 0 ? baseClass(swt) : 0, swid = moreInfo > 0 ? getIdStatics(moreInfo, 3) : 0;
+    const swt = moreInfo > 0 ? getIdStatics(moreInfo, 2) : 0, sbwt = moreInfo > 0 ? baseClass(swt) : 0, swid = moreInfo > 0 ? getIdStatics(moreInfo, 3) : 0;
     for (const c of cards) {
       let progress = 0;
       if (c.mapId === 0 || c.mapId === r.mapId) {
-        if (k.frags.length > 0) progress = killProgress(c, s, k, flags, wt, bwt, wid, r);
+        if (k.frags.length > 0) progress = killProgress(c, s, k, wt, bwt, wid, r);
         else if (c.missionType === MT.DEATHBLOW && auto === MT.DEATHBLOW) progress = weaponOk(c, swt, sbwt, swid);
         else if (c.missionType === auto) progress = 1;
       }
@@ -121,32 +169,30 @@ function processMissionCompletion(r: RoomModel, p: Account, s: SlotModel, auto: 
   }
 }
 
-function killProgress(c: MissionCardModel, s: SlotModel, k: FragInfo, flags: number, wt: number, bwt: number, wid: number, r: RoomModel): number {
-  const t = c.missionType, has = (f: number) => (flags & f) === f;
-  if (t === MT.KILL || (t === MT.CHAINSTOPPER && has(KM.ChainStopper)) || (t === MT.CHAINSLUGGER && has(KM.ChainSlugger)) || (t === MT.CHAINKILLER && s.killsOnLife >= 4)
-    || (t === MT.TRIPLE_KILL && s.killsOnLife === 3) || (t === MT.DOUBLE_KILL && s.killsOnLife === 2) || (t === MT.HEADSHOT && (has(KM.Headshot) || has(KM.ChainHeadshot)))
-    || (t === MT.CHAINHEADSHOT && has(KM.ChainHeadshot)) || (t === MT.PIERCING && has(KM.Piercing)) || (t === MT.MASS_KILL && has(KM.MassKill))
-    || (t === MT.KILL_MAN && r.isDinoMode() && ((s.team === 1 && r.rounds === 2) || (s.team === 0 && r.rounds === 1)))) {
-    let n = 0;
-    if ((c.weaponReqId === 0 || c.weaponReqId === wid) && (c.weaponReq === 0 || c.weaponReq === wt || c.weaponReq === bwt)) {
-      for (const f of k.frags) if (f.victim % 2 !== k.killerIdx % 2) n++;
-    }
-    return n;
+function killProgress(c: MissionCardModel, s: SlotModel, k: FragInfo, wt: number, bwt: number, wid: number, r: RoomModel): number {
+  const t = c.missionType;
+  let progress = 0;
+  for (const f of k.frags) {
+    if (!enemyFrag(r, s, f.victim)) continue;
+    const has = (flag: number) => (f.killFlag & flag) === flag;
+    const kill = t === MT.KILL || (t === MT.CHAINSTOPPER && has(KM.ChainStopper)) || (t === MT.CHAINSLUGGER && has(KM.ChainSlugger))
+      || (t === MT.CHAINKILLER && s.killsOnLife >= 4) || (t === MT.TRIPLE_KILL && s.killsOnLife === 3) || (t === MT.DOUBLE_KILL && s.killsOnLife === 2)
+      || (t === MT.HEADSHOT && (has(KM.Headshot) || has(KM.ChainHeadshot))) || (t === MT.CHAINHEADSHOT && has(KM.ChainHeadshot))
+      || (t === MT.PIERCING && has(KM.Piercing)) || (t === MT.MASS_KILL && has(KM.MassKill))
+      || (t === MT.KILL_MAN && r.isDinoMode() && ((s.team === 1 && r.rounds === 2) || (s.team === 0 && r.rounds === 1)));
+    if (kill && (c.weaponReqId === 0 || c.weaponReqId === wid) && (c.weaponReq === 0 || c.weaponReq === wt || c.weaponReq === bwt)) progress++;
+    const victimClass = t === MT.KILL_WEAPONCLASS || (t === MT.DOUBLE_KILL_WEAPONCLASS && s.killsOnLife === 2) || (t === MT.TRIPLE_KILL_WEAPONCLASS && s.killsOnLife === 3);
+    if (victimClass && (c.weaponReq === 0 || c.weaponReq === f.weaponClass || c.weaponReq === baseClass(f.weaponClass))) progress++;
   }
-  if (t === MT.KILL_WEAPONCLASS || (t === MT.DOUBLE_KILL_WEAPONCLASS && s.killsOnLife === 2) || (t === MT.TRIPLE_KILL_WEAPONCLASS && s.killsOnLife === 3)) {
-    let n = 0;
-    for (const f of k.frags) if (f.victim % 2 !== k.killerIdx % 2 && (c.weaponReq === 0 || c.weaponReq === f.weaponClass || c.weaponReq === baseClass(f.weaponClass))) n++;
-    return n;
-  }
-  return 0;
+  return progress;
 }
 
 /** End of a played match (RoomModel.CalculateBattleResults): WIN/DEFEAT on the slot's clone, the clone replaces the live cards
  * (C# Player.Mission = slot.Missions), awards, then the active slot's progress is saved (UpdatePlayerMissionSlotProgress).
- * A match that never reaches here (abort / leave) drops the clone. */
-export function finishMissions(r: RoomModel, p: Account, s: SlotModel, winner: number, q: [string[], unknown[]]): void {
+ * Departures save earned objectives without manufacturing a match win or loss. */
+export function finishMissions(r: RoomModel, p: Account, s: SlotModel, winner: number, q: [string[], unknown[]], includeOutcome = true): void {
   if (s.missions) {
-    endMatchMission(r, p, s, winner);
+    if (includeOutcome) recordProgressEvent(r, { kind: "outcome", slot: s, winner });
     p.mission = s.missions;
   }
   const m = p.mission, slot = m.actualMission;
@@ -157,8 +203,8 @@ export function finishMissions(r: RoomModel, p: Account, s: SlotModel, winner: n
 
 /** AllUtils.EndMatchMission: WIN / DEFEAT (nothing on a draw). */
 export function endMatchMission(r: RoomModel, p: Account, s: SlotModel, winner: number): void {
-  if (winner === 2) return;
-  processMissionCompletion(r, p, s, s.team === winner ? MT.WIN : MT.DEFEAT, 0);
+  const outcome = playerMatchOutcome(r, s, winner);
+  if (outcome !== "draw") processMissionCompletion(r, p, s, outcome === "win" ? MT.WIN : MT.DEFEAT, 0);
 }
 
 /** AllUtils.GenerateMissionAwards: a finished card (4/4) -> 2361(1,1); the whole set (40) -> 2361(273,4) + items + slot reset. */

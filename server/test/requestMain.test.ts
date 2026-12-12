@@ -50,6 +50,6 @@ test("3611: the leader is ignored, a GM takes over at once, outside READY only a
   assert.equal(g.room.leader, 0, "a player cannot ask in battle (the in-battle vote is 9010)");
   (g.accounts[2] as unknown as { isGM: () => boolean }).isGM = () => true;
   handleRequestMain(clientOf(g.accounts[2]));
-  assert.equal(g.room.leader, 2, "GM in battle: leader moves and 5149 tells the P2P layer");
+  assert.equal(g.room.leader, 2, "GM in battle: leader moves and 5149 tells the room clients");
   assert.equal(g.ops(5149).length > 0 || g.room.slots.every((s) => s.state < SlotState.RENDEZVOUS), true);
 });

@@ -22,21 +22,3 @@ HostInMatch, PlayingOnlyInBattle and NoGoingBack; those paths are the tests in `
 roomHandlers.ts when the start-up flow changes. Left out: deaths / respawns, countdown and round modes, bots, spectators,
 GM observers, team / slot changes, rejoin seats, dishonest clients. `RoomMatch.view.ts` is the chart view for the pstack
 statechart command.
-
-## One fighter's lives in a battle (timed)
-
-`BattleLife.tla` models one victim's deaths and respawns against the battle guard (handleDeath / deathReqError / respawnSlot)
-with a clock (1 tick = 0.5 s): the killer's DEATH_REQ goes victim -> P2P -> killer -> server, the victim's RESPAWN goes
-victim -> server, each connection in order, at most `MaxLag` ticks late. `BattleLife.cfg` checks 20 s of battle with up to
-2 s of lag (186,650 states; holds up to 4 s, 1.2 M states):
-
-| Rule | Meaning |
-| --- | --- |
-| NoStrikeForHonestPlay | honest packets never draw a battle-guard strike |
-| EveryKillCounts | no honest kill is skipped as "victim already dead" |
-| ServerAgrees | with nothing in flight, the server and the victim's client agree whether it is alive |
-| NoStaleLeft | no stale-RESPAWN count remains once everything is delivered |
-
-Before `respawnsInMatch` / `staleRespawns`, EveryKillCounts broke at any lag: a spawn kill whose DEATH_REQ reached the server
-before the victim's RESPAWN was dropped (test: battleAntiCheat.test.ts "a spawn kill whose DEATH_REQ beats the victim's RESPAWN").
-Round modes keep skipping kills of fighters already dead this round. Left out: respawn coupons, multi-kill frags, suicides.

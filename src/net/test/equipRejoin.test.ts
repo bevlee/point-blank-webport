@@ -76,9 +76,21 @@ test("a remote whose character stays unknown is asked again every 3 s, a known o
 test("bots are never asked (no account behind an AI seat)", () => {
   const { net, asked } = setup();
   net.botSlots.add(7);
-  net.onActions([{ slot: 7, flags: 0, posRot: { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, area: 0 }, hp: 100, actionState: { action: 0x8000, value: 0, weaponFlag: 0 } }]);
+  net.onActions([{ slot: 7, flags: 0, posRot: { x: 0, y: 0, z: 0, yaw: 0, pitch: 0, area: 0 }, hp: 100, actionState: { action: 0x8020, value: 0, weaponFlag: 0 } }]);
   net.equipAskAt = 0;
   net.tick();
   assert.ok(!asked.includes(7));
+  net.dispose();
+});
+
+
+test("a human replacing a bot seat requests human equipment again", () => {
+  const { net, asked } = setup();
+  net.botSlots.add(7);
+  net.onActions([{slot:7,flags:0,posRot:{x:0,y:0,z:0,yaw:0,pitch:0,area:0},hp:100,actionState:{action:0x8000,value:0,weaponFlag:0}}]);
+  net.equipAskAt=0;
+  net.tick();
+  assert.ok(asked.includes(7));
+  assert.equal(net.botSlots.has(7),false);
   net.dispose();
 });

@@ -9,7 +9,7 @@ const toBuffer = (d: RawData): Buffer => (Buffer.isBuffer(d) ? d : Array.isArray
 
 export class WsSocket extends Duplex {
   readonly remoteAddress: string;
-  /** the first {t:"enter", ticket} text frame: the Game's USER_ENTER reads it (signalTicket.ts readEnterTicket) */
+  /** the first {t:"enter", ticket} text frame: the Game's USER_ENTER reads it (matchTicket.ts readEnterTicket) */
   enterTicket: string | null = null;
   private ws: WebSocket;
   private rate = new Bucket(config.webMsgBurst, config.webMsgPerSec);
@@ -44,7 +44,7 @@ export class WsSocket extends Duplex {
     if (this.ws.readyState === this.ws.OPEN) this.ws.close(code, reason);
   }
 
-  /** A web-only side message (WS text frame, outside the PB stream; the client's Connection.onText): the /signal ticket. */
+  /** A web-only side message (WS text frame, outside the PB stream; the client's Connection.onText): the /match ticket. */
   sendText(s: string): void {
     if (this.ws.readyState === this.ws.OPEN) this.ws.send(s);
   }

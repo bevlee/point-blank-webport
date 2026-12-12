@@ -1,4 +1,5 @@
 import * as THREE from "three";
+import { GLASS_SHAPE } from "./mapColliderGroups";
 import { registerCompressedTextures } from "./render/compressedTex";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { toCreasedNormals } from "three/examples/jsm/utils/BufferGeometryUtils.js";
@@ -159,7 +160,7 @@ async function loadCollisionSet(loader: GLTFLoader, url: string): Promise<Collis
     }
 
     const shape = { name: obj.name, index: set.meshes.length, vertices, indices };
-    (/^(TH_|GLASS)/i.test(obj.name) ? set.glass : set.shapes).push(shape);
+    (GLASS_SHAPE.test(obj.name) ? set.glass : set.shapes).push(shape);
     set.meshes.push({ name: obj.name, geom, matrix: worldMatrix.clone() });
   });
   return set;

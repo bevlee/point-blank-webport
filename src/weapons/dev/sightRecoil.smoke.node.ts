@@ -77,7 +77,7 @@ const DEG = Math.PI / 180;
   // zoom (RMB is a press toggle) and wait for the 0.15 s FOV blend
   frame({ aim: true });
   for (let i = 0; i < 20; i++) frame({});
-  check("scoped: DotSight overlay up, laser dot kept (EnableOffDotLaser 0)", ws.getHudState().scoped && ws.getHudState().laserOn === true && !!lastHit);
+  check("red-dot aiming is active without hiding the viewmodel", ws.getHudState().aiming && !ws.getHudState().scoped);
 
   const camSync = W.slots[W.cur].def.params.recoil.camSyncRate as number;
   const tanHalf = Math.tan((camera.fov / 2) * DEG);

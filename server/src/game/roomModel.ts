@@ -61,6 +61,7 @@ export class SlotModel {
   equipment: PlayerEquipment | null = null;
   deathState: number = DeadEnum.Alive;
   firstRespawn = true;
+  missionOutcomeCounted = false;
   ping = 5;
   latency = 0;
   failLatencyTimes = 0;
@@ -93,8 +94,6 @@ export class SlotModel {
    * the battle packets of this slot rejected in this match, and the last guard log line (rate limit) */
   deathAt = 0;
   respawnTimer: ReturnType<typeof setTimeout> | null = null;
-  /** [web] RESPAWNs still on the way for lives a DEATH_REQ already ended (respawn modes, handleDeath): dropped when they come */
-  staleRespawns = 0;
   strikes = 0;
   guardLogAt = 0;
 
@@ -123,9 +122,9 @@ export class SlotModel {
     this.isPlaying = 0; this.aiLevel = 0;
     this.check = false; this.specGM = this.stealth; this.withHost = false; // [web] a hidden GM keeps its observer role too (never leader, never waited for)
     this.spectator = false; this.repeatLastState = false; this.missionsCompleted = false;
-    this.firstRespawn = true; this.missions = null; this.itemUsages = [];
+    this.firstRespawn = true; this.missionOutcomeCounted = false; this.missions = null; this.itemUsages = [];
     if (this.respawnTimer) clearTimeout(this.respawnTimer);
-    this.respawnTimer = null; this.deathAt = 0; this.strikes = 0; this.staleRespawns = 0;
+    this.respawnTimer = null; this.deathAt = 0; this.strikes = 0;
     this.ar = [0, 0]; this.smg = [0, 0]; this.sr = [0, 0]; this.sg = [0, 0]; this.mg = [0, 0];
   }
 
@@ -134,7 +133,7 @@ export class SlotModel {
 }
 
 /**
- * Social layer hooks (chat ring, votes, report dedupe: playerCommands / voteKick / voteLeader / chatGuard), registered by those modules
+ * Social layer hooks (chat ring, report dedupe: reports / chatGuard), registered by those modules
  * so roomHandlers needs no import of them. battleEndHooks run in ResetBattleInfo; slotLeftHooks when a player leaves the match
  * (RemovePlayer or GIVEUP_BATTLE), before the slot is cleared.
  */
@@ -173,7 +172,7 @@ export class RoomModel {
   randomMaps: Uint8Array = new Uint8Array(24);
   countdownIG = 5;
   killCam = 0;
-  aiCount = 1; aiLevel = 1; aiType = 0; ingameAiLevel = 0;
+  aiCount = 1; aiAllies = 0; aiLevel = 1; aiType = 0; ingameAiLevel = 0;
   countPlayers = 0; countMaxSlots = 0;
   rounds = 1; tRex = -1;
   seed = 0;
@@ -189,6 +188,7 @@ export class RoomModel {
   actors = new Set<bigint>();
   startTick = 0n;
   startDate = 0;
+  movementReadyAt = 0;
   swapRound = false; preMatchCD = false; blockedClan = false; changingSlots = false; competitive = false; roundEnding = false; activeC4 = false;
   /** [web] clan-war match (etapa B): the two teams seated here. resetBattleInfo sends them back to READY (releaseClanMatch) */
   clanMatch: { teams: ClanTeam[] } | null = null;
@@ -196,8 +196,7 @@ export class RoomModel {
   lastChangeTeam = Date.now();
   lastPingSync = Date.now();
   kickedPlayersHost = new Map<bigint, number>();
-  kickedPlayersVote: bigint[] = [];
-  /** last 5146 SENDPING array of each reporter slot (b[i] = ping of slot i, 255 = unknown): voteLeader picks the best-ping candidate from them */
+  /** last 5146 SENDPING array of each reporter slot (b[i] = ping of slot i, 255 = unknown): /ping (playerCommands.pingOf) reads them */
   pingReports = new Map<number, Uint8Array>();
   requestRoomMaster: bigint[] = [];
   /** seat of each player who left the running match (removePlayer), used by addPlayer to keep the team on re-entry */
@@ -385,18 +384,13 @@ export class RoomModel {
     return s.id;
   }
 
-  /**
-   * [web] /signal admission (web/signal.ts signalGate): only a slot of this room's running match, with its account sitting in it, may join
-   * the P2P mesh, and only the leader as the host. Without it a stranger with the (public) room key could sit in an empty slot, e.g. the
-   * observer seats 16 / 17 the host accepts without a nick, and watch or shoot. `playerId` = the account of the socket's ticket
-   *: it must be the one sitting in that slot, online.
-   */
-  maySignal(role: "host" | "guest", slot: number, playerId: bigint): boolean {
+  /** Battle tickets only admit the account occupying an active slot of this room. */
+  mayJoinMatch(slot: number, playerId: bigint): boolean {
     if (this.state < RoomState.LOADING || this.state > RoomState.BATTLE_END) return false;
     const s = this.getSlot(slot);
     const a = s && s.playerId > 0n && s.playerId === playerId ? this.svc.getAccount(s.playerId) : null;
     if (!s || !a || a.room !== this || a.slotId !== slot || s.state < SlotState.LOAD) return false;
-    return role === "guest" || this.leader === slot;
+    return true;
   }
 
   // ---- broadcast ----

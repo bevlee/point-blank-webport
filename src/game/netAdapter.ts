@@ -1,3 +1,6 @@
+import type {CombatState,CombatEvent,CombatAction} from "../net/combat";
+import type { PropState } from "../net/propState";
+import type { MovementState } from "../net/movement";
 import type { HitZone, Team } from "./types";
 
 /*
@@ -53,6 +56,8 @@ export interface PlayerState {
   zoomType?: number;
   /** this fire is a heavy knife attack (RMB); web extension: ActionState.value bit 7 while alive (old peers ignore it) */
   heavy?: boolean;
+  /** a plant / defuse hold in progress (net: MissionData; the server match times it and decides) */
+  mission?: { site: number; defuse: boolean; id: number };
   /** equipped character itemId (net: RESPAWN 5138 of the slot); absent = the team default model */
   chara?: number;
   /** AI slot: simulated by the match host (net/battle.ts FLAG_BOT, action bit 5) and replicated like a player */
@@ -72,6 +77,9 @@ export interface HitEvent {
   helmetPenetrate: number;
   falloff: number;
   point: Vec3;
+  /** where the shot started: the shooter's eye, or a blast's centre. The server-hosted match checks it against the shooter's
+   *  position and the map walls (matchCore.ts hitGeometryOk); absent = `point` (an old sender: the server refuses the hit) */
+  origin?: Vec3;
   t: number;
   /** Helmet blocked the hit (it pops off) — computed by attacker's client, trusted by victim's client */
   helmetBlocked?: boolean;
@@ -170,12 +178,18 @@ export interface NetAdapter {
   sendPickup?(e: WeaponDropEvent): void;
   sendRadio?(e: RadioEvent): void;
   /** a breakable map prop (mapProps index) broke here: tell the other players */
-  sendPropBreak?(index: number): void;
-  onRemotePropBreak?(cb: (index: number) => void): () => void;
+  onRemoteVisibility?(cb:(id:string,visible:boolean)=>void):()=>void;
+  onCombat?(cb:(s:CombatState)=>void):()=>void;
+  onCombatEvent?(cb:(e:CombatEvent)=>void):()=>void;
+  sendCombat?(a:CombatAction):void;
+  onProps?(cb: (state:PropState)=>void):()=>void;
   /** Destroy: our bullet hit an enemy objective (server object id); the host applies it and the 5167 bars come back to everyone */
-  sendObjectiveHit?(objectId: number, damage: number, point: [number, number, number]): void;
-  /** the same for a bot of ours (the host's AI slot `slot`): it rides that bot's record */
-  sendBotObjectiveHit?(slot: number, objectId: number, damage: number, point: [number, number, number]): void;
+  /** movement trace batches (src/net/moveTrace.ts): the server runs the same steps and measures the disagreement */
+  onMovement?(cb: (state: MovementState) => void): () => void;
+  sendMovement?(bytes: Uint8Array): void;
+  sendMoveTrace?(bytes: Uint8Array): void;
+  /** `origin` = the shooter's eye (the match server checks the shot from there, like a hit on a player) */
+  sendObjectiveHit?(objectId: number, damage: number, point: [number, number, number], origin?: [number, number, number]): void;
   onRemoteDrop?(cb: (e: WeaponDropEvent) => void): () => void;
   onRemotePickup?(cb: (e: WeaponDropEvent) => void): () => void;
   onRemoteRadio?(cb: (e: RadioEvent) => void): () => void;
@@ -185,28 +199,6 @@ export interface NetAdapter {
   /** Dropped-weapon position stream (net only): our own drops out, the other players' in. */
   sendDropped?(e: DroppedSyncEvent): void;
   onRemoteDropped?(cb: (e: DroppedSyncEvent) => void): () => void;
-  /**
-   * AI slots (AI rooms online): the bots live in ONE client, the P2P match host, which sends them as slot records through its
-   * own link; the others only render them (RemoteActor) and their hits on a bot reach the host as ordinary hits. A host
-   * change moves the bots with it (onBotHost).
-   */
-  readonly isBotHost?: boolean;
-  /** free slots for bots of these teams (parity = team), one per entry; fewer when the room has no free slot left */
-  allocBotSlots?(teams: Team[]): number[];
-  /** the bot slots this client simulates are the given ones from now on (host change: adopt) / none (released) */
-  claimBots?(slots: number[]): void;
-  releaseBots?(): void;
-  /** the room seated a player on the slot of one of our bots: the game drops the bot (id = "slot<N>") */
-  onBotYield?(cb: (id: string) => void): () => void;
-  /** last replicated state of every bot slot seen (adoption after a host change) */
-  botSnapshot?(): PlayerState[];
-  /** the 25 Hz tick (or an event) of the bots is due */
-  botSendDue?(): boolean;
-  sendBotStates?(states: PlayerState[]): void;
-  /** a bot of ours died: its dead state carries the killer mark every peer turns into the kill */
-  sendBotKill?(e: KillEvent): void;
-  /** this client became (true) / stopped being (false) the match host mid-battle */
-  onBotHost?(cb: (host: boolean) => void): () => void;
   /** drop index range of the room counter (Server.Match MaxDropWpnCount; offline 31) */
   readonly dropMaxIndex?: number;
   dispose(): void;

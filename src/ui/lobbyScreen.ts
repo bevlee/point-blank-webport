@@ -20,7 +20,7 @@ const CSS = `
 #pbnet{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;
   background:radial-gradient(ellipse at top,#1d2733,#07090c);color:#dfe6ee;font:14px/1.4 system-ui,sans-serif}
 #pbnet.hidden{display:none}
-#pbnet .card{width:min(920px,calc(100vw - 32px));max-height:calc(100vh - 32px);overflow:auto;
+#pbnet .card{width:min(920px,calc(100 * var(--pb-vw, 1vw) - 32px));max-height:calc(100 * var(--pb-vh, 1vh) - 32px);overflow:auto;
   background:#0f151cdd;border:1px solid #2c3a48;border-radius:10px;padding:20px;box-shadow:0 10px 40px #000a}
 #pbnet h1{margin:0 0 4px;font-size:20px;color:#ffb347;letter-spacing:.5px}
 #pbnet h2{margin:18px 0 8px;font-size:15px;color:#9fc3e6}

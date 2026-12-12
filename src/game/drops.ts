@@ -1,6 +1,6 @@
 import * as THREE from "three";
 import type RAPIER from "@dimforge/rapier3d-compat";
-import { DropField, type DroppedWeapon, type Vec3 } from "../gameplay/pbDrop";
+import { DropField, DROP_MOTION, dropLaunch, type DroppedWeapon, type Vec3 } from "../gameplay/pbDrop";
 import { createWeaponModel } from "../weapons/worldModel";
 import { WORLD_ONLY_QUERY } from "./types";
 
@@ -12,11 +12,7 @@ import { WORLD_ONLY_QUERY } from "./types";
  * collision, computed the same way on every client (no position stream).
  */
 
-const GRAVITY = 9.8;
-const TOSS_SPEED = 1.6; // m/s forward [RECRIADO]
-const TOSS_UP = 1.2;
-const HAND_HEIGHT = 1.0; // m above the feet [RECRIADO]
-const REST = 0.04; // model half-thickness above the floor
+const GRAVITY=DROP_MOTION.gravity, REST=DROP_MOTION.rest;
 
 interface Visual {
   root: THREE.Group;
@@ -36,15 +32,14 @@ export class DropVisuals {
 
   /** Spawns the weapon at the dropper (feet + yaw) and returns the drop record. */
   spawn(d: Omit<DroppedWeapon, "t" | "pickable" | "alpha" | "idx" | "pos"> & { idx?: number }, feet: Vec3, yaw: number): DroppedWeapon {
-    const fx = -Math.sin(yaw), fz = -Math.cos(yaw);
-    const pos = { x: feet.x + fx * 0.3, y: feet.y + HAND_HEIGHT, z: feet.z + fz * 0.3 };
+    const {pos,vel}=dropLaunch(feet,yaw);
     const w = this.field.add({ ...d, pos });
     this.removeVisual(w.idx); // a reused ring index replaces the old weapon
     const root = new THREE.Group();
     root.position.set(pos.x, pos.y, pos.z);
     root.rotation.set(0, yaw + Math.PI / 2, 0);
     this.scene.add(root);
-    const v: Visual = { root, vel: new THREE.Vector3(fx * TOSS_SPEED, TOSS_UP, fz * TOSS_SPEED), resting: false, mats: [] };
+    const v: Visual = { root, vel: new THREE.Vector3(vel.x,vel.y,vel.z), resting: false, mats: [] };
     this.vis.set(w.idx, v);
     const g = (this.gen.get(w.idx) ?? 0) + 1;
     this.gen.set(w.idx, g);

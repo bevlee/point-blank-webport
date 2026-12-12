@@ -370,6 +370,8 @@ export interface WeaponHudState {
   /** silencer extension on (MK23 / MP5K) */
   silencer?: boolean;
   aiming: boolean;
+  /** The aiming overlay owns the reticle, including when spectating another weapon. */
+  aimOverlay: boolean;
   /** sniper scope overlay is visible (hide crosshair) */
   scoped: boolean;
   /** WeaponDotLaser shown (hide the screen crosshair, OnApplyCrosshair 0xa6585f) */

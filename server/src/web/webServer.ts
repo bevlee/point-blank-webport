@@ -1,22 +1,23 @@
 // The one HTTP/WebSocket front of the TS servers (port 8090):
 //   ws://HOST:PORT/tcp?target=auth|game1|game2|game3  -> 1 WebSocket = 1 PB session, straight into Auth/Game (no TCP hop)
-//   ws://HOST:PORT/signal?room=&role=&slot=           -> WebRTC signaling of the leader-hosted match (signal.ts, PB_MATCH_MODE=p2p)
 //   ws://HOST:PORT/match?room=&slot=                  -> the server-hosted match (../match/serverMatch.ts)
 //   GET  /health                                      -> JSON with live session counts
 //   POST /api/register, POST /api/login               -> account HTTP API (bcrypt + Postgres, ./accounts)
 import http from "node:http";
 import { accountLoadouts } from "./loadouts.ts";
+import { adminReports } from "./adminReports.ts";
 import type net from "node:net";
 import { WebSocketServer } from "ws";
 import { config } from "../config.ts";
 import { pool } from "../db.ts";
-import { handleSignal, signalStats } from "./signal.ts";
 import { handleMatch, matchStats } from "../match/serverMatch.ts";
-import { credentialsSchema } from "./accounts/validation.ts";
-import { registerAccount, loginAccount, AccountApiError } from "./accounts/accounts.ts";
+import { credentialsSchema, sessionSchema } from "./accounts/validation.ts";
+import { registerAccount, loginAccount, resumeLocalAccount, AccountApiError } from "./accounts/accounts.ts";
 import { isRateLimited } from "./accounts/rateLimit.ts";
 import { WsSocket } from "./wsSocket.ts";
 import { IpCap } from "./guard.ts";
+import { ensureGuestSchema, guestSecret, guestCookie, openWebSession } from "./accounts/guest.ts";
+import { sharedUserId, sharedAuthLinks } from "./accounts/sharedAuth.ts";
 
 /** target name ("auth", "game1".."game3") -> session acceptor of that server */
 export type Acceptors = Record<string, (sock: net.Socket) => void>;
@@ -27,6 +28,7 @@ const live = { tcp: 0 };
 // Own table, does not touch the server's accounts schema. Holds the real password hash for the web account flow;
 // accounts.password stays a throwaway value since the game server only authenticates by token.
 export async function ensureAccountSchema(): Promise<void> {
+  await ensureGuestSchema();
   await pool.query(`CREATE TABLE IF NOT EXISTS player_loadouts (
     owner_id bigint PRIMARY KEY REFERENCES accounts(player_id) ON DELETE CASCADE,
     data jsonb NOT NULL
@@ -58,6 +60,7 @@ function setApiCors(req: http.IncomingMessage, res: http.ServerResponse): void {
   const origin = req.headers.origin;
   if (origin && isAllowedOrigin(origin)) {
     res.setHeader("Access-Control-Allow-Origin", origin);
+    res.setHeader("Access-Control-Allow-Credentials", "true");
     res.setHeader("Vary", "Origin");
   }
   res.setHeader("Access-Control-Allow-Methods", "POST, OPTIONS");
@@ -87,7 +90,32 @@ function sendJson(res: http.ServerResponse, status: number, body: unknown): void
 
 async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, pathname: string): Promise<void> {
   const ip = clientIp(req) || "unknown";
+  res.setHeader("Cache-Control", "no-store");
   try {
+    if (req.method === "POST" && (pathname === "/api/session" || pathname === "/api/guest")) {
+      if (isRateLimited(`session:${ip}`, 30)) throw new AccountApiError(429, "too many requests, slow down");
+      const body = sessionSchema.parse(await readJsonBody(req));
+      const cookie = req.headers.cookie ?? "";
+      let userId: string | null = null;
+      let sharedUnavailable = false;
+      if (pathname === "/api/session" && config.sharedAuthUrl) {
+        try { userId = await sharedUserId(config.sharedAuthUrl, cookie, config.sharedAuthCookiePrefix); }
+        catch { sharedUnavailable = true; }
+      }
+      const origin = req.headers.origin ?? config.webOrigins[0] ?? "http://127.0.0.1:8000";
+      const auth = config.sharedAuthUrl ? sharedAuthLinks(config.sharedAuthUrl, origin + "/") : null;
+      if (!userId && body.token && pathname === "/api/session") {
+        const local = await resumeLocalAccount(body.token);
+        if (local) { sendJson(res, 200, { ...local, kind: "local", auth }); return; }
+      }
+      if (sharedUnavailable) throw new AccountApiError(503, "Could not reach Bevsoft. Retry or continue as a guest.");
+      const opened = await openWebSession(guestSecret(cookie), userId, body.name);
+      if (!opened) { sendJson(res, 200, { kind: "choose-name", auth }); return; }
+      const header = guestCookie(opened.cookie, origin.startsWith("https:"));
+      if (header) res.setHeader("Set-Cookie", header);
+      sendJson(res, 200, { ...opened.session, auth });
+      return;
+    }
     if (req.method === "POST" && pathname === "/api/register") {
       if (isRateLimited(`register:${ip}`)) throw new AccountApiError(429, "too many requests, slow down");
       const body = credentialsSchema.parse(await readJsonBody(req));
@@ -108,6 +136,13 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, pa
       sendJson(res, 200, { loadouts: await accountLoadouts(body.token, pathname === "/api/loadouts" && "loadouts" in body ? body.loadouts : undefined) });
       return;
     }
+    if (req.method === "POST" && pathname === "/api/admin/reports") {
+      if (isRateLimited(`admin:${ip}`, 60)) throw new AccountApiError(429, "too many requests, slow down");
+      const body = await readJsonBody(req);
+      if (!body || typeof body !== "object" || !("token" in body) || typeof body.token !== "string" || body.token.length > 128) throw new AccountApiError(401, "Sign in to the game first.");
+      sendJson(res, 200, { reports: await adminReports(body.token) });
+      return;
+    }
     sendJson(res, 404, { error: "not found" });
   } catch (err) {
     if (err instanceof AccountApiError) {
@@ -115,7 +150,9 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, pa
       return;
     }
     if (err && typeof err === "object" && "issues" in err) {
-      sendJson(res, 400, { error: "validation failed", details: (err as { issues: unknown }).issues });
+      const issues = err.issues;
+      const first = Array.isArray(issues) ? issues[0] : null;
+      sendJson(res, 400, { error: first && typeof first.message === "string" ? first.message : "validation failed" });
       return;
     }
     console.error(err);
@@ -129,7 +166,7 @@ export async function startWebServer(acceptors: Acceptors, host = config.webHost
     if (!url) { res.writeHead(400); res.end("invalid request target"); return; }
     if (url.pathname === "/health") {
       res.writeHead(200, { "content-type": "application/json", "access-control-allow-origin": "*" });
-      res.end(JSON.stringify({ ok: true, targets: Object.keys(acceptors), live, signal: signalStats(), match: matchStats() }));
+      res.end(JSON.stringify({ ok: true, targets: Object.keys(acceptors), live, match: matchStats() }));
       return;
     }
     if (url.pathname === "/ready") {
@@ -148,10 +185,10 @@ export async function startWebServer(acceptors: Acceptors, host = config.webHost
       return;
     }
     res.writeHead(404, { "content-type": "text/plain" });
-    res.end("web front: use ws /tcp?target=auth|game1..3, /signal?room=&role=&slot= or POST /api/register|login\n");
+    res.end("Not Found\n");
   });
 
-  // maxPayload: a PB frame / UDP datagram / signaling message is far below 64 KiB (ws defaults to 100 MiB)
+  // maxPayload: a PB frame / match datagram is far below 64 KiB (ws defaults to 100 MiB)
   const wss = new WebSocketServer({ noServer: true, perMessageDeflate: false, maxPayload: 64 * 1024 });
   const ipCap = new IpCap(config.webMaxConnPerIp);
   httpServer.on("upgrade", (req, socket, head) => {
@@ -160,16 +197,14 @@ export async function startWebServer(acceptors: Acceptors, host = config.webHost
     if (!url) { refuse("400 Bad Request"); return; }
     const target = url.searchParams.get("target") ?? "";
     const ip = clientIp(req);
-    const known = url.pathname === "/signal" || url.pathname === "/match" || (url.pathname === "/tcp" && acceptors[target]);
+    const known = url.pathname === "/match" || (url.pathname === "/tcp" && acceptors[target]);
     if (!known) { refuse(); return; }
     // Browser origins must be allowed; tools without Origin still require protocol authentication.
     const origin = req.headers.origin;
     if (origin && !isAllowedOrigin(origin)) { log(`ws origin refused: ${origin}`); refuse("403 Forbidden"); return; }
     if (!ipCap.acquire(ip)) { log(`too many connections from ${ip}`); refuse("429 Too Many Requests"); return; }
     socket.once("close", () => ipCap.release(ip));
-    if (url.pathname === "/signal") {
-      wss.handleUpgrade(req, socket, head, (ws) => handleSignal(ws, url, log));
-    } else if (url.pathname === "/match") {
+    if (url.pathname === "/match") {
       wss.handleUpgrade(req, socket, head, (ws) => handleMatch(ws, url, log));
     } else if (url.pathname === "/tcp" && acceptors[target]) {
       const accept = acceptors[target];

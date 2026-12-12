@@ -1,0 +1,124 @@
+import { readFileSync } from 'node:fs';
+import { randomBytes } from 'node:crypto';
+import { Http3Server, type WebTransportSession } from '@fails-components/webtransport';
+import { admitMatchPeer, type MatchPeerLink } from './serverMatch.ts';
+import { encodeMatchFrame, readMatchFrames } from '../../../src/net/webTransportFrames.ts';
+import { MatchSequence } from '../../../src/net/matchSequence.ts';
+
+interface ListenerOptions {
+  host: string; port: number; certFile: string; keyFile: string;
+  origins: readonly string[];
+  log?: (message: string) => void;
+}
+const isRecord = (x: unknown): x is Record<string, unknown> => typeof x === 'object' && x !== null;
+function request(header: unknown, origins: readonly string[]): URL | null {
+  if (!isRecord(header) || typeof header[':path'] !== 'string' || typeof header.origin !== 'string' || !origins.includes(header.origin)) return null;
+  const url = URL.parse(header[':path'], 'https://match.invalid');
+  return url?.pathname === '/match-wt' ? url : null;
+}
+
+export async function startWebTransportServer(options: ListenerOptions): Promise<{ close(): void; port: number }> {
+  if (!options.origins.length) throw new Error('WebTransport requires explicit allowed origins');
+  const server = new Http3Server({ host: options.host, port: options.port, secret: randomBytes(32).toString('hex'), cert: readFileSync(options.certFile, 'utf8'), privKey: readFileSync(options.keyFile, 'utf8'), defaultDatagramsReadableMode: 'bytes', maxConnections: 128 });
+  server.setRequestCallback(async ({ header }: { header: unknown }) => ({ status: request(header, options.origins) ? 200 : 403, path: '/match-wt' }));
+  const sessions = server.sessionStream('/match-wt').getReader();
+  const active = new Set<WebTransportSession>();
+  let stopped = false;
+  const log = options.log ?? (() => {});
+  const accept = async (): Promise<void> => {
+    while (!stopped) {
+      const next = await sessions.read();
+      if (next.done) return;
+      const session = next.value;
+      const header: unknown = 'header' in session ? session.header : null;
+      const url = request(header, options.origins);
+      if (!url || active.size >= 128) { session.close({ closeCode: 1008, reason: 'refused' }); continue; }
+      active.add(session);
+      void serveSession(session, url, log).catch(error => log(`webtransport: ${error instanceof Error ? error.message : 'session failed'}`)).finally(() => active.delete(session));
+    }
+  };
+  server.startServer();
+  await server.ready;
+  void accept().catch(error => { if (!stopped) log(`webtransport listener: ${String(error)}`); });
+  // Mounted cert-manager files change on renewal. Reload without retaining private key material in logs.
+  let cert = readFileSync(options.certFile, 'utf8');
+  const renewal = setInterval(() => {
+    try {
+      const next = readFileSync(options.certFile, 'utf8');
+      if (next !== cert) { server.updateCert(next, readFileSync(options.keyFile, 'utf8'), false); cert = next; }
+    } catch { log('webtransport: certificate reload failed'); }
+  }, 60000);
+  renewal.unref();
+  return { port: server.address()?.port ?? options.port, close() { stopped = true; clearInterval(renewal); for (const session of active) session.close({ closeCode: 1001, reason: 'server stopping' }); server.stopServer(); } };
+}
+
+async function serveSession(session: WebTransportSession, url: URL, log: (message: string) => void): Promise<void> {
+  const incoming = session.incomingBidirectionalStreams.getReader();
+  let link: MatchPeerLink | null = null, done = false, queued = 0;
+  let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  const sequence = new MatchSequence();
+  const close = (code: number, reason: string): void => {
+    if (done) return;
+    done = true; link?.disconnect();
+    const control = encodeMatchFrame({ kind: 'control', data: new TextEncoder().encode(JSON.stringify({ t: 'close', code, reason })) });
+    const timer = setTimeout(() => session.close({ closeCode: code, reason: reason.slice(0, 120) }), 100);
+    timer.unref();
+    if (writer) void writer.write(control).then(() => { clearTimeout(timer); session.close({ closeCode: code, reason: reason.slice(0, 120) }); }, () => {});
+    else { clearTimeout(timer); session.close({ closeCode: code, reason: reason.slice(0, 120) }); }
+  };
+  const timer = setTimeout(() => close(4005, 'NO_TICKET'), 5000); timer.unref();
+  const completion = session.closed.then(() => { done = true; link?.disconnect(); }, () => { done = true; link?.disconnect(); });
+  try {
+    await session.ready;
+    const first = await incoming.read(); if (first.done || done) return;
+    const streamWriter = first.value.writable.getWriter();
+    writer = streamWriter;
+    const frames = readMatchFrames(first.value.readable);
+    const auth = await frames.next();
+    if (auth.done || auth.value.kind !== 'control') { close(4005, 'BAD_TICKET'); return; }
+    const claims: unknown = JSON.parse(new TextDecoder('utf-8', { fatal: true }).decode(auth.value.data));
+    if (!isRecord(claims) || claims.t !== 'auth' || claims.protocol !== 'pb-match-v2') { close(4005, 'BAD_PROTOCOL'); return; }
+    if (done) return;
+    const datagrams = session.datagrams.writable.getWriter();
+    link = admitMatchPeer(url.searchParams.get('room') ?? '', Number(url.searchParams.get('slot')), claims.ticket, {
+      kind: 'webtransport',
+      close,
+      send(data, reliable) {
+        if (done) return;
+        const wire = sequence.encode(data);
+        if (!reliable && wire.length <= session.datagrams.maxDatagramSize) {
+          if ((datagrams.desiredSize ?? 0) > 0) void datagrams.write(wire).catch(() => close(1011, 'WRITE_FAILED'));
+          return;
+        }
+        if (!reliable && queued) return;
+        const frame = encodeMatchFrame({ kind: 'packet', data: wire });
+        if (queued + frame.length > 512 * 1024) { close(1008, 'SLOW_READER'); return; }
+        queued += frame.length;
+        void streamWriter.write(frame).catch(() => close(1011, 'WRITE_FAILED')).finally(() => { queued -= frame.length; });
+      },
+    }, log);
+    if (!link || done) return;
+    clearTimeout(timer);
+    await streamWriter.write(encodeMatchFrame({ kind: 'control', data: new TextEncoder().encode('{"t":"ready"}') }));
+    const peer = link;
+    const receive = (wire: Uint8Array, reliable: boolean): void => {
+      if (done) return;
+      const packet = sequence.decode(wire, reliable);
+      if (packet) peer.receive(packet.data, packet.staleState);
+    };
+    const reliable = async (): Promise<void> => { for await (const frame of frames) { if (frame.kind !== 'packet') throw new Error('unexpected control'); receive(frame.data, true); } };
+    const unreliable = async (): Promise<void> => {
+      const reader = session.datagrams.readable.getReader();
+      try { while (!done) { const next = await reader.read(); if (next.done) return; receive(next.value, false); } }
+      finally { reader.releaseLock(); }
+    };
+    const extraStreams = async (): Promise<void> => { const extra = await incoming.read(); if (!extra.done) close(1008, 'EXTRA_STREAM'); };
+    const extraUnidirectional = async (): Promise<void> => {
+      const reader = session.incomingUnidirectionalStreams.getReader();
+      try { const next = await reader.read(); if (!next.done) close(1008, 'EXTRA_STREAM'); }
+      finally { reader.releaseLock(); }
+    };
+    await Promise.race([reliable(), unreliable(), extraStreams(), extraUnidirectional(), completion]);
+  } catch { close(1008, 'INVALID_MATCH_DATA'); }
+  finally { clearTimeout(timer); close(1000, 'closed'); await completion; incoming.releaseLock(); }
+}

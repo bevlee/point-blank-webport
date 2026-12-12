@@ -118,6 +118,6 @@ export const GM_MARK = "GM";
 /** `/ajuda` text, also shown at the end of the GM `:help` (every account sees it) */
 export const PLAYER_HELP = [
   "Commands: /w <nick> <text> whisper, /r <text> reply, /ping, /bloquear <nick>, /desbloquear <nick>.",
-  "/denunciar <nick> <hack|chat> [details], /votekick <nick> <hack|chat> (battle), /votelider [nick], /sim, /nao, /bug.",
+  "/denunciar <nick> <hack|chat> [details], /bug.",
   "Use quotes around nicknames containing spaces. A unique nickname prefix is enough.",
 ];

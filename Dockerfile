@@ -6,10 +6,22 @@ COPY server/package.json server/package-lock.json ./server/
 RUN npm --prefix server ci
 COPY . .
 FROM dependencies AS frontend-build
-ARG VITE_RELAY_ONLY=0
-RUN npm run build:prod
+ARG VITE_MATCH_WEBTRANSPORT_URL=""
+RUN VITE_MATCH_WEBTRANSPORT_URL="$VITE_MATCH_WEBTRANSPORT_URL" npm run build:prod
+
+# Build against the runtime libc; upstream ARM64 prebuilds target a newer glibc.
+FROM node:22-bookworm-slim AS webtransport-native
+RUN apt-get update && apt-get install -y --no-install-recommends cmake g++ clang-19 git python3 libicu-dev ninja-build
+WORKDIR /native
+COPY server/package.json server/package-lock.json ./
+RUN npm ci --omit=dev
+ENV CMAKE_BUILD_PARALLEL_LEVEL=2 CC=clang-19 CXX=clang++-19
+RUN cd node_modules/@fails-components/webtransport-transport-http3-quiche \
+    && node build.js extract-thirdparty \
+    && ../../.bin/cmake-js rebuild -O build_linux_arm64 --CDnapi_build_version=6 --parallel 2
 
 FROM node:22-bookworm-slim
+RUN apt-get update && apt-get install -y --no-install-recommends libicu72 && rm -rf /var/lib/apt/lists/*
 COPY deploy/install-nginx-debian.sh /tmp/install-nginx-debian.sh
 RUN sh /tmp/install-nginx-debian.sh && rm /tmp/install-nginx-debian.sh
 ENV NODE_ENV=production PB_NO_TCP=1 PB_WEB_HOST=0.0.0.0 PB_WEB_PORT=8090
@@ -18,11 +30,13 @@ COPY package.json package-lock.json ./
 RUN npm ci --omit=dev
 COPY server/package.json server/package-lock.json ./server/
 RUN npm --prefix server ci --omit=dev
+COPY --from=webtransport-native /native/node_modules/@fails-components/webtransport-transport-http3-quiche/build_linux_arm64/Release/webtransport.node /app/server/node_modules/@fails-components/webtransport-transport-http3-quiche/build/Release/webtransport.node
 COPY src ./src
 COPY server/src ./server/src
 COPY server/runtime ./server/runtime
 COPY --from=frontend-build /app/dist ./dist
 COPY deploy/kubernetes-nginx.conf ./deploy/kubernetes-nginx.conf
+COPY deploy/bootstrap-assets.mjs ./deploy/bootstrap-assets.mjs
 USER node
 EXPOSE 8080 8090
 CMD ["node", "server/src/main.ts"]

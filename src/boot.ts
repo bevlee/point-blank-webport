@@ -1,12 +1,13 @@
-// Entry point: account screen (register/login via account-api) -> lobby, inventory and shop -> room
+// Entry point: server-owned guest or optional account -> lobby, inventory and shop -> room
 // -> battle (main.ts startGame) -> room -> lobby. Lobby: the Point Blank Cross screens (src/lobby/screensCross, default);
 // ?lobby=web = simple table lobby (LobbyScreen, test utility).
 // ?play (or #play) skips straight to the map with local bots; ?manual shows the old token login form.
 import "./assetBoot.ts"; // first: the production asset map hooks (no-op without VITE_ASSET_BASE)
+import { installViewport } from "./ui/viewport.ts";
+installViewport(); // before any resize listener: portrait phones get the landscape page turned 90 degrees
 import "./net/errorRing.ts"; // last 20 console errors for the bug report (/bug)
 import { LobbyScreen, respawnEquipFor, type LobbyScreenOptions } from "./ui/lobbyScreen.ts";
-import { aiSkill } from "./lobby/core/controller.ts";
-import { showAccountScreen } from "./ui/accountScreen.ts";
+import { enterPlayerSession } from "./ui/playerEntry.ts";
 import { installFullscreen } from "./ui/fullscreen.ts";
 import { openDevLauncher, resetDevParams, takeDevSaved } from "./ui/devLauncher.ts";
 import { hideBattleLoading } from "./game/battleLoading.ts";
@@ -185,15 +186,24 @@ function playBattle(screen: LobbyScreenLike, net: PbBattleNet, room: RoomClient)
     }
   };
   room.onKicked = (why) => { prevKick?.(why); finish(); };
-  // the connection to the game server dropped mid-battle: leave the match and let the lobby show its "connection lost" notice (the game
-  // used to stay up on a dead link, the lobby screen with the message being hidden behind it)
+  // Keep the running battle and its listeners while Game restores the same server-owned slot.
   const conn = room.game.conn, prevClose = conn.onClose;
-  conn.onClose = (why) => { prevClose?.(why); if (!ended) { console.warn(`[battle] connection to the game server lost: ${why}`); finish(); } };
-  // AI room: the bots are simulated in ONE client, the P2P match host (game.ts Bot on slot ids, net/battle.ts sendBotStates), and
-  // replicated to the others as slot records; Server.Game knows no AI slot, so its DEATH scores miss the bot kills. Every peer
-  // gets the same kill events (the dead-state mark of the slot), so each local match keeps the same score.
-  const botRoom = room.isBotRoom;
-  room.onDeath = (d) => { prevDeath?.(d); if (!botRoom) handle?.game.setScore(d.frKills, d.ctKills); };
+  let restoringGame = false;
+  conn.onClose = (why) => {
+    if (ended || restoringGame) return;
+    if (conn.lastCloseCode !== null && ![1001, 1006, 1011, 1012, 1013].includes(conn.lastCloseCode)) {
+      prevClose?.(why); finish(); return;
+    }
+    restoringGame = true;
+    void room.game.reconnectBattle().then(() => {
+      if (ended) return;
+      console.info("[battle] game connection restored");
+    }).catch(() => {
+      if (!ended) { prevClose?.(why); finish(); }
+    }).finally(() => { restoringGame = false; });
+  };
+  // Game supplies authoritative scores for human and AI kills.
+  room.onDeath = (d) => { prevDeath?.(d); handle?.game.setScore(d.frKills, d.ctKills); };
 
   // Original lobby: inventory + equipped loadout (6150/3082) for the respawn weapon change (T) and the first life.
   const player = screen.player;
@@ -218,10 +228,7 @@ function playBattle(screen: LobbyScreenLike, net: PbBattleNet, room: RoomClient)
       localTeam: (slot % 2) as 0 | 1,
       localName: room.slots[slot]?.nick || `slot ${slot + 1}`,
       localRank: player?.state.profile?.rank,
-      // AI room: AiCount enemies on the other team at AiLevel (lobby2017 aiSkill); guests don't know AiCount yet -> 8.
-      // botAllies [RECRIADO]: leader-local choice (room.ai.allies, never sent to the server); guests default to 0.
-      ...(botRoom ? { botCount: (room.ai?.count ?? 8) + (room.ai?.allies ?? 0), botSkill: aiSkill(room.ai?.level ?? 1), botAllies: room.ai?.allies ?? 0 } : {}),
-      // Server owns the round: kill goal ends it there, the leader's clock ends it via TIMERSYNC 0.
+      // The server owns kill goals and round expiry.
       // Bomb Mission: the rounds are the room's ROUNDS count, the server ends each one (5155) and restarts it (5153)
       match: ROUND_MATCH_MODE[room.room?.roomType ?? -1]
         ? { mode: ROUND_MATCH_MODE[room.room!.roomType], roundLimit: ROUNDS[kt & 15] ?? 3, killLimit: 0, timeLimit: (TIMES_MIN[(kt >> 4) & 15] ?? 3) * 60, endScreen: Infinity }
@@ -297,8 +304,8 @@ if (params.has("playtest") || params.has("play") || location.hash === "#play") {
   // token form (no account-api session): the simple table lobby (the 2017 flow needs a session)
   openLobby();
 } else {
-  // login: the account card (ui/accountScreen.ts) on the Point Blank Cross login art
-  void showAccountScreen().then((session) => openLobby(session)).catch(fatal);
+  // Resume this browser's guest or verified account; creating an account is optional.
+  void enterPlayerSession().then((session) => openLobby(session)).catch(fatal);
 }
 
 function openLobby(session?: LobbyScreenOptions["session"]): void {

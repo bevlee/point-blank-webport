@@ -21,6 +21,7 @@ import { Team } from "./roomModel.ts";
 import type { GameClient } from "./gameServer.ts";
 import { isReservedNick } from "../web/accounts/validation.ts";
 import { enforceRoomWeapons } from "../../../src/game/respawnSelect.ts";
+import { isWeaponVariant } from "../../../src/lobby/equipment/variants.ts";
 
 const log = (m: string) => console.log(`${new Date().toISOString()} [game-ts] ${m}`);
 const W = (n = 64) => new PacketWriter(n);
@@ -90,6 +91,8 @@ export function getGoods(cart: { goodId: number; buyType: number }[]): { goods: 
   const pass = (list: GoodsItem[]): boolean => {
     for (const g of list) for (const it of cart) {
       if (it.goodId !== g.id || found.has(g.id)) continue;
+      // [web] weapon variants are skins earned in matches, never bought or gifted (src/lobby/equipment/variants.ts)
+      if (isWeaponVariant(g.item.id)) return false;
       // [web] a price of 1 is Shop.dat's not-for-sale mark (ShopStore.ts NOT_FOR_SALE_PRICE): never bought for 1
       if (it.buyType === 2 && g.priceGold > 1) gold += g.priceGold;
       else if (it.buyType === 1 && g.priceCash > 1) cash += g.priceCash;

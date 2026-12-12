@@ -31,7 +31,7 @@ export interface ScoreRow {
   objects: number;
   alive: boolean;
   local: boolean;
-  /** room leader = the P2P host (net/roomClient leaderSlot); Tab shows a tag next to the nick */
+  /** room leader = the match server (net/roomClient leaderSlot); Tab shows a tag next to the nick */
   leader?: boolean;
   /** patente of the player's room slot (Tab icon); undefined = unknown */
   rank?: number;

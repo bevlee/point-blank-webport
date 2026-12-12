@@ -1,3 +1,5 @@
+import {weaponBase} from "../lobby/equipment/variants";
+import type {CombatState} from "../net/combat";
 import { C4_ITEM_ID, isMissionWeapon } from "./mission";
 import * as THREE from "three";
 import type RAPIER from "@dimforge/rapier3d-compat";
@@ -9,6 +11,7 @@ import { explosionHits } from "./explosion";
 import { classSkipsWallTest, secondWallStops, wallDamageThickness, wallPenetrates } from "./penetration";
 import { GrenadePhysics, grenadeArmed, type LiveGrenade } from "./grenade";
 import { ScopeOverlay } from "./scope";
+import { aimStyle, magnifiedFov } from "./aimPresentation";
 import { LaserSight } from "./laser";
 import { loadWeaponFx, weaponFxInfo } from "./sights";
 import {
@@ -196,6 +199,8 @@ export class WeaponSystem {
   private reloadWasDown = false;
   private switchTimer = 0; // counts down the Change (draw) state: changeTime / pbSwapScale
   private switchTotal = 0;
+  serverOwned = false;
+  onServerTrigger:(()=>void)|null=null;
   private itemFx: PbItemEffects = {};
   private reloading = false;
   private reloadTimer = 0;
@@ -819,20 +824,23 @@ export class WeaponSystem {
     const od = this.obsDef && this.obs ? this.obsDef : null;
     const vdef = od ?? s?.def;
     const gun = vdef && vdef.family !== "KNIFE" && vdef.family !== "GRENADE" && !isMissionWeapon(vdef.id);
-    if (vdef) this.scope.setWeapon(vdef.id);
+    const style = vdef ? aimStyle(vdef) : "clean";
+    if (vdef) this.scope.setWeapon(vdef.id, style);
     if (od) {
-      this.aiming = !!(gun && this.obs!.aiming && this.obs!.reloadT < 0);
-      this.scoped = this.aiming && !!od.params.scope && this.time >= this.obsBoltUntil;
+      this.aiming = !!(gun && style !== "clean" && this.obs!.aiming && this.obs!.reloadT < 0);
+      this.scoped = this.aiming && style === "scope" && this.time >= this.obsBoltUntil;
     } else {
       const aimPress = !!input.aim && !this.aimWasDown;
       this.aimWasDown = !!input.aim;
       if (!gun || switching || input.cancelZoom) this.setZoom(false);
       else if (aimPress && !this.reloading) this.pressZoom(s!.def);
-      this.aiming = !!(gun && this.zoomOn && !this.reloading && !switching);
-      this.scoped = this.aiming && !!s!.def.params.scope && this.time >= this.boltUntil;
+      this.aiming = !!(gun && style !== "clean" && this.zoomOn && !this.reloading && !switching);
+      this.scoped = this.aiming && style === "scope" && this.time >= this.boltUntil;
     }
-    const targetFov = this.aiming && (vdef!.params.scope ? this.scoped : true)
-      ? (this.scoped ? this.scope.fov(vdef!.params.zoomFov ?? this.baseFov) : vdef!.params.zoomFov ?? this.baseFov) : this.baseFov;
+    const scopeFov = vdef?.params.zoomFov;
+    const targetFov = this.scoped
+      ? this.scope.fov(scopeFov && scopeFov > 0 ? scopeFov : magnifiedFov(this.baseFov, 4))
+      : this.baseFov;
     const cam = this.ctx.camera;
     if (!this.fovTween ? Math.abs(targetFov - cam.fov) > 0.01 : this.fovTween.to !== targetFov) {
       this.fovTween = { from: cam.fov, to: targetFov, t: 0 };
@@ -844,7 +852,7 @@ export class WeaponSystem {
       cam.updateProjectionMatrix();
       if (z.t >= T) this.fovTween = null;
     }
-    this.scope.setVisible(this.scoped);
+    this.scope.setVisible(this.aiming && (style !== "scope" || this.scoped));
     // MV / WV_Zoom_Breath: once, when the scope has been open 2 s (0x7412f0: timer < 2 <= timer + dt; reset when it closes)
     if (this.scoped && !od) {
       if (this.scopedFor < 2 && this.scopedFor + dt >= 2) this.audio.breath(this.ctx.isFemale?.() ?? false);
@@ -877,14 +885,14 @@ export class WeaponSystem {
     this.syncCamera(true);
 
     if (this.viewmodel) {
-      // _ZoomType 3 overlay (scope / DotSight): the viewer's own model is hidden for the whole zoom, 0x816c13 AddFlag(2)
+      // Only the sniper overlay hides the held weapon; other aiming modes keep it lowered.
       this.viewmodel.hidden = this.scoped || !this.viewmodelEnabled;
       // draw progress 0..1 -> Change clip time (the viewmodel plays the whole state over the swap time)
       this.viewmodel.switchT = this.switchTimer > 0 ? 1 - this.switchTimer / Math.max(0.001, this.switchTotal) : 1;
       this.viewmodel.silencerWanted = !!s?.silencer;
       this.viewmodel.reloadT = this.obs ? this.obs.reloadT : this.reloading ? 1 - this.reloadTimer / Math.max(0.001, this.reloadDuration) : -1;
-      // no Zoom-stance pose under the overlay: it would still be blending out (weapon centred) on the first unscoped frames
-      this.viewmodel.update(dt, cam, speed, grounded, (this.obs ? this.obs.aiming : this.aiming) && !this.scoped);
+      this.viewmodel.aimLowered = this.aiming && !this.scoped;
+      this.viewmodel.update(dt, cam, speed, grounded, false);
     }
     this.updateMines();
     this.grenades.update(dt);
@@ -1074,9 +1082,10 @@ export class WeaponSystem {
   /** RMB press: toggle zoom; scope weapons step ScopeOverlay levels (0 -> 1 -> .. -> MaxScopeLevel -> 0) */
   private pressZoom(def: WeaponDef) {
     if (def.params.ext?.type === "Silencer") return this.toggleSilencer();
+    if (aimStyle(def) === "clean") return;
     // ProcessExtension 0xa238f0 ignores the zoom key during load magazine / load bullet / bolt cycle / swap (0xa23979)
     if (def.params.loadBulletTime !== undefined && this.time < this.nextFire) return;
-    const on = def.params.scope ? this.scope.press() > 0 : !this.zoomOn;
+    const on = aimStyle(def) === "scope" ? this.scope.press() > 0 : !this.zoomOn;
     this.setZoom(on);
   }
 
@@ -1730,9 +1739,10 @@ export class WeaponSystem {
    * The first one gets Damage HP at once (a hit of type 10 = CharaDeath.MEDICAL_KIT: matchCore adds the damage to the victim's life),
    * the kit is then destroyed (0x668dd6 -> vf 0x228). Not a tick over Explosion_Time: that is how long the kit lies there.
    * The owner is skipped for the first 0.5 s. Only the local character is checked: healing other players needs a MEDICAL_KIT hit
-   * over the P2P hit stream [INFERIDO: the team filter of the hit (0x543890) is not decoded either].
+   * over the match hit stream [INFERIDO: the team filter of the hit (0x543890) is not decoded either].
    */
   private updateHeal(): void {
+    if(this.serverOwned)return;
     if (!this.kits.size || !this.healBody) return;
     let body: { feet: THREE.Vector3; headY: number } | null | undefined;
     for (const [g, k] of this.kits) {
@@ -1838,7 +1848,7 @@ export class WeaponSystem {
       const vel = dir.clone().multiplyScalar((p.throwSpeed ?? 18.5) + titleFxLive.throwSpeed); // title Throw_Speed
       s.ammo--;
       // C5: no fuse until the trigger (flag 8), sticks where it lands (AttachableItem)
-      const g = this.spawnGrenade(s.def.id, origin, vel, kind === "c5" || kind === "mine" ? Infinity : kind === "heal" ? (s.def.pb?.grenade?.explosionTime ?? 10) : Math.max(0.1, (p.fuse ?? 2.5) + titleFxLive.bombTime), true); // title Bomb_Time
+      const g = this.serverOwned ? null : this.spawnGrenade(s.def.id, origin, vel, kind === "c5" || kind === "mine" ? Infinity : kind === "heal" ? (s.def.pb?.grenade?.explosionTime ?? 10) : Math.max(0.1, (p.fuse ?? 2.5) + titleFxLive.bombTime), true); // title Bomb_Time
       if (g && kind === "c5") this.planted.push(g);
       // Claymore: no fuse until an enemy comes near (updateMines); it sticks where it lands (AttachableItem)
       if (g && kind === "mine") this.mines.set(g, { look: dir.clone().normalize(), triggered: false });
@@ -1881,13 +1891,14 @@ export class WeaponSystem {
     const def = this.db.def(weaponId);
     if (!def) return null;
     const kind = throwKind(def);
-    const g = this.grenades.spawn(def, origin, velocity, fuse, local, undefined, kind === "c5" || kind === "mine", kind === "heal");
+    const g = this.grenades.spawn(def, origin, velocity, fuse, local && !this.serverOwned, undefined, kind === "c5" || kind === "mine", kind === "heal");
     if (kind === "heal") this.kits.set(g, { born: this.time, aura: null });
     return g;
   }
 
   /** bomb trigger press + 0.05 s: every planted C5 gets flag 8 and goes off Explosion_Time later (WeaponC5 OnUpdate) */
   private detonateC5(): void {
+    if(this.serverOwned){this.onServerTrigger?.();return;}
     for (const g of this.planted) {
       g.fuse = g.weapon.params.fuse ?? 0.5;
       this.audio.c5Count(g.mesh.position); // sound 0x10 at the C5 (0x6425ff) = sound table row 0 idx 0x10 WM_C5_Count_A (0x7b4a64) [INFERIDO: row]
@@ -1951,6 +1962,7 @@ export class WeaponSystem {
 
   /** the local player's view of a flashbang (every client blinds its own player, 0x633e70) */
   private flashLocal(f: FlashBurst): number {
+    if(this.serverOwned)return 0;
     const cam = this.ctx.camera, R = this.ctx.RAPIER, world = this.ctx.world;
     const eye = cam.getWorldPosition(new THREE.Vector3());
     const facing = cam.getWorldDirection(new THREE.Vector3());
@@ -2253,6 +2265,20 @@ export class WeaponSystem {
   }
 
   // ---- HUD -------------------------------------------------------------------
+  serverProjectile(g:LiveGrenade,own:boolean):void {g.external=true;if(own&&throwKind(g.weapon)==='c5')this.planted.push(g);}
+  hideServerProjectile(g:LiveGrenade):void {this.serverProjectileGone(g);this.grenades.removeExternal(g);}
+  serverProjectileGone(g:LiveGrenade):void {this.planted=this.planted.filter(p=>p!==g);}
+  applyServerState(state:CombatState):void {
+    const previous=this.slots[this.cur]?.def;
+    for(let k=0;k<this.slots.length;k++){const s=this.slots[k];if(!s)continue;const i=state.items.find(i=>weaponBase(i.weapon)===weaponBase(s.def.id));if(i){s.ammo=i.ammo;s.reserve=i.reserve;}else if(!isMissionWeapon(s.def.id))this.slots[k]=null;}
+    for(const i of state.items){const def=this.db.def(i.weapon);if(!def)continue;const index=isMissionWeapon(def.id)?5:([0,1,2,3,4,5] satisfies SlotIndex[])[Math.min(5,Math.max(1,def.slot))-1];if(index===undefined)continue;const current=this.slots[index];if(!current||i.weapon===state.weapon&&weaponBase(current.def.id)!==weaponBase(i.weapon))this.slots[index]={...this.fresh(def,index),ammo:i.ammo,reserve:i.reserve};}
+    const wanted=this.slots.findIndex(s=>s&&weaponBase(s.def.id)===weaponBase(state.weapon));
+    if(wanted>=0&&wanted!==this.cur){const slot=([0,1,2,3,4,5] satisfies SlotIndex[])[wanted];if(slot!==undefined)this.switchTo(slot);}
+    const selected=this.slots[this.cur]?.def;
+    if(selected && previous?.id!==selected.id){this.startChange(selected);this.viewmodel?.setWeapon(selected);}
+    if(!state.reloading&&this.reloading)this.cancelReload();
+  }
+
   getHudState(): WeaponHudState {
     const s = this.slots[this.cur];
     const def = s?.def;
@@ -2273,6 +2299,7 @@ export class WeaponSystem {
       silencer: !!s?.silencer,
       aiming: this.aiming,
       scoped: this.scoped,
+      aimOverlay: this.scope.isVisible,
       laserOn: this.laser.active,
       dual: def ? dualFire(def) : null,
       dualLeft: this.dualLeft,

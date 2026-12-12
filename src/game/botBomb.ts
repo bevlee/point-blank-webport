@@ -1,7 +1,7 @@
 // Bomb Mission bots: one attacker carries the C4 to a site and holds the plant (BOMB.plantTime), the defender nearest to the planted
 // bomb walks there and holds the defuse (BOMB.defuseTime); a shot at them (combat) breaks the hold. [RECRIADO]: the PB AI has no
 // decoded bomb behaviour; the reach for bots is looser than the player reach (2.5 m, |dy| < 1.2) because the path ends on the
-// nearest nav node, not on the site. Pure logic (no three / rapier) so the P2P test can drive it.
+// nearest nav node, not on the site. Pure logic (no three / rapier) so the match test can drive it.
 //
 // Online the bots belong to the match host, and the host asks Server.Game for the plant / defuse exactly as a human does
 // (5156 / 5158 with the bot's slot, see roomHandlers.ts handleBombInstall): the ACK (5157 / 5159) then plants / defuses for every

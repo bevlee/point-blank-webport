@@ -1,7 +1,7 @@
 // Match loadout helpers: which character model an equipped itemId uses, and which battle
 // items change weapon handling. Pure (no three / DOM): used by charModel.ts, viewmodel.ts, game.ts and Node smokes.
-import type { PbItemEffects } from "../weapons/types";
-import type { Team } from "./types";
+import type { PbItemEffects } from "../weapons/types.ts";
+type Team = 0 | 1;
 
 /** A chars/index.json entry (pb-extract-tools export-batch.mjs): `itemId` = the item the model was exported for, `itemIds` = all. */
 export interface CharaLike {

@@ -173,3 +173,10 @@ export function dropFlags(slot: 0 | 1, death: boolean, idx = 0): number {
 export function parseDropFlags(f: number): { slot: 0 | 1; death: boolean; idx: number } {
   return { slot: ((f >> 5) & 1) as 0 | 1, death: ((f >> 6) & 1) === 1, idx: f & 0x1f };
 }
+
+/** Shared drop motion [RECRIADO]: the browser port's toss, gravity and point collision model. */
+export const DROP_MOTION={gravity:9.8,speed:1.6,up:1.2,height:1,rest:.04};
+export function dropLaunch(feet:Vec3,yaw:number):{pos:Vec3;vel:Vec3} {
+  const x=-Math.sin(yaw),z=-Math.cos(yaw);
+  return {pos:{x:feet.x+x*.3,y:feet.y+DROP_MOTION.height,z:feet.z+z*.3},vel:{x:x*DROP_MOTION.speed,y:DROP_MOTION.up,z:z*DROP_MOTION.speed}};
+}

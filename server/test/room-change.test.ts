@@ -51,13 +51,14 @@ test("client 3640 body is read back by the server with the leader's changes appl
   assert.deepEqual([...q.leaderAddr], [10, 0, 0, 9]);
   assert.equal(q.killCam, 1);
   // D + U46 + 8C + H D H D H + U66 + D + C C H + B24 + C + B4 + C + H + C C = 180
-  assert.equal(body.length, 180, "C# Read() consumes exactly 180 bytes");
+  assert.equal(body.length, 186, "180-byte body plus password and allied-bot extension");
 });
 
-test("AI count / level ride at the end of the body", () => {
+test("AI count, level and allied seats reach the server", () => {
   const s = parseRoomInfoBlock(new PacketReader(roomInfoBlock(fakeRoom)));
-  const q = readChangeRoomInfo(new PacketReader(buildChangeRoomInfoBody(s, { stage: 2, ai: { count: 6, level: 4 } }, null).toBytes()));
+  const q = readChangeRoomInfo(new PacketReader(buildChangeRoomInfoBody(s, { stage: 2, ai: { count: 6, level: 4, allies: 3 } }, null).toBytes()));
   assert.equal(q.stage, 2);
   assert.equal(q.aiCount, 6);
   assert.equal(q.aiLevel, 4);
+  assert.equal(q.aiAllies, 3);
 });

@@ -8,6 +8,16 @@ export const credentialsSchema = z.object({
 });
 
 export type Credentials = z.infer<typeof credentialsSchema>;
+export const sessionSchema = z.object({
+  token: z.string().max(128).optional(),
+  name: z.string().trim().regex(/^[a-zA-Z0-9_]{3,16}$/, "Use 3–16 letters, numbers or underscores.")
+    .refine(name => !isReservedNick(name), "Choose a different player name.").optional(),
+});
+
+export function isNicknameConflict(error: unknown): boolean {
+  return !!error && typeof error === "object" && "code" in error && error.code === "23505"
+    && "constraint" in error && error.constraint === "accounts_nickname_unique";
+}
 
 /** names a player must not take: the client draws chat lines of these as the server / staff speaking (lobby chat "Server" lines, GM notices) */
 const RESERVED_NICK = /^(server|servidor|system|sistema|admin|administrator|administrador|gm|gamemaster|moderator|moderador|staff|support|suporte)$/i;

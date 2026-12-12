@@ -1,8 +1,8 @@
 import type { PoolClient } from "pg";
-import { pool } from "../../db.ts";
+import { pool, accountByToken, isBanned } from "../../db.ts";
 import { generateToken, storedToken } from "./token.ts";
 import { hashPassword, verifyPassword, needsRehash } from "./password.ts";
-import { isReservedNick } from "./validation.ts";
+import { isReservedNick, isNicknameConflict } from "./validation.ts";
 
 export class AccountApiError extends Error {
   readonly status: number;
@@ -16,6 +16,15 @@ export interface LoginResult {
   token: string;
   playerId: string;
   nickname: string;
+}
+
+export async function resumeLocalAccount(token: string): Promise<LoginResult | null> {
+  const account = await accountByToken(token);
+  if (!account) return null;
+  const credential = await pool.query("SELECT 1 FROM account_api_credentials WHERE username=$1", [account.username]);
+  if (!credential.rowCount) return null;
+  if (await isBanned(account)) throw new AccountApiError(403, "This player is banned");
+  return { token, playerId: String(account.playerId), nickname: account.nickname };
 }
 
 function randomAccountsPassword(): string {
@@ -69,6 +78,7 @@ export async function registerAccount(username: string, password: string): Promi
     return { token, playerId: String(row.player_id), nickname: row.nickname };
   } catch (err) {
     await client.query("ROLLBACK");
+    if (isNicknameConflict(err)) throw new AccountApiError(409, "That name is taken. Try another.");
     throw err;
   } finally {
     client.release();

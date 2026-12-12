@@ -25,6 +25,7 @@ import { CROSS_HUD } from "./crossAssets.ts";
 import { BombPanel, DashPanel, RoundBanner, TabBoard, TargetHpPanel, stageY0 } from "./crossScore.ts";
 import { CharaPanel, placeBox } from "./charaPanel.ts";
 import { RevengeBook, RevengePanel, type RevengeFoe } from "./revengePanel.ts";
+import { viewH, viewW } from "../../ui/viewport.ts";
 const CROSS = `${UI_BASE}/cross`;
 
 const CSS = `
@@ -455,7 +456,7 @@ export class PbHud {
 
   /** Window size -> design box + anchors. Called every frame (cheap when unchanged). */
   private fit(): boolean {
-    const W = this.root.clientWidth || window.innerWidth, H = this.root.clientHeight || window.innerHeight;
+    const W = this.root.clientWidth || viewW(), H = this.root.clientHeight || viewH();
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     if (this.fx.width !== Math.round(W * dpr) || this.fx.height !== Math.round(H * dpr)) {
       this.fx.width = this.bloodCv.width = Math.round(W * dpr);
@@ -515,7 +516,7 @@ export class PbHud {
     const y0 = stageY0(d.stageType ?? 0);
     if (this.bannerY0 !== y0) { this.bannerY0 = y0; this.banner.style.top = `${130 + y0}px`; }
     if (this.ready) {
-      const W = this.root.clientWidth || window.innerWidth, H = this.root.clientHeight || window.innerHeight;
+      const W = this.root.clientWidth || viewW(), H = this.root.clientHeight || viewH();
       const live = !d.final && d.phase !== "ended";
       // Cross exe panels (window px). Kill cam, round result and minimap have no decoded Cross position yet: not drawn.
       this.chara.render(d, W, H, live && !d.dead && !d.showBoard && !d.observing);
@@ -593,7 +594,7 @@ export class PbHud {
   /** F1 held (CHud 0x73f1a0): help.i3i (CHud+0x3f8, texture 13) at (W/2-326, H/2-256) 652x512, uv 0,0,652,512. The GM observer's
    *  help_observer.i3i is drawn by ObserverHud. */
   helpImage(on: boolean): void {
-    if (on) placeBox(this.help, (window.innerWidth >> 1) - 326, (window.innerHeight >> 1) - 256, 652, 512, `url("${CROSS_HUD}/hud/help.png") 0 0`);
+    if (on) placeBox(this.help, (viewW() >> 1) - 326, (viewH() >> 1) - 256, 652, 512, `url("${CROSS_HUD}/hud/help.png") 0 0`);
     this.help.style.display = on ? "" : "none";
   }
   private grenades: { rel: number; dist: number; indicatorType?: string }[] = [];
@@ -611,7 +612,7 @@ export class PbHud {
     this.blood += dt; // seconds since the trigger (Cross 0x746c80: alpha = cos(t / 2) for pi s)
     const tex = this.bloodTex, g = this.bloodG;
     if (!tex) { this.blood = -1; return; }
-    const dpr = this.bloodCv.width / Math.max(1, this.root.clientWidth || window.innerWidth);
+    const dpr = this.bloodCv.width / Math.max(1, this.root.clientWidth || viewW());
     const W = this.bloodCv.width / dpr, H = this.bloodCv.height / dpr;
     g.setTransform(1, 0, 0, 1, 0, 0);
     g.clearRect(0, 0, this.bloodCv.width, this.bloodCv.height);
@@ -630,7 +631,7 @@ export class PbHud {
   }
 
   private drawFx(dt: number, spreadDeg: number | null): void {
-    const g = this.g, dpr = this.fx.width / Math.max(1, this.root.clientWidth || window.innerWidth);
+    const g = this.g, dpr = this.fx.width / Math.max(1, this.root.clientWidth || viewW());
     const W = this.fx.width / dpr, H = this.fx.height / dpr;
     g.setTransform(1, 0, 0, 1, 0, 0);
     g.clearRect(0, 0, this.fx.width, this.fx.height);
@@ -856,7 +857,7 @@ export class PbHud {
    * scope overlay) and leftovers of the old HUD (#hud / #crosshair). Used after a weapon switch to catch overlays.
    */
   centerOverlays(): string[] {
-    const W = window.innerWidth, H = window.innerHeight;
+    const W = viewW(), H = viewH();
     const cx0 = W * 0.38, cx1 = W * 0.62, cy0 = H * 0.38, cy1 = H * 0.62;
     const out: string[] = [];
     const cands = [

@@ -1,3 +1,5 @@
+import { MatchLink } from "../../src/net/matchUdpLink.ts";
+import { ServerMatchTransport } from "../../src/net/serverMatch.ts";
 // Minimal live smoke of the TS servers (no browser): account-api login -> TS Auth (+ meta 2316/2318/2320) ->
 // TS Game USER_ENTER -> channel -> lobby (2588) -> create room (3593) -> second player joins (3586) + ready -> battle, kill,
 // early end (TIMERSYNC 0). Needs a server started with PB_DEV_OPS=1 (the battle guard drops an early end otherwise).
@@ -46,7 +48,7 @@ async function enter(tag: string, prep?: (pid: bigint) => Promise<unknown>) {
   await game.selectChannel(0);
   await game.enterLobby();
   step(`${tag} channel + lobby`);
-  return { game, room: new RoomClient(game), nick: login.username };
+  return { game, room: new RoomClient(game), nick: login.username, playerId: login.playerId };
 }
 
 // A is a GM with rank 20 (GM commands, clan creation needs MinCreateRank 15); set in the DB before the Game USER_ENTER loads it
@@ -141,21 +143,33 @@ const ready = new Promise<void>((res, rej) => { const t = setTimeout(() => rej(n
 B.room.ready();
 await ready;
 step("B ready seen by A");
-{ // TCP-only match: kill -> 2359 QUEST_CHANGE (A KILL, B DEATH), TIMERSYNC 0 -> ENDBATTLE + season 8456/8451/8450
+{ // Server-hosted match: kill -> 2359 QUEST_CHANGE (A KILL, B DEATH), TIMERSYNC 0 -> ENDBATTLE + season 8456/8451/8450
   const seen = { a: new Map<number, number>(), b: new Map<number, number>() };
   const offA = A.game.conn.on((op) => seen.a.set(op, (seen.a.get(op) ?? 0) + 1)), offB = B.game.conn.on((op) => seen.b.set(op, (seen.b.get(op) ?? 0) + 1));
   A.room.onChange = null;
   const bStart = new Promise<void>((res) => { B.room.onStartGame = res; });
   await A.room.start(); await bStart;
   await A.room.loadingStart(); await B.room.loadingStart();
-  await A.room.preStart(); await B.room.preStart();
+  const endpoints = [await A.room.preStart(), await B.room.preStart()];
+  const nets = [A,B].map((player,index) => new MatchLink({...endpoints[index], accountId:Number(player.playerId & 255n)},GW));
+  await Promise.all(nets.map(async net=> {
+    const transport=await ServerMatchTransport.connect(GW,net.session);
+    net.transport=()=>transport;
+    await net.open();
+  }));
   const ba = new Promise<void>((res) => { A.room.onBattleStart = res; }), bb = new Promise<void>((res) => { B.room.onBattleStart = res; });
   A.room.startBattle(); B.room.startBattle();
   await Promise.all([ba, bb]);
-  await A.room.respawn(); await B.room.respawn();
+  nets[0].respawn=await A.room.respawn(); nets[1].respawn=await B.room.respawn();
   step("battle started (TCP)");
   const death = new Promise<void>((res) => { B.room.onDeath = () => res(); });
-  A.room.reportKill(bSlot, 100003004, false);
+  const pump = setInterval(()=>nets.forEach((net,index)=>net.send({posRot:{x:index*4,y:1,z:-10,yaw:0,pitch:0,area:0},hp:100,weapon:{weaponId:100003001}})),40);
+  try {
+    for(let i=0;i<6;i++) {
+      nets[0].send({hits:[{start:[0,1,-10],end:[4,1,-10],victimSlot:bSlot,weaponId:100003001,part:1,objectType:1,damage:20}]});
+      await sleep(150);
+    }
+  } finally {clearInterval(pump);}
   await death; await sleep(300);
   step(`kill -> DEATH_ACK; 2359 QUEST_CHANGE A x${seen.a.get(2359) ?? 0} B x${seen.b.get(2359) ?? 0}`);
   // TIMERSYNC 0 with the clock still running is a dev op: the battle guard drops it unless the server runs with PB_DEV_OPS=1
@@ -166,7 +180,7 @@ step("B ready seen by A");
   A.room.timerSync(0);
   await end; await sleep(1500);
   step(`ENDBATTLE; A season 8456 x${seen.a.get(8456) ?? 0} 8451 x${seen.a.get(8451) ?? 0} 8450 x${seen.a.get(8450) ?? 0}`);
-  offA(); offB();
+  offA(); offB(); nets.forEach(net=>net.close());
   // B owns a mission card set only after the skipped "buy card set" step, so --room-only expects no 2359 for B
   if (!seen.a.get(2359) || (!ROOM_ONLY && !seen.b.get(2359)) || !seen.a.get(8450)) throw new Error("missing mission/season pushes");
 }

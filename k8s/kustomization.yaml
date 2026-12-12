@@ -9,8 +9,3 @@ resources:
   - deployment.yaml
   - certificate.yaml
   - ingress.yaml
-  - assets.yaml
-  - turn-service.yaml
-  - turn-deployment.yaml
-  - turn-config.yaml
-  - turn-address.yaml

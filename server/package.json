@@ -12,6 +12,8 @@
     "smoke": "node --experimental-transform-types --no-warnings test/smoke.live.ts"
   },
   "dependencies": {
+    "@fails-components/webtransport": "1.6.12",
+    "@fails-components/webtransport-transport-http3-quiche": "1.6.12",
     "bcryptjs": "^2.4.3",
     "pg": "^8.13.0",
     "ws": "^8.22.0",

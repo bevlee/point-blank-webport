@@ -1,7 +1,7 @@
 // Point Blank ground / air movement and jump, disassembled from the 2017 PointBlank.exe (VAs inline, 
 //). Pure math, no three / rapier, so tools and Node smokes can run it (src/game/dev/pbMove.smoke.node.ts).
 // type-only import: scripts/dev/test-stairs.mjs loads this file directly with Node type stripping (no extensionless value imports)
-import type { PbCharacter } from "./pbConfig";
+import type { PbCharacter } from "./pbConfig.ts";
 
 const HALF_PI = Math.PI / 2;
 const EPS = 2e-5; // I3_EPS (0xb399c0)

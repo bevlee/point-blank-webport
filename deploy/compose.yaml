@@ -28,14 +28,19 @@ services:
       PB_DB_USER: pb
       PB_DB_PASS: ${PB_DB_PASSWORD:?Set a unique database password}
       PB_WEB_ORIGINS: ${PB_ORIGIN:?Set the exact frontend origin}
+      PB_SHARED_AUTH_URL: ${PB_SHARED_AUTH_URL:-}
       PB_TRUST_PROXY: '1'
       PB_NO_TCP: '1'
       PB_IDLE_KICK_MIN: '0'
-      TURN_URLS: ${TURN_URLS:-}
-      TURN_USERNAME: ${TURN_USERNAME:-}
-      TURN_CREDENTIAL: ${TURN_CREDENTIAL:-}
-      CF_TURN_KEY_ID: ${CF_TURN_KEY_ID:-}
-      CF_TURN_API_TOKEN: ${CF_TURN_API_TOKEN:-}
+      # map collision for the match's wall / movement checks (server/src/match/mapAssets.ts)
+      PB_ASSETS_DIR: /game-assets
+    volumes:
+      - type: bind
+        source: ${PB_ASSETS_DIR:?Set the converted assets directory}
+        target: /game-assets
+        read_only: true
+        bind:
+          create_host_path: false
     healthcheck:
       test: [CMD, node, -e, "fetch('http://127.0.0.1:8090/ready').then(r=>{if(!r.ok)process.exit(1)}).catch(()=>process.exit(1))"]
       interval: 15s

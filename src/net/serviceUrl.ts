@@ -1,5 +1,5 @@
 /// <reference types="vite/client" />
-// [RECRIADO] A hosted frontend and its /api, /tcp and /signal routes share an origin by default.
+// [RECRIADO] A hosted frontend and its /api, /tcp and /match routes share an origin by default.
 // Local Vite development keeps the separate backend port. Explicit VITE_* origins still take precedence.
 export function backendOrigin(
   pageUrl = typeof location === "undefined" ? "http://127.0.0.1/" : location.href,

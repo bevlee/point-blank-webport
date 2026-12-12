@@ -1,58 +1,36 @@
-// Node smoke: scope overlay canvas after Kriss S.V. (104013, DotSight sub 4 = dot sprite) -> AUG A3 (103037, sub 5 = no dot).
-// Both use scope/dotsight_sg550.png; the redraw cache key ignored the dot, so the Kriss dot stayed painted over the AUG sight.
-// Counts the sprites on the canvas (everything drawn since the last clearRect) after each sequence.
-//   npx esbuild src/weapons/dev/scopeStale.smoke.node.ts --bundle --platform=node --format=esm --outfile=<tmp>/ss.mjs && node <tmp>/ss.mjs
-import fs from "node:fs";
-import path from "node:path";
-import { setWeaponFx, type WeaponFxData } from "../sights";
+// Procedural aiming overlays must clear the previous sight when switching styles.
+import assert from "node:assert/strict";
 import { ScopeOverlay } from "../scope";
 
-const g = globalThis as any;
-let drawn: string[] = []; // sprites on the canvas now
-let canvas: any = null;
-const ctx = {
-  clearRect: () => { drawn = []; },
-  drawImage: (_i: unknown, sx: number, sy: number, sw: number, sh: number) => { drawn.push(`${sx},${sy},${sw}x${sh}`); },
-  save() {}, restore() {}, translate() {}, scale() {},
-  imageSmoothingEnabled: true,
+const fills: string[] = [];
+const context = {
+  fillStyle: "", strokeStyle: "", lineWidth: 1,
+  setTransform() {}, clearRect() { fills.length = 0; },
+  beginPath() {}, rect() {}, arc() {}, roundRect() {},
+  fill() { fills.push(this.fillStyle); }, stroke() {},
+  fillRect() { fills.push(this.fillStyle); },
+  save() {}, restore() {}, clip() {}, moveTo() {}, lineTo() {},
 };
-g.document = {
-  createElement: () => (canvas = { dataset: {}, style: { cssText: "", display: "none" }, width: 0, height: 0, getContext: () => ctx }),
-  body: { appendChild() {} },
-};
-g.innerWidth = 1920;
-g.innerHeight = 1080;
-g.Image = class { complete = true; naturalWidth = 512; onload: unknown = null; src = ""; };
-
-const data = JSON.parse(fs.readFileSync(path.resolve("public/assets/weapons/fx/weaponfx.json"), "utf8")) as WeaponFxData;
-setWeaponFx(data, "/assets/weapons/fx");
-
-const KRISS = 104013, AUG = 103037;
-const DOT = "4,773,46x46";
-let fails = 0;
-const check = (name: string, ok: boolean, info = "") => { if (!ok) fails++; console.log(`${ok ? "ok  " : "FAIL"} ${name}${info ? "  " + info : ""}`); };
-const dots = () => drawn.filter((d) => d === DOT).length;
-
-// Kriss scoped -> swap to AUG scoped
-let s = new ScopeOverlay();
-s.setWeapon(KRISS); s.setVisible(true);
-check("Kriss scoped draws its dot", dots() === 1, `drawn=${drawn.length}`);
-s.setVisible(false);
-s.setWeapon(AUG); s.setVisible(true);
-check("AUG after Kriss: no Kriss dot on the canvas", dots() === 0, `dots=${dots()} drawn=${drawn.join("|")}`);
-
-// AUG -> Kriss restores the dot
-s.setVisible(false); s.setWeapon(KRISS); s.setVisible(true);
-check("Kriss after AUG: dot back", dots() === 1);
-
-// Kriss scoped -> dual 118001 (no overlay) -> AUG
-s.setVisible(false); s.setWeapon(118001); s.setVisible(false); s.setWeapon(AUG); s.setVisible(true);
-check("Kriss -> dual -> AUG: no Kriss dot", dots() === 0, `dots=${dots()}`);
-
-// swap while still visible (no hide frame between the weapons)
-s = new ScopeOverlay();
-s.setWeapon(KRISS); s.setVisible(true); s.setWeapon(AUG); s.setVisible(true);
-check("swap while visible: AUG sight has no dot", dots() === 0, `dots=${dots()}`);
-
-console.log(fails ? `${fails} FAIL` : "all ok");
-process.exit(fails ? 1 : 0);
+const canvas = { dataset: {}, style: { cssText: "", display: "none" }, width: 0, height: 0, getContext: () => context, remove() {} };
+Object.defineProperties(globalThis, {
+  document: { value: { createElement: () => canvas, body: { appendChild() {} } } },
+  innerWidth: { value: 1920 }, innerHeight: { value: 1080 },
+});
+const scope = new ScopeOverlay();
+scope.setWeapon(105030, "scope"); scope.setVisible(true);
+assert.ok(fills.includes("#080a0c"), "sniper draws an opaque outer mask even without exported scope textures");
+assert.equal(canvas.style.display, "block");
+scope.setWeapon(103037, "red-dot");
+assert.ok(!fills.includes("#080a0c"), "red dot removes the previous sniper mask");
+assert.ok(fills.includes("#ff514a"), "red dot draws its aiming point");
+scope.setWeapon(103004, "clean");
+assert.ok(!fills.includes("#ff514a"), "clean zoom removes the previous red dot");
+assert.ok(fills.includes("#b9f5fa"), "clean zoom draws its centre point");
+scope.setVisible(false);
+assert.equal(scope.level, 0);
+assert.equal(canvas.style.display, "none");
+scope.setVisible(true);
+assert.equal(scope.level, 1);
+assert.ok(!fills.includes("#080a0c"));
+scope.dispose();
+console.log("Aiming overlay transitions passed");

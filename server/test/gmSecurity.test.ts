@@ -1,9 +1,8 @@
-// GM / moderation hardening: /signal admission, room password byte, hidden GM observer
+// GM / moderation hardening: /match admission, room password byte, hidden GM observer
 // seat, :player quoted targets, bug report budget.
 //   node --test test/gmSecurity.test.ts
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import type { WebSocket } from "ws";
 import { PacketReader, PacketWriter } from "../../src/net/packet.ts";
 import { pool } from "../src/db.ts";
 import { RoomState, SlotState } from "../src/game/roomModel.ts";
@@ -13,9 +12,6 @@ import { BUG_ERR, BUG_GLOBAL_PER_HOUR, bugBudget, saveBugReport } from "../src/g
 import { gm, loadPermissions, serverCommands } from "../src/game/gmCommands.ts";
 import { loadProfileData, titlesTable } from "../src/game/profileHandlers.ts";
 import { PlayerTitles } from "../src/shared/models.ts";
-import { EventEmitter } from "node:events";
-import { handleSignal, signalGate, signalKey } from "../src/web/signal.ts";
-import { mintSignalTicket } from "../src/web/signalTicket.ts";
 import type { GameClient } from "../src/game/gameServer.ts";
 import type { Account } from "../src/shared/account.ts";
 import { battleRoom, chatText, fakeAccount, u32, type Sent } from "./fakeRoom.ts";
@@ -34,42 +30,21 @@ function withHiddenGm() {
 const client = (p: Account, sent: Sent[], extra: Record<string, unknown> = {}) =>
   ({ player: p, session: { send: (b: Uint8Array) => sent.push({ to: p.playerId, op: b[0] | (b[1] << 8), bytes: b }) }, ...extra }) as unknown as GameClient;
 
-// ----/signal admission -----------------------------------------------------------------------------------------
+// ----/match admission -----------------------------------------------------------------------------------------
 
-test("maySignal: only slots of the running match, the host role only for the leader", () => {
+test("mayJoinMatch: only the account occupying a loaded slot of the running match", () => {
   const { room, g, accounts } = withHiddenGm();
   const pid = (slot: number) => room.slots[slot].playerId;
-  assert.equal(room.maySignal("guest", 1, pid(1)), true);
-  assert.equal(room.maySignal("guest", 1, accounts[2].playerId), false, "another account's ticket for that slot");
-  assert.equal(room.maySignal("host", 0, pid(0)), true, "the leader hosts");
-  assert.equal(room.maySignal("host", 1, pid(1)), false, "a guest slot never hosts");
-  assert.equal(room.maySignal("guest", 5, 0n), false, "empty slot");
-  assert.equal(room.maySignal("guest", g.slotId === 16 ? 17 : 16, 0n), false, "the free observer seat");
-  assert.equal(room.maySignal("guest", g.slotId, g.playerId), false, "the hidden GM before it loads");
+  assert.equal(room.mayJoinMatch(1, pid(1)), true);
+  assert.equal(room.mayJoinMatch(1, accounts[2].playerId), false, "another account's ticket for that slot");
+  assert.equal(room.mayJoinMatch(0, pid(0)), true, "the leader joins like every other player");
+  assert.equal(room.mayJoinMatch(5, 0n), false, "empty slot");
+  assert.equal(room.mayJoinMatch(g.slotId === 16 ? 17 : 16, 0n), false, "the free observer seat");
+  assert.equal(room.mayJoinMatch(g.slotId, g.playerId), false, "the hidden GM before it loads");
   room.slots[g.slotId].state = SlotState.LOAD;
-  assert.equal(room.maySignal("guest", g.slotId, g.playerId), true, "the hidden GM once in the match");
+  assert.equal(room.mayJoinMatch(g.slotId, g.playerId), true, "the hidden GM once in the match");
   room.state = RoomState.READY;
-  assert.equal(room.maySignal("guest", 1, pid(1)), false, "no match running");
-});
-
-test("handleSignal: a slot the Game server does not admit is closed with 4004 before joining", () => {
-  const { room, accounts } = withHiddenGm();
-  const key = signalKey(room.uniqueRoomId, room.seed);
-  signalGate.allow = (k, role, slot, pid) => k === key && room.maySignal(role, slot, pid);
-  try {
-    const open = (role: string, slot: number, pid: bigint) => {
-      let code = 0;
-      const ws = new EventEmitter() as EventEmitter & { OPEN: number; readyState: number; close: (c: number) => void; send: () => void };
-      Object.assign(ws, { OPEN: 1, readyState: 1, close: (c: number) => { code ||= c; }, send: () => {} });
-      handleSignal(ws as unknown as WebSocket, new URL(`http://x/signal?room=${key}&role=${role}&slot=${slot}`), () => {});
-      ws.emit("message", JSON.stringify({ t: "auth", ticket: mintSignalTicket(key, slot, pid) }), false);
-      return code;
-    };
-    assert.equal(open("guest", 17, 999n), 4004, "stranger in the free observer seat");
-    assert.equal(open("host", 2, accounts[2].playerId), 4004, "host role from a non-leader");
-    assert.equal(open("guest", 2, accounts[1].playerId), 4004, "another player's ticket for slot 2");
-    assert.equal(open("guest", 2, accounts[2].playerId), 0, "a player of the match gets in");
-  } finally { signalGate.allow = null; }
+  assert.equal(room.mayJoinMatch(1, pid(1)), false, "no match running");
 });
 
 // ----the "bypass" byte of ROOM_JOIN_REQ ------------------------------------------------------------------------

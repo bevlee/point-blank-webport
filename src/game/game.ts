@@ -1,4 +1,7 @@
-import { lockPointer } from "../lockPointer.ts";
+import {localFlash} from "../weapons/throwables";
+import type {CombatEvent} from "../net/combat";
+import { isTouchPlay, lockPointer } from "../lockPointer.ts";
+import { TouchControls } from "./touchControls";
 import * as THREE from "three";
 import type RAPIER from "@dimforge/rapier3d-compat";
 import { Player } from "../player";
@@ -28,6 +31,7 @@ import { charaIsFemale, radioVoiceOf } from "./charGender";
 import { HitColliders } from "./hitColliders";
 import { blastPoints, rayVsActor } from "./hitbox";
 import { explosionHits } from "../weapons/explosion";
+import { MovePrediction } from "../gameplay/movePrediction";
 import { botPerf } from "./perf";
 import type { Input } from "./input";
 import { Match, matchConfigFromUrl, type MatchConfig, type MatchPhase } from "./match";
@@ -63,7 +67,7 @@ import { NICK_COLORS } from "./battleChatModel.ts";
 import { isMissionWeapon } from "../weapons/mission";
 import { DevMenu } from "./devMenu";
 import { BOMB, BombMode, type BombInput, type Vec3 as BombVec3 } from "./bombMode";
-import { barOf, isEnemyObjective, type ObjectiveSide } from "./objectives.ts";
+import { isEnemyObjective, type ObjectiveSide } from "./objectives.ts";
 import { BombVisual } from "./bombVisual";
 import { BotBombDriver } from "./botBomb";
 import { CurrentMap, MAP_LABELS } from "../config";
@@ -254,9 +258,12 @@ export class Game implements BotHost {
   private room: RoomRule | undefined;
   private unsubSettings: (() => void) | null = null;
   private escMenu: EscMenu | null = null;
+  private touch: TouchControls | null = null;
   /** room battle chat / votes / report / bug popups (battleSocial.ts); null offline */
   private social: BattleSocial | null = null;
   private escAbort = new AbortController();
+  /** the movement trace recorder (online only) */
+  private movementUnsubscribe: (() => void) | null = null;
   /** in-battle away kick (awayChecker.ts): only with a leave path (onLeave), the offline ?playtest has none */
   private away = new AwayTimer();
   private awayNotice: AwayNotice | null = null;
@@ -416,15 +423,22 @@ export class Game implements BotHost {
       if (this.escAbort.signal.aborted) { m.dispose(); return; } // the match ended while the scene loaded
       m.onLeave = () => this.onLeave?.();
       this.escMenu = m;
+      if (this.respawnMenu) m.setLoadouts(() => this.openLoadouts());
       this.wireSocialMenu();
     }).catch((err) => console.error("[game] esc menu failed to load", err));
+    // touch play: the on-screen controls stand in for pointer lock while no menu / respawn selection / end screen is up
+    const touchLive = () => isTouchPlay() && !this.escMenu?.isOpen && !this.respawnMenu?.isOpen && !this.finalOn && !this.social?.modalOpen;
+    d.input.virtualLock = touchLive;
+    this.touch = new TouchControls({
+      input: d.input, host: document.getElementById("app") ?? document.body, active: touchLive,
+      slots: () => { const h = this.pbWeapons()?.getHudState(); return h ? { current: h.slot, list: h.slots } : null; },
+      onMenu: () => this.escMenu?.openMenu(),
+    });
     const netRoom = this.net.mode === "net" ? (this.net as unknown as { room?: RoomClient | null }).room ?? null : null;
     if (netRoom) {
       this.social = new BattleSocial({
         host: document.getElementById("app") ?? document.body, input: d.input, room: netRoom,
         canOpenChat: () => d.input.locked && !this.escMenu?.isOpen && !this.respawnMenu?.isOpen && !this.finalOn,
-        radioMenuOpen: () => this.radio?.menu.open != null,
-        onKicked: () => this.onLeave?.(), // the vote already removed the slot on the server: the normal leave path
       });
       this.wireSocialMenu();
     }
@@ -447,7 +461,7 @@ export class Game implements BotHost {
       // the Escape that closed the chat field, or a report / vote / bug popup (they free the pointer): no ESC menu for those
       const modal = !!this.social?.modalOpen || !!this.social?.escConsumed();
       if (!locked && !this.escMenu?.isOpen && !this.respawnMenu?.isOpen && !this.finalOn && !modal) this.escMenu?.openMenu();
-      if (!locked && this.social?.escConsumed() && !this.social.modalOpen) try { void lockPointer(); } catch { /* no gesture: the blocker click re-locks */ }
+      if (!locked && this.social?.escConsumed() && !this.social.modalOpen) lockPointer().catch(() => { /* no gesture: the blocker click re-locks */ });
       document.getElementById("blocker")?.classList.toggle("hidden", locked || !!this.escMenu?.isOpen || !!this.respawnMenu?.isOpen || this.finalOn || modal);
     }, { signal: this.escAbort.signal });
     document.addEventListener("keydown", (e) => {
@@ -458,6 +472,7 @@ export class Game implements BotHost {
       if (e.code !== "Escape" || this.respawnMenu?.isOpen || this.social?.chatOpen || this.social?.modalOpen || this.social?.escConsumed()) return;
       if (this.escMenu?.isOpen) this.escMenu.close();
       else if (document.pointerLockElement) document.exitPointerLock(); // -> pointerlockchange above opens it
+      else this.escMenu?.openMenu();
     }, { signal: this.escAbort.signal });
     this.hitColliders = new HitColliders(d.world, d.R);
     d.scene.add(d.camera); // camera children (view model) must be in the scene graph
@@ -466,6 +481,16 @@ export class Game implements BotHost {
     const p = new URLSearchParams(location.search);
     const team: Team = d.localTeam ?? (p.get("team")?.toLowerCase().startsWith("b") ? 1 : 0);
     this.player = new Player(d.world, d.R, d.camera, d.levelSpawn, d.input);
+    if (this.net.mode === "net" && this.net.sendMovement && this.net.onMovement) {
+      const net = this.net;
+      const prediction = new MovePrediction(bytes => net.sendMovement?.(bytes), () => this.player.commitMovement(),(yaw,pitch)=>{this.player.yaw=yaw;this.player.pitch=pitch;});
+      this.player.prediction = prediction;
+      let generation = 0;
+      this.movementUnsubscribe = net.onMovement?.(state => {
+        if (state.generation > generation) { generation = state.generation; this.player.yaw = state.yaw; }
+        prediction.receive(state);
+      }) ?? null;
+    }
     // title character families, applied once at battle start like CStageBattle::_ApplyDesignation 0x7709b0
     this.player.titleMove = { move: titleFxLive.move, jump: titleFxLive.jump, accel: titleFxLive.accel, fall: titleFxLive.fall };
     this.localRank = d.localRank;
@@ -554,7 +579,8 @@ export class Game implements BotHost {
     g.match.onPhase((ph) => g.onPhase(ph));
     const mapProps = currentMapProps();
     if (mapProps) mapProps.onAmbient = (p, s) => g.pbWeapons()?.audio.playAt(`objects/${s.clip}`, p.center, { info: propSoundInfo(s) });
-    if (mapProps) mapProps.onBreak = (p, remote) => { g.propBroken(p); if (!remote) g.net.sendPropBreak?.(p.index); if (!remote && g.propBreaker) g.propExplosionHurt(g.propBreaker, p); };
+    if (mapProps) mapProps.serverOwned = !!g.net.onProps;
+    if (mapProps) mapProps.onBreak = (p, remote) => { g.propBroken(p); if (!remote && g.propBreaker) g.propExplosionHurt(g.propBreaker, p); };
     g.match.addActor(g.me);
 
     const params = new URLSearchParams(location.search);
@@ -564,7 +590,7 @@ export class Game implements BotHost {
     if (g.offlineSpectate) g.spectating = true;
     if ((g.net as unknown as { room?: { gmObserver?: boolean } | null }).room?.gmObserver) g.spectating = true; // joined as a GM observer (room checkbox)
     const maxBots = g.offlineSpectate ? 16 : 15; // spectator: 8 v 8 without the local player
-    const total = d.botCount !== undefined ? Math.max(0, Math.min(maxBots, d.botCount))
+    const total = g.net.mode === "net" ? 0 : d.botCount !== undefined ? Math.max(0, Math.min(maxBots, d.botCount))
       : botParam !== null ? Math.max(0, Math.min(maxBots, Number(botParam) || 0)) : g.net.mode === "local" ? 7 : 0;
     const skill = d.botSkill !== undefined ? Math.max(0.1, Math.min(1, d.botSkill))
       : Math.max(0.1, Math.min(1, Number(params.get("skill") ?? "0.6") || 0.6));
@@ -578,21 +604,14 @@ export class Game implements BotHost {
       g.nav = await NavGraph.load(d.collisionJsonUrl.replace(/collision\.json$/, "navgraph.bin"), d.world, d.R, meta.bounds, g.spawns.map((s) => s.feet));
       if (g.nav.size < 20) g.nav = null;
     } else console.info(`[nav] skipped (${total} bots)`);
-    g.botSkill = skill;
-    // Online AI room: the bots exist ONCE, in the P2P match host (its AI, its RNG), and reach the others as slot records
-    // (net/battle.ts sendBotStates -> RemoteActor); a guest builds none, only the nav graph above so it can take over on a host change.
-    // Offline: `bot<i>` ids, all local as before.
-    const online = g.net.mode === "net";
-    if (!online || g.net.isBotHost) {
-      const teams = Array.from({ length: total }, (_, i) => (i < allies ? g.me.team : 1 - g.me.team) as Team);
-      const slots = online ? g.net.allocBotSlots?.(teams) ?? [] : null;
-      if (slots && slots.length < total) console.warn(`[bots] only ${slots.length} of ${total} bot slots free in the room`);
-      for (let i = 0; i < (slots ? slots.length : total); i++) {
-        const team = slots ? ((slots[i] % 2) as Team) : teams[i];
-        g.addBot(new Bot(g, team, slots ? `slot${slots[i]}` : `bot${i}`, skill * (0.8 + Math.random() * 0.4)));
+    // Offline AI stays local. Online bots arrive as server-owned RemoteActors.
+    if (g.net.mode === "local") {
+      for (let i = 0; i < total; i++) {
+        const team: Team = i < allies ? g.me.team : g.me.team === 0 ? 1 : 0;
+        g.addBot(new Bot(g, team, `bot${i}`, skill * (0.8 + Math.random() * 0.4)));
       }
     }
-    // max HP of the equipped character (server CharaStructure table, same as the P2P host): Reinforced ones get more
+    // max HP of the equipped character (server CharaStructure table, same as the match server): Reinforced ones get more
     // HP Up coupons: + 5% / 10% of the character's max HP [INFERIDO rounding]
     g.me.maxHp = charaMaxHp(d.localChara);
     g.me.defense = 0;
@@ -609,53 +628,24 @@ export class Game implements BotHost {
       stage: g.net.stage,
     }).then((m) => {
       if (g.escAbort.signal.aborted) { m.dispose(); return; } // the match ended while it loaded
+      m.onOpen = () => g.escMenu?.hide();
       g.respawnMenu = m;
+      g.escMenu?.setLoadouts(() => g.openLoadouts());
     }).catch((err) => console.warn("[game] respawn menu", err));
     return g;
   }
 
-  /** skill the room's AI runs at (the bots built here, and the ones adopted after a host change) */
-  private botSkill = 0.6;
-  private botHostUnsub: (() => void) | null = null;
+  private openLoadouts(): void {
+    if (!this.respawnMenu || this.finalOn) return;
+    this.escMenu?.hide();
+    this.respawnMenu.open();
+  }
 
   private addBot(bot: Bot): void {
     this.bots.push(bot);
     this.match.addActor(bot);
     this.hitColliders.remove(bot.id); // a RemoteActor copy of the same slot (host change)
     this.hitColliders.add(bot);
-  }
-
-  /**
-   * This client became the match host mid-battle (the old one left / handed the room over): take the room's bots over from the
-   * last states the old host replicated (position, aim, hp, dead or alive). A dead bot respawns on its normal timer.
-   */
-  private adoptBots(): void {
-    const snaps = (this.net.botSnapshot?.() ?? []).filter((s) => !this.bots.some((b) => b.id === s.id));
-    this.net.claimBots?.(snaps.map((s) => Number(s.id.slice(4))));
-    for (const st of snaps) {
-      const copy = this.remotes.get(st.id);
-      if (copy) { copy.dispose(); this.remotes.delete(st.id); } // the match keeps its score row (addBot only replaces the actor)
-      const bot = new Bot(this, st.team, st.id, this.botSkill);
-      this.addBot(bot);
-      if (st.alive) bot.resumeAt(new THREE.Vector3(st.pos[0], st.pos[1], st.pos[2]), st.yaw, st.hp);
-      else this.respawnAt.set(bot.id, this.time + this.respawnDelayOf(bot));
-    }
-    // Bomb Mission: carry on the plant / defuse the old host's bots were holding (the bomb itself lives on the server and every peer)
-    this.botBomb = this.bomb ? this.makeBotBomb(this.bomb) : null;
-    console.info(`[bots] host change: adopted ${snaps.length} bot(s)`);
-  }
-
-  /** The match host moved elsewhere: our bots stop (their states now come from the new host and become RemoteActors). */
-  private releaseBots(): void {
-    for (const b of this.bots) {
-      this.hitColliders.remove(b.id);
-      this.respawnAt.delete(b.id);
-      b.dispose();
-    }
-    if (this.bots.length) console.info(`[bots] host change: released ${this.bots.length} bot(s)`);
-    this.bots.length = 0;
-    this.botBomb = null;
-    this.net.releaseBots?.();
   }
 
   // ---- BotHost ----
@@ -668,7 +658,7 @@ export class Game implements BotHost {
   *actors(): Iterable<Actor> {
     yield this.me;
     yield* this.bots;
-    yield* this.remotes.values();
+    for(const r of this.remotes.values())if(r.networkVisible)yield r;
   }
   enemySpawns(team: Team): SpawnPoint[] {
     return this.spawns.filter((s) => s.team !== team);
@@ -720,6 +710,8 @@ export class Game implements BotHost {
 
   /** `by` = whose bullet: me or a bot (both simulated here); null = a remote player's mirrored shot (their client does the damage) */
   private damageMapProp(handle: number, dmg: number, by: Actor | null): boolean {
+    const props=currentMapProps();
+    if(props?.serverOwned)return false;
     this.propBreaker = by;
     try { return currentMapProps()?.damage(handle, dmg)?.broke ?? false; } finally { this.propBreaker = null; }
   }
@@ -754,7 +746,7 @@ export class Game implements BotHost {
       const dmg = Math.round(ex.damage * (1 - d / ex.range));
       if (dmg <= 0) continue;
       if (by === this.me) this.shotKills.hit(a.id, blast, true);
-      this.applyHit(by, a, weapon, dmg, 0, "torso", 1, chest.clone(), true);
+      this.applyHit(by, a, weapon, dmg, 0, "torso", 1, chest.clone(), true, at.clone());
     }
   }
 
@@ -817,7 +809,11 @@ export class Game implements BotHost {
   }
 
   private applyHit(attacker: Actor, target: Actor, weapon: string, base: number, pen: number, zone: HitZone, falloff: number, point: THREE.Vector3, preScaled = false, from?: THREE.Vector3, explosion?: boolean): void {
+    if(this.net.sendCombat)return;
     this.noteDeathHit(attacker, target, weapon, base, zone, point, from, explosion);
+    // where the shot started (the server-hosted match checks it): the bullet's / blast's own origin, else the shooter's eye
+    const o = from ?? attacker.eye(new THREE.Vector3());
+    const origin: [number, number, number] = [o.x, o.y, o.z];
     if (target.kind === "remote") {
       // Client-authoritative: tell the victim's client; it applies damage and reports the kill.
       const now = this.time;
@@ -826,7 +822,7 @@ export class Game implements BotHost {
       // the victim's own state decides death: a predicted kill here would flip alive false -> true on the next state,
       // which RemoteActor.apply reads as a respawn (spawn-protection blink + helmet back on the head next to the dropped one)
       target.alive = wasAlive;
-      const ev: HitEvent = { attackerId: attacker.id, victimId: target.id, weapon, zone, baseDamage: base, preScaled, helmetPenetrate: pen, falloff, point: [point.x, point.y, point.z], t: now, helmetBlocked: res.helmetBlocked, dealt: res.dealt };
+      const ev: HitEvent = { attackerId: attacker.id, victimId: target.id, weapon, zone, baseDamage: base, preScaled, helmetPenetrate: pen, falloff, point: [point.x, point.y, point.z], origin, t: now, helmetBlocked: res.helmetBlocked, dealt: res.dealt };
       this.net.sendHit(ev);
       // shooter side: the remote victim's helmet flies off here too; its banner + voice are the victim's own
       if (res.helmetBlocked) this.popHelmet(target, attacker);
@@ -841,15 +837,15 @@ export class Game implements BotHost {
       if (attacker === this.me) this.hud.hitmarker(zone === "head" ? "head" : "hit");
       return;
     }
-    this.applyHitLocal(attacker, target, weapon, base, pen, zone, falloff, point, preScaled, false);
+    this.applyHitLocal(attacker, target, weapon, base, pen, zone, falloff, point, preScaled, false, origin);
   }
 
   /** The damage of a hit lands on an actor this client owns (itself, or a bot it hosts). `fromNet`: a remote player's hit on our bot. */
-  private applyHitLocal(attacker: Actor, target: Actor, weapon: string, base: number, pen: number, zone: HitZone, falloff: number, point: THREE.Vector3, preScaled: boolean, fromNet: boolean): void {
+  private applyHitLocal(attacker: Actor, target: Actor, weapon: string, base: number, pen: number, zone: HitZone, falloff: number, point: THREE.Vector3, preScaled: boolean, fromNet: boolean, origin?: [number, number, number]): void {
     const res = computeDamage({ target, attacker, base, zone, helmetPenetrate: pen, falloff, preScaled, now: this.time, room: this.room }); this.match.addDamage(attacker.id, res.dealt);
     // online AI room: the other peers see a hit of ours on a bot as a hit on its slot (helmet pop, kill-feed weapon)
     if (!fromNet && target.kind === "bot" && this.net.mode === "net") {
-      this.net.sendHit({ attackerId: attacker.id, victimId: target.id, weapon, zone, baseDamage: base, preScaled, helmetPenetrate: pen, falloff, point: [point.x, point.y, point.z], t: this.time, helmetBlocked: res.helmetBlocked });
+      this.net.sendHit({ attackerId: attacker.id, victimId: target.id, weapon, zone, baseDamage: base, preScaled, helmetPenetrate: pen, falloff, point: [point.x, point.y, point.z], origin, t: this.time, helmetBlocked: res.helmetBlocked });
     }
     if (res.blocked) return;
     // a head hit on a helmet knocks it off; HELMET PROTECTION (banner + voice) only for the local victim it saved
@@ -913,7 +909,6 @@ export class Game implements BotHost {
     } else if (victim instanceof Bot) {
       victim.kill();
       // online: the dead state of the slot carries the killer, every peer turns it into the kill
-      if (this.net.mode === "net") this.net.sendBotKill?.({ killerId: killer?.id ?? null, victimId: victim.id, weapon, headshot, t: performance.now() });
     }
   }
 
@@ -1230,14 +1225,10 @@ export class Game implements BotHost {
     this.bombRoom = this.net.mode === "net" ? room : null;
     const serverFuse = this.bombRoom !== null;
     this.bomb = new BombMode(sites, {
-      onPlantDone: (site, pos) => {
-        if (this.bombRoom) this.bombRoom.bombInstall(site, pos); // the ACK (5157) plants for everyone, us included
-        else this.onBombPlanted(site, pos, true);
-      },
-      onDefuseDone: () => {
-        if (this.bombRoom) this.bombRoom.bombUninstall();
-        else this.onBombDefused();
-      },
+      // online the match server times the hold (MissionData in our state packets) and its ACK (5157 / 5159) plants / defuses
+      // for everyone, us included; we keep holding until it arrives
+      onPlantDone: (site, pos) => { if (!this.bombRoom) this.onBombPlanted(site, pos, true); },
+      onDefuseDone: () => { if (!this.bombRoom) this.onBombDefused(); },
       onExplode: () => this.onBombExploded(),
     });
     this.bomb.serverFuse = serverFuse;
@@ -1332,8 +1323,7 @@ export class Game implements BotHost {
       if (!by || !pr.objective || !pr.net) return;
       if (!this.canHitObjective(pr.objective, by.team)) return;
       const point: [number, number, number] = [pr.center.x, pr.center.y, pr.center.z];
-      if (by === this.me) this.net.sendObjectiveHit?.(pr.net.index, dmg, point);
-      else if (by.kind === "bot" && this.net.isBotHost) this.net.sendBotObjectiveHit?.(Number(by.id.slice(4)), pr.net.index, dmg, point);
+      if (by === this.me) { const e = this.me.eye(new THREE.Vector3()); this.net.sendObjectiveHit?.(pr.net.index, dmg, point, [e.x, e.y, e.z]); }
     };
     const r = (this.net as unknown as { room?: RoomClient | null }).room ?? null;
     if (!r || this.net.mode !== "net") return;
@@ -1501,7 +1491,7 @@ export class Game implements BotHost {
   private onBombExploded(): void {
     if (!this.bomb) return;
     this.bomb.state = "exploded";
-    if (this.bomb.planted) this.bombBlast(this.bomb.planted.pos);
+    if (!this.net.sendCombat && this.bomb.planted) this.bombBlast(this.bomb.planted.pos);
     this.bombVis?.explode();
     this.hud.killMark([KILL_MARKS.bombExploded]);
     this.missionNotice("STBL_IDX_BOMB_MISSION_EXPLOSION", "Target Detonated"); // _ProcessEvent_RoundEnd 0x773d26 (BombFire)
@@ -1571,7 +1561,6 @@ export class Game implements BotHost {
     }
     if (!this.match.live) return;
     this.bombBots(dt);
-    this.destroyBots();
     const ok = this.input.locked && !this.escMenu?.isOpen;
     // plant = the C4 in hand (key 5) + the fire button held (STBL_IDX_BOMB_MISSION_AREA); defuse = the action key (E) [RECRIADO key]
     const c4InHand = this.c4InHand();
@@ -1602,74 +1591,27 @@ export class Game implements BotHost {
     }
   }
 
-  /** Destroy mode (online, the host's bots): each bot walks to the nearest enemy objective still standing and shoots it when it
-   * is in front of the bot (bots.ts perceive). [RECRIADO]: the AI rows (AICharacter) have no objective field, so the walk and the
-   * range are ours. The objective is an Actor-shaped stand-in (its chest = the prop centre), cached per prop so the reaction timer holds. */
-  private destroyBots(): void {
-    if (!this.objBars || this.bots.length === 0 || this.net.mode !== "net" || !this.net.isBotHost) return;
-    const props = currentMapProps()?.props.filter((p) => p.objective && p.net) ?? [];
-    for (const bot of this.bots) {
-      bot.objTarget = null;
-      if (!bot.alive) continue;
-      const me = bot.feet(this.bombFeet);
-      let best: MapProp | null = null, bestD = Infinity;
-      for (const pr of props) {
-        if (!this.canHitObjective(pr.objective!, bot.team) || this.objBars.bar[barOf(pr.objective!) - 1] <= 0) continue;
-        const d = Math.hypot(pr.center.x - me.x, pr.center.z - me.z);
-        if (d < bestD) { best = pr; bestD = d; }
-      }
-      if (!best) { bot.setObjective(null); continue; }
-      bot.setObjective(best.center);
-      bot.objTarget = this.objectiveStandIn(best);
-    }
-  }
   /** may `team` damage this objective: Destroy = the other colour (objectives.ts); Defence = the attackers, both objectives [INFERIDO] */
   private canHitObjective(objective: ObjectiveSide, team: number): boolean {
     return this.defenceMode ? team === (this.destroySwap ? 1 : 0) : isEnemyObjective(objective, team, this.destroySwap);
   }
-  private objectiveStandIns = new Map<number, Actor>();
-  private objectiveStandIn(pr: MapProp): Actor {
-    let a = this.objectiveStandIns.get(pr.index);
-    if (!a) {
-      const c = pr.center;
-      // a stand-in for bots.ts (chestPoint = feet + 1.25 m): only the members the bot reads
-      a = { id: `obj${pr.index}`, alive: true, invulnUntil: 0, feet: (out: THREE.Vector3) => out.set(c.x, c.y - 1.25, c.z), isCrouching: () => false } as unknown as Actor;
-      this.objectiveStandIns.set(pr.index, a);
-    }
-    return a;
-  }
-
-  /**
-   * Bomb Mission bots (botBomb.ts). Offline the bots plant / defuse directly. Online only the match host has bots and it asks
-   * Server.Game in the bot's slot (5156 / 5158, as a human does): the ACK plants / defuses on every peer, the host included.
-   * A bot that dies takes the C4 hold with it: the next attacker alive picks the bomb up (the C4 is not dropped in this mode).
-   */
+  /** Offline bot objectives; online objectives run in serverBots.ts. */
   private bombBots(dt: number): void {
     const b = this.bomb;
     if (!b || !this.match.live) return;
-    if (this.bombRoom && !this.net.isBotHost) return; // a guest has no bots: it only renders the host's
+    if (this.bombRoom) return;
     this.botBomb ??= this.makeBotBomb(b);
     this.botBomb.update(dt, this.bots, this.match.round);
   }
 
   private makeBotBomb(b: BombMode): BotBombDriver<Bot> {
     const goal = new THREE.Vector3();
-    const slotOf = (bot: Bot) => Number(bot.id.slice(4)); // "slotN"
     const drv = new BotBombDriver<Bot>(b, {
       feet: (bot) => bot.feet(this.bombFeet).toArray() as BombVec3,
       goto: (bot, p) => bot.setObjective(p ? goal.set(p[0], p[1], p[2]) : null),
-      install: (bot, site, pos) => {
-        if (this.bombRoom) this.bombRoom.bombInstall(site, pos, slotOf(bot));
-        else this.onBombPlanted(site, pos, false);
-      },
-      uninstall: (bot) => {
-        if (this.bombRoom) this.bombRoom.bombUninstall(slotOf(bot));
-        else this.onBombDefused();
-      },
+      install: (_bot, site, pos) => this.onBombPlanted(site,pos,false),
+      uninstall: () => this.onBombDefused(),
     });
-    // a host change in the middle of a hold: the bots that were holding in the old host's last records keep the job
-    const snap = this.net.botSnapshot?.() ?? [];
-    drv.prefer(snap.find((s) => s.torsoAction === "plant" && s.alive)?.id ?? null, snap.find((s) => s.torsoAction === "defuse" && s.alive)?.id ?? null);
     return drv;
   }
 
@@ -1819,19 +1761,18 @@ export class Game implements BotHost {
   private wireSocialMenu(): void {
     const m = this.escMenu, s = this.social;
     if (!m || !s) return;
-    m.setSocial({ report: () => s.openReport(), banVote: () => s.openBanVote(), leaderVote: () => s.openLeaderVote(), bug: () => s.openBug() });
+    m.setSocial({ report: () => s.openReport(), reportBlocked: () => s.reportBlocked(), bug: () => s.openBug() });
   }
 
   /** Removes everything this Game added to the scene/page; the caller drops the renderer/world. */
   dispose(): void {
+    this.movementUnsubscribe?.();
     this.disposed = true;
     setRagdollSystem(null);
     this.unhookRoom?.();
     this.unhookRoom = null;
     this.unwatchMissions?.();
     this.unwatchMissions = null;
-    this.botHostUnsub?.();
-    this.botHostUnsub = null;
     for (const r of this.remotes.values()) r.dispose();
     this.remotes.clear();
     this.shadowVisual?.dispose();
@@ -1843,6 +1784,9 @@ export class Game implements BotHost {
     this.obsHud?.dispose();
     this.radio?.dispose();
     this.weapons?.dispose?.();
+    this.touch?.dispose();
+    this.touch = null;
+    this.input.virtualLock = () => false;
     this.input.dispose();
     this.hud.dispose();
     this.nameTags.dispose();
@@ -1864,7 +1808,11 @@ export class Game implements BotHost {
 
   // ---- Weapons / net wiring ----
   private wireWeapons(): void {
+    this.weapons.onReload(e=>{if(e.phase==='start')this.net.sendCombat?.({kind:'reload'});});
     this.weapons.onFire((e) => {
+      const kind=this.pbWeapons()?.current()?.family==='GRENADE'?'throw':'fire';
+      const dir=e.dirs[0],yaw=dir?Math.atan2(-dir.x,-dir.z):this.player.yaw,pitch=dir?Math.asin(Math.max(-1,Math.min(1,dir.y))):this.player.pitch;
+      this.net.sendCombat?.(kind==='throw'?{kind:'throw',yaw,pitch}:{kind:'fire',yaw,pitch,heavy:!!e.heavy});
       this.firing = true;
       this.lastFire.set(this.me.id, this.time);
       this.lastHeavy = !!e.heavy;
@@ -1885,20 +1833,28 @@ export class Game implements BotHost {
     });
   }
 
+  private serverProjectiles=new Map<number,ReturnType<NonNullable<ReturnType<Game['pbWeapons']>>['spawnGrenade']>>();
+  private lastCombatWeapon=0;
+  private combatEvent(e:CombatEvent):void {
+    const ws=this.pbWeapons();if(!ws)return;
+    if(e.kind==='hit'){this.match.addDamage(this.me.id,e.damage);this.hud.hitmarker(e.killed?'kill':e.head&&e.damage>0?'head':'hit');return;}
+    if(e.kind==='flash'){localFlash.start(e.duration);return;}
+    if(e.kind==='shot'){if(e.slot!==Number(this.me.id.replace('slot','')))ws.worldShot(e.weapon,new THREE.Vector3(...e.origin),new THREE.Vector3(...e.end),null);return;}
+    const pos=new THREE.Vector3(...e.pos),vel=new THREE.Vector3(...e.vel);
+    let g=this.serverProjectiles.get(e.id);
+    if(e.phase==='hide'){if(g)ws.hideServerProjectile(g);this.serverProjectiles.delete(e.id);return;}
+    if(e.phase==='spawn'){
+      if(!g){g=ws.spawnGrenade(e.weapon,pos,vel,Infinity,false);if(g){ws.serverProjectile(g,e.slot===Number(this.me.id.replace('slot','')));this.serverProjectiles.set(e.id,g);}}
+    }else if(g){g.body.setTranslation(pos,true);g.mesh.position.copy(pos);if(e.phase==='explode'){g.fuse=0;ws.serverProjectileGone(g);this.serverProjectiles.delete(e.id);}}
+    else if(e.phase==='explode')ws.spawnGrenade(e.weapon,pos,new THREE.Vector3(),0,false);
+  }
+
   private wireNet(): void {
     if (this.net.mode === "local") return;
-    // AI rooms: the match host owns the bots; a host change moves them (adoptBots / releaseBots)
-    this.botHostUnsub = this.net.onBotHost?.((host) => { if (host) this.adoptBots(); else this.releaseBots(); }) ?? null;
-    const unYield = this.net.onBotYield?.((id) => {
-      const i = this.bots.findIndex((b) => b.id === id);
-      if (i < 0) return;
-      const [bot] = this.bots.splice(i, 1);
-      this.hitColliders.remove(id);
-      this.respawnAt.delete(id);
-      bot.dispose();
-      this.match.removeActor(id);
-    });
-    if (unYield) { const prev = this.botHostUnsub; this.botHostUnsub = () => { prev?.(); unYield(); }; }
+    const ws=this.pbWeapons();if(ws){ws.serverOwned=!!this.net.sendCombat;ws.onServerTrigger=()=>this.net.sendCombat?.({kind:'trigger'});}
+    this.net.onRemoteVisibility?.((id,on)=>{const r=this.remotes.get(id);if(!r)return;r.setNetworkVisible(on);if(on)this.hitColliders.add(r);else this.hitColliders.remove(id);});
+    this.net.onCombat?.(s=>this.pbWeapons()?.applyServerState(s));
+    this.net.onCombatEvent?.(e=>this.combatEvent(e));
     this.net.onRemoteState((s: PlayerState) => {
       if (s.id === this.me.id) return;
       if (this.bots.some((b) => b.id === s.id)) return; // a late buffered state of a bot we adopted
@@ -1919,7 +1875,7 @@ export class Game implements BotHost {
         // the equipped character arrived / loaded (RESPAWN 5138): the bone hitboxes belong to the new model
         ra.onVisualChanged = () => {
           this.hitColliders.remove(ra.id);
-          this.hitColliders.add(ra);
+          if(ra.networkVisible)this.hitColliders.add(ra);
         };
         // positional weapon-fire sound (net torsoAction "fire" edge, RemoteActor.playFire)
         ra.onFire = () => {
@@ -2063,6 +2019,8 @@ export class Game implements BotHost {
       let d = this.findRemoteDrop(e.idx, e.weaponId, e.actorId, at);
       // its DropWeapon event was lost (UDP): the stream carries enough to put the weapon down anyway
       if (!d) d = this.drops.spawn({ idx: e.idx, weaponId: e.weaponId, slot: e.slot, ammo: e.ammo, extra: e.extra, reserve: e.reserve, owner: e.actorId, local: false, death: e.death }, at, 0);
+      d.ammo=e.ammo;d.reserve=e.reserve;
+      if(e.ammo+e.reserve+e.extra===0){this.drops.remove(d.idx);return;}
       this.drops.place(d.idx, at, e.resting);
     });
     this.net.onRemoteDrop?.((e: WeaponDropEvent) => {
@@ -2086,7 +2044,8 @@ export class Game implements BotHost {
         if (best) this.drops.remove(best.idx);
       }
     });
-    this.net.onRemotePropBreak?.((i) => currentMapProps()?.breakIndex(i));
+    let propRound:number|null=null;
+    this.net.onProps?.(s=>{const props=currentMapProps();if(!props)return;if(propRound!==s.round){props.reset();propRound=s.round;}for(const i of s.broken)props.breakIndex(i);});
     this.net.onRemoteRadio?.((e) => {
       const a = this.actorById(e.actorId);
       if (a && !this.social?.isBlockedNick(a.name)) this.radio.receive(e.id, a.name, a.team, this.me.team, radioVoiceOf(a.chara, a.team)); // /bloquear also mutes the radio
@@ -2143,6 +2102,7 @@ export class Game implements BotHost {
       firing: this.firing,
       torsoAction,
       heavy: torsoAction === "fire" && this.lastHeavy,
+      mission: this.bomb?.hold && this.bomb.action ? { site: this.bomb.hold.site, defuse: this.bomb.action === "defuse", id: this.bomb.hold.id } : undefined,
       moving,
       running: moving && !this.player.isSilent(),
       moveDir: moveDir8(v, this.player.yaw),
@@ -2161,6 +2121,7 @@ export class Game implements BotHost {
     this.time += clockDt;
     this.match.update(clockDt);
     this.updateAway(clockDt);
+
     this.updateBomb(dt);
     this.ambient?.update(dt, this.me.alive ? this.me.feet(this._w) : null);
     const inp = this.input;
@@ -2174,7 +2135,7 @@ export class Game implements BotHost {
         hold: !!this.bomb?.action, // plant / defuse hold: forced crouch, no walk / jump (Cmd_Install 0x78ade0, Cmd_Uninstall 0x78ee00)
       });
       const fd = this.player.fallDamage(landing); // title FallDown_Damage raises the min height (player.titleMove.fall)
-      if (fd > 0 && live) {
+      if (fd > 0 && live && !this.player.prediction) {
         this.me.hp = Math.max(0, this.me.hp - fd);
         this.me.onDamaged(null, fd, "limb");
         if (this.me.hp <= 0) this.onDeath(this.me, null, "Queda", false);
@@ -2212,7 +2173,8 @@ export class Game implements BotHost {
     // Weapons (always ticked so reloads progress; input only while alive + live + locked)
     const canShoot = this.me.alive && live && inp.locked && !this.finalOn;
     const canSwap = this.me.alive && inp.locked && !this.finalOn;
-    this.localAiming = canShoot && inp.button(2);
+    // a press inside the frame counts too: a quick tap (touch Aim button) or click can go down and up between two ticks
+    this.localAiming = canShoot && (inp.button(2) || inp.buttonPressed(2));
     this.netAiming = this.me.alive && (this.pbWeapons()?.getHudState().aiming ?? this.localAiming); // last frame's weapon state
     this.shadowVisual.setHelmet(actorHeadgearOn(this.me.id, this.me.helmetLost));
     this.shadowVisual.update(dt, {
@@ -2273,6 +2235,8 @@ export class Game implements BotHost {
       },
     });
     const ws = this.weapons.getState();
+    const held=this.pbWeapons()?.current()?.id??0;
+    if(held&&held!==this.lastCombatWeapon){this.lastCombatWeapon=held;this.net.sendCombat?.({kind:'switch',weapon:held});}
     this.me.weaponName = ws.name;
     if (ws.name && ws.name !== this.shadowWeaponName) {
       // the weapon's own PB upper-body AI (reload/change/attack clips), same as RemoteActor.apply
@@ -2314,7 +2278,7 @@ export class Game implements BotHost {
         }
       }
     }
-    for (const r of this.remotes.values()) r.update(dt);
+    for (const r of this.remotes.values()) {if(r.networkVisible)r.update(dt);else r.setNetworkVisible(false);}
     perfBots.loop += performance.now() - tBots;
 
     // Dropped weapons: lifetime / fall, and the automatic pick-up search (0xa11f40, every 0.25 s)
@@ -2344,7 +2308,6 @@ export class Game implements BotHost {
       this.sendState();
     }
     // the room's bots (this client is the match host): one record each, 25 Hz, a hit or a death goes out at once
-    if (this.bots.length && this.net.botSendDue?.()) this.net.sendBotStates?.(this.bots.map((b) => b.netState()));
 
     // Camera FOV (ADS)
     const wantFov = this.me.alive && ws.zoomFov ? ws.zoomFov : baseFovNow();

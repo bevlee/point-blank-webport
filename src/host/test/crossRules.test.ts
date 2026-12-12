@@ -10,7 +10,7 @@ import { MatchCore, type MatchData } from "../matchCore.ts";
 
 const mapData = JSON.parse(readFileSync(new URL("../data/matchData.json", import.meta.url), "utf8")) as MatchData;
 const WEAPONS = { primary: 100003001, secondary: 601002003, melee: 702001001, explosive: 803007001, special: 904007002 };
-const SERVER_MATCH = { antiScript: false, checkLoadout: false, fireRateCap: false };
+const SERVER_MATCH = { antiScript: false, checkLoadout: false, fireRateCap: false, hitGeometry: false, moveCheck: false };
 const HEAD = 14; // CharaHitPart.HEAD
 
 /** Metro (map 36) room with the given rule: 2 respawned players, slot 0 shoots slot 1 */

@@ -2,7 +2,7 @@
 
 Read this in English: [README.md](README.md).
 
-Port web do Point Blank (cliente Point Blank Cross) para o navegador. O cliente é TypeScript + Vite + three.js + Rapier. O servidor (`server`) fala o protocolo binário original e usa Postgres. As partidas rodam peer-to-peer (WebRTC). O servidor cuida de login, lobby, salas, itens e progressão.
+Port web do Point Blank (cliente Point Blank Cross) para o navegador. O cliente é TypeScript + Vite + three.js + Rapier. O servidor (`server`) fala o protocolo binário original e usa Postgres. As partidas usam WebSocket no modelo cliente-servidor. O servidor cuida da simulação, login, lobby, salas, itens e progressão.
 
 > **Aviso legal.** Este repositório tem só código nosso: cliente, servidor, esquema do banco e scripts. Não tem assets, executável nem dados de jogo extraídos. O código deste projeto é licenciado sob a [MIT](LICENSE).
 >
@@ -152,12 +152,11 @@ Salas com a opção de troca de lado trocam os times na metade das rodadas, como
 
 Como roda uma partida online:
 
-- **O líder da sala hospeda a partida.** O servidor de partida do jogo original, portado para TypeScript (`src/host/matchCore.ts`), roda num Web Worker na aba do líder. Os outros jogadores se conectam a ele por WebRTC. Os pacotes são os mesmos bytes do protocolo original.
-- **Dois canais de dados por jogador.** Posição, ações e HP vão num canal sem ordem que descarta pacote atrasado. Hits, granadas, armas largadas, rádio e eventos de missão vão num canal confiável.
-- **O servidor continua com a autoridade.** Fluxo da sala, respawn, morte, fim de rodada, fim de partida, placar, EXP e gold ficam no servidor (`server/src/game`). O host só processa os datagramas da partida. As regras de modo que precisam do host (dano de HeadHunter e Caos, hits nos objetivos da Sabotagem) rodam no núcleo da partida.
-- **Pavio da bomba no servidor.** O pavio de 42 s começa no servidor quando o C4 é plantado. O servidor manda o tempo restante a cada segundo, então todos os clientes veem a mesma contagem. Quem carrega a partida depois, ou um espectador, também vê a bomba plantada com o tempo certo. Esse reenvio é nosso: o protocolo original não tem.
-- **O líder pode sair.** Se a aba do líder fecha ou trava, o servidor escolhe um novo líder e a aba dele sobe o host. A partida continua. O HP volta ao máximo até o próximo respawn, porque o estado antigo se perde. Quando o líder muda de propósito (voto ou cessão) e a aba antiga ainda está aberta, ela manda o estado da partida para o novo host (`src/p2p/handoff.ts`), e HP e contadores continuam.
-- **NAT.** Só com STUN público, jogadores atrás de NAT restrito ou CGNAT podem não conectar: o convidado desiste depois de 20 s com `WebRTC link timeout (NAT without TURN?)`. Configure `TURN_URLS`, `TURN_USERNAME` e `TURN_CREDENTIAL` no servidor (ver [Variáveis de ambiente](#variáveis-de-ambiente)). Não ponha credencial TURN no build do cliente.
+- **O servidor hospeda a partida.** Todos os jogadores se conectam à rota `/match` por WebSocket. O núcleo da partida (`src/host/matchCore.ts`) roda no servidor.
+- **HP e mortes ficam no servidor.** Ele limita o dano por arma e controla respawn, rodadas, placar e recompensas. Movimento e posição dos tiros ainda dependem do cliente.
+- **Os bots ainda rodam no cliente do líder.** As atualizações passam pelo servidor. A troca de líder transfere os bots, sem mover o núcleo da partida.
+- **O cronômetro da bomba fica no servidor.** Quem entra depois recebe a mesma contagem.
+
 
 ## Variáveis de ambiente
 
@@ -171,9 +170,8 @@ O servidor lê `server/.env.local` (se existir) e depois as variáveis do ambien
 | `PB_DB_USER` / `PB_DB_PASS` | `postgres` / `postgres` | Usuário e senha. Só para uso local. |
 | `PB_DB_URL` | vazio | URL completa (`postgres://usuario:senha@host:porta/banco`). Substitui host, porta, nome, usuário e senha. |
 | `PB_DB_SSL` / `PB_DB_SSL_STRICT` | `0` / `0` | `1` liga TLS no Postgres (bancos hospedados). `PB_DB_SSL_STRICT=1` também confere o certificado. |
-| `PB_WEB_PORT` | `8090` | Porta do front web (`/tcp`, `/signal`, `/api`, `/health`). |
+| `PB_WEB_PORT` | `8090` | Porta do front web (`/tcp`, `/match`, `/api`, `/health`). |
 | `PB_ADVERTISE_HOST` | vazio | Host que a lista de servidores envia ao cliente. Vazio usa o host do banco (`127.0.0.1`). Ponha seu IP da rede se outra máquina vai jogar. |
-| `TURN_URLS` / `TURN_USERNAME` / `TURN_CREDENTIAL` | vazio | Servidor TURN para partidas P2P atrás de NAT restrito. Sem ele, o projeto usa só STUN público. |
 
 Para trocar a porta do Postgres, mude nos dois lugares: `PB_DB_PORT` no ambiente do Docker (o `dev:all` roda o compose a partir de `db/`, então use um arquivo `db/.env` ou a variável do shell) e `PB_DB_PORT` em `server/.env.local`.
 
@@ -191,7 +189,6 @@ Variáveis de desenvolvimento usadas pelos scripts (você não precisa definir):
 - **Jogo abre com telas vazias ou arquivos 404**. Um passo do export falhou ou foi pulado. Veja o resumo do `pbx` e rode de novo com `--from`.
 - **`ffmpeg` ausente ou `ffmpeg-static` sem binário**. O pacote baixa o binário no `npm install`. Se o download falhou (rede ou proxy), rode `npm install` de novo.
 - **`ERR_UNKNOWN_FILE_EXTENSION` com `.ts`**. Seu Node é mais antigo que 22.18. Atualize.
-- **`node-datachannel` falha ao instalar**. Ele é um módulo nativo, usado nos testes P2P. Confira a versão do Node e as ferramentas de build do sistema.
 
 ## Testes
 
@@ -200,7 +197,7 @@ npm run typecheck            # tipos do cliente
 npm --prefix server run typecheck  # tipos do servidor
 npm --prefix server test           # testes do servidor (alguns precisam do Postgres rodando)
 npm run test:net             # testes do protocolo do cliente
-npm run test:p2p             # partida P2P com servidor real (sobe servidores de teste)
+npm run test:match             # núcleo e integração da partida no servidor
 ```
 
 Os smokes em `scripts/dev/` e `src/**/dev/` importam o código do cliente. Alguns precisam dos assets gerados.
@@ -210,21 +207,21 @@ Os smokes em `scripts/dev/` e `src/**/dev/` importam o código do cliente. Algun
 | Caminho | O que é |
 |---|---|
 | `package.json`, `index.html`, `vite.config.ts`, `tsconfig.json` | cliente: dependências, scripts (`dev:all`, `pbx`, `status`, `test:net`) e build |
-| `src/` | cliente: jogo, armas, lobby, HUD, rede, host P2P |
+| `src/` | cliente: jogo, armas, lobby, HUD, rede, núcleo da partida |
 | `public/` | arquivos estáticos do cliente. `public/assets/` é gerado pelo `pbx` (git-ignored) |
 | `scripts/` | `dev-all.mjs` (supervisor), `pbx.mjs` (lança o exportador), smokes |
 | `server/` | servidor (projeto próprio): `src/` (Auth e Game TCP, front web WebSocket e `/api`, Postgres), `test/`, `tools/`, `package.json` |
 | `server/runtime/` | configuração e dados que o servidor lê (`Config/`, `Data/`). Dados do jogo, ver aviso legal |
 | `server/.env.example` | modelo de variáveis de ambiente do servidor |
 | `db/` | `docker-compose.yml` (só o Postgres) e `init/001_init.sql` (esquema e dados de jogo, criados na primeira subida do volume) |
-| `docs/ARCHITECTURE.md` | visão geral: cliente, servidor, banco e P2P |
+| `docs/ARCHITECTURE.md` | visão geral: cliente, servidor, banco e partidas |
 
 ## Portas
 
 | Porta | O que é |
 |---|---|
 | 8000 | jogo (Vite, em desenvolvimento) |
-| 8090 | front web: `/tcp` e `/signal` (WebSocket), `/api/register`, `/api/login`, `/health` (HTTP) |
+| 8090 | front web: `/tcp` e `/match` (WebSocket), `/api/register`, `/api/login`, `/health` (HTTP) |
 | 39290 | Auth (protocolo TCP do cliente) |
 | 39291-39293 | Game, um por canal (TCP) |
 | 5433 | Postgres (Docker, só `127.0.0.1`) |

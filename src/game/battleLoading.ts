@@ -18,6 +18,7 @@ import { UI_BASE } from "../lobby/ui/assets.ts";
 import { guiFont } from "../lobby/ui/i3Gui.ts";
 import { tOr } from "../lobby/ui/i18n.ts";
 import { jsonOnce } from "../jsonOnce.ts";
+import { viewH, viewW } from "../ui/viewport.ts";
 
 export interface BattleLoadingInfo {
   map: string;
@@ -90,7 +91,7 @@ export function showBattleLoading(info: BattleLoadingInfo, _caption?: string): v
   Object.assign(el.style, { position: "fixed", inset: "0", zIndex: "100000", background: "#000", overflow: "hidden", userSelect: "none", cursor: "default" });
   document.body.append(el);
 
-  const sx = window.innerWidth / 1024, sy = window.innerHeight / 768;
+  const sx = viewW() / 1024, sy = viewH() / 768;
   const ui = document.createElement("div");
   Object.assign(ui.style, { position: "absolute", left: "0", top: "0", width: "1024px", height: "768px", transformOrigin: "0 0", transform: `scale(${sx}, ${sy})` });
   el.append(ui);

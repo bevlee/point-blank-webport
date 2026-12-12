@@ -1,10 +1,10 @@
 # Point Blank web port
 
-Standalone Docker hosting, HTTPS, TURN and backup instructions: [deploy/README.md](deploy/README.md).
+Standalone Docker hosting, HTTPS and backup instructions: [deploy/README.md](deploy/README.md).
 
 Read this in Portuguese: [README.pt-BR.md](README.pt-BR.md).
 
-A web port of Point Blank (the Point Blank Cross client) for the browser. The client is TypeScript + Vite + three.js + Rapier. The server (`server`) speaks the original binary protocol and uses Postgres. Matches run peer-to-peer (WebRTC). The server handles login, lobby, rooms, items and progression.
+A web port of Point Blank (the Point Blank Cross client) for the browser. The client is TypeScript + Vite + three.js + Rapier. The server (`server`) speaks the original binary protocol and uses Postgres. Matches use client-server WebSockets. The server handles match simulation, login, lobby, rooms, items and progression.
 
 > **Legal notice.** This repository contains only our code: client, server, database schema and scripts. It has no assets, no executable and no extracted game data. The code of this project is licensed under the [MIT License](LICENSE).
 >
@@ -15,6 +15,18 @@ A web port of Point Blank (the Point Blank Cross client) for the browser. The cl
 ## Bev Deploy
 
 Kubernetes deployment for `https://pb.bevsoft.com`, namespace `pb`: see [deployment and operations](k8s/README.md). The standalone Docker setup remains available under `deploy/`.
+
+## Guest and Bevsoft accounts
+
+New players choose an available name, then PB creates a guest account automatically. Returning players resume their existing account without choosing a name again. The server assigns the player ID and stores the profile, inventory, loadouts and progression in the same database tables used by registered players. A host-only, HttpOnly guest cookie remembers this browser for up to one year; clearing it loses access to an unlinked guest.
+
+The lobby's **Link Bevsoft** button offers optional shared sign-in with the explanation: Sign in with Bevsoft to keep your progress across multiple devices. The name screen also retains access to existing local PB accounts. First-time Bevsoft sign-in links the current guest to the verified Bevsoft user without changing its player ID or progress. If that Bevsoft user already has a PB profile, sign-in opens that profile and preserves the guest separately. Profiles are never merged automatically. Once linked, the guest credential is retired.
+
+Set `PB_SHARED_AUTH_URL` to the shared Better Auth service (production: `https://auth.bevsoft.com`); `PB_SHARED_AUTH_COOKIE_PREFIX` defaults to `better-auth`. The auth service must allow the PB frontend origin as a callback and issue cookies that reach the PB host, as with EK. PB verifies the session with the service; it does not need the auth signing secret. Localhost requires a local auth service or suitable local cookie setup. Without this setting, guest play and existing PB logins remain available.
+
+The server creates the `player_web_identity` mapping table and a case-insensitive unique nickname index at startup. New accounts require a name; the database atomically rejects duplicate names. Existing player IDs, names and progress remain intact. `/api/session` resumes a verified Bevsoft session, a saved local PB login, or the browser's guest, in that order. `/api/guest` can resume guest play if the shared service is unavailable. Both routes are rate limited, validate origins, and return uncached game tokens; guest credentials are hashed in the database.
+
+Verification: `node --test test/sharedAuth.test.ts` in `server/` checks shared-session validation and cookie behavior. `test/guest.live.ts` exercises real PostgreSQL storage, linking races, bans, and the PB Auth/Game lobby protocol; it requires a disposable database named `pb_guest_test`, `PB_GUEST_TEST_DB=1`, `PB_DB_URL`, and `PB_NO_TCP=1`. Run it with `node --experimental-transform-types --test test/guest.live.ts`. The local browser scenario is `scripts/dev/test-guest-entry.mjs`; use `server/test/guest-ui.fixture.mjs`, Vite on port 18001, the backend on 8090, and the fixture auth URL `http://127.0.0.1:18440`. Playwright must be installed or selected with `PB_PLAYWRIGHT_MODULE`. These fixtures never contact the live Bevsoft account service.
 
 ## Requirements
 
@@ -158,12 +170,11 @@ Rooms with the team-swap flag switch sides at half of the rounds, as in the orig
 
 How an online match runs:
 
-- **The room leader hosts the match.** The match server of the original game, ported to TypeScript (`src/host/matchCore.ts`), runs in a Web Worker in the leader's tab. The other players connect to it over WebRTC. The packets are the same bytes as the original protocol.
-- **Two data channels per player.** Positions, actions and HP use an unordered channel that drops late packets. Hits, grenades, weapon drops, radio and mission events use a reliable channel.
-- **The server keeps the authority.** Room flow, respawns, deaths, round end, match end, score, EXP and gold stay on the server (`server/src/game`). The host only runs the match datagrams. Mode rules that need the host (HeadHunter and Chaos damage, Sabotage objective hits) run in the match core.
-- **Bomb timer on the server.** The 42 s fuse starts on the server when the C4 is planted. The server sends the time left every second, so all clients see the same countdown. A player who loads in late, or a spectator, still sees the planted bomb with the right time. This resend is our addition: the original protocol does not have it.
-- **The leader can leave.** If the leader's tab closes or crashes, the server picks a new leader and that player's tab starts the host. The match goes on. HP returns to full until the next respawn, because the old state is lost. When the leader changes on purpose (vote or hand-over) and the old tab is still open, it sends its match state to the new host (`src/p2p/handoff.ts`), so HP and counters carry over.
-- **NAT.** With public STUN only, players behind a strict NAT or CGNAT may not connect: the guest gives up after 20 s with `WebRTC link timeout (NAT without TURN?)`. Set `TURN_URLS`, `TURN_USERNAME` and `TURN_CREDENTIAL` on the server (see [Environment variables](#environment-variables)). Do not put TURN credentials in the client build.
+- **The backend hosts the match.** Every player connects to `/match` over WebSocket. The TypeScript match core (`src/host/matchCore.ts`) runs on the server.
+- **The server owns player HP and kills.** It validates damage against weapon limits and handles respawns, rounds, scores and rewards. It checks reported movement and shot positions against speed limits, position history and map collision. Human movement is still simulated in the client.
+- **The server runs online bots.** It owns their seats, navigation, combat, respawns and objectives. Browsers render their updates; changing the room leader leaves the simulation on the server.
+- **The bomb timer stays on the server.** Players who join late receive the same countdown.
+
 
 ## Environment variables
 
@@ -177,9 +188,8 @@ The server reads `server/.env.local` (if it exists) and then the environment var
 | `PB_DB_USER` / `PB_DB_PASS` | `postgres` / `postgres` | User and password. For local use only. |
 | `PB_DB_URL` | empty | Full URL (`postgres://user:password@host:port/database`). Replaces host, port, name, user and password. |
 | `PB_DB_SSL` / `PB_DB_SSL_STRICT` | `0` / `1` | `1` turns on TLS to Postgres (hosted databases). `PB_DB_SSL_STRICT=1` also checks the certificate. |
-| `PB_WEB_PORT` | `8090` | Port of the web front (`/tcp`, `/signal`, `/api`, `/health`). |
+| `PB_WEB_PORT` | `8090` | Port of the web front (`/tcp`, `/match`, `/api`, `/health`). |
 | `PB_ADVERTISE_HOST` | empty | Host that the server list sends to the client. Empty uses the database host (`127.0.0.1`). Set your LAN IP if another machine will play. |
-| `TURN_URLS` / `TURN_USERNAME` / `TURN_CREDENTIAL` | empty | TURN server for P2P matches behind a strict NAT. Without it, the project uses only public STUN. |
 
 To change the Postgres port, change it in both places: `PB_DB_PORT` in the Docker environment (`dev:all` runs the compose file from `db/`, so use a `db/.env` file or a shell variable) and `PB_DB_PORT` in `server/.env.local`.
 
@@ -197,7 +207,6 @@ Development variables used by the scripts (you do not need to set them):
 - **The game opens with empty screens or 404 files**. An export step failed or was skipped. Check the `pbx` summary and run again with `--from`.
 - **`ffmpeg` missing or `ffmpeg-static` without a binary**. The package downloads the binary during `npm install`. If the download failed (network or proxy), run `npm install` again.
 - **`ERR_UNKNOWN_FILE_EXTENSION` with `.ts`**. Your Node is older than 22.18. Update it.
-- **`node-datachannel` fails to install**. It is a native module, used by the P2P tests. Check your Node version and the system build tools.
 
 ## Tests
 
@@ -206,7 +215,7 @@ npm run typecheck            # client types
 npm --prefix server run typecheck  # server types
 npm --prefix server test           # server tests (some need Postgres running)
 npm run test:net             # client protocol tests
-npm run test:p2p             # P2P match with a real server (starts test servers)
+npm run test:match             # server match integration and core tests
 ```
 
 The smoke scripts in `scripts/dev/` and `src/**/dev/` import client code. Some of them need the generated assets.
@@ -216,21 +225,21 @@ The smoke scripts in `scripts/dev/` and `src/**/dev/` import client code. Some o
 | Path | What it is |
 |---|---|
 | `package.json`, `index.html`, `vite.config.ts`, `tsconfig.json` | client: dependencies, scripts (`dev:all`, `pbx`, `status`, `test:net`) and build |
-| `src/` | client: game, weapons, lobby, HUD, network, P2P host |
+| `src/` | client: game, weapons, lobby, HUD, network, shared match core |
 | `public/` | static files of the client. `public/assets/` is generated by `pbx` (git-ignored) |
 | `scripts/` | `dev-all.mjs` (supervisor), `pbx.mjs` (starts the exporter), smoke scripts |
 | `server/` | server (its own project): `src/` (Auth and Game TCP, WebSocket web front and `/api`, Postgres), `test/`, `tools/`, `package.json` |
 | `server/runtime/` | configuration and data the server reads (`Config/`, `Data/`). Game data, see the legal notice |
 | `server/.env.example` | template of the server environment variables |
 | `db/` | `docker-compose.yml` (Postgres only) and `init/001_init.sql` (schema and game data, created on the first start of the volume) |
-| `docs/ARCHITECTURE.md` | overview: client, server, database and P2P |
+| `docs/ARCHITECTURE.md` | overview: client, server, database and matches |
 
 ## Ports
 
 | Port | What it is |
 |---|---|
 | 8000 | game (Vite, in development) |
-| 8090 | web front: `/tcp` and `/signal` (WebSocket), `/api/register`, `/api/login`, `/health` (HTTP) |
+| 8090 | web front: `/tcp` and `/match` (WebSocket), `/api/register`, `/api/login`, `/health` (HTTP) |
 | 39290 | Auth (client TCP protocol) |
 | 39291-39293 | Game, one per channel (TCP) |
 | 5433 | Postgres (Docker, `127.0.0.1` only) |

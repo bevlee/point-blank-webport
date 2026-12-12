@@ -1,8 +1,9 @@
-// Bomb Mission planted / defused by an AI seat (roomHandlers.ts isBotSeat): the leader of an AI room asks in the bot's slot,
-// the same 5156 / 5158 -> 5157 / 5159 + round end path as a human.   node --test test/botBomb.test.ts
+// Network clients may only plant / defuse for their own seat.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { handleBombInstall, handleBombUninstall } from "../src/game/roomHandlers.ts";
+import { fromServerMatch, handleBombInstall, handleBombUninstall } from "../src/game/roomHandlers.ts";
+import type { GameSyncOut } from "../../src/host/matchCore.ts";
+import { DeadEnum } from "../src/game/roomModel.ts";
 import { PacketReader, PacketWriter } from "../../src/net/packet.ts";
 import { battleRoom, u32, type Fixture } from "./fakeRoom.ts";
 import type { GameClient } from "../src/game/gameServer.ts";
@@ -19,32 +20,19 @@ const aiBomb = (stage: number): Fixture => {
 };
 const done = (f: Fixture) => { f.room.stopTimers(); f.room.stopBomb(); };
 
-test("the leader of an AI room plants in a bot's slot: 5157 to everybody with that slot, the server fuse starts", () => {
+test("the leader cannot plant or defuse for a bot", () => {
   const f = aiBomb(2);
-  install(f, 0, BOT);
-  const acks = f.ops(5157);
-  assert.equal(acks.length, 2, "both humans get the ACK");
-  assert.equal(u32(acks[0].bytes, 2), BOT, "ACK names the bot slot");
-  assert.equal(f.room.activeC4, true);
-  assert.equal(f.room.bombSlot, BOT);
-  assert.ok(f.room.bombEndAt - Date.now() > 41000, "fuse = 42 s from the plant");
+  install(f,0,BOT);
+  assert.equal(f.ops(5157).length,0);
+  assert.equal(f.room.activeC4,false);
+  f.room.activeC4=true;
+  uninstall(f,0,BOT);
+  assert.equal(f.ops(5159).length,0);
+  assert.equal(f.room.activeC4,true);
   done(f);
 });
 
-test("the bot's defuse: 5159 with its slot, the round ends for the defenders (5155 motive 3)", () => {
-  const f = aiBomb(2);
-  install(f, 0, BOT);
-  f.clear();
-  uninstall(f, 0, 14);
-  assert.equal(f.ops(5159).length, 2);
-  assert.equal(u32(f.ops(5159)[0].bytes, 2), 14);
-  assert.equal(f.ops(5155).length, 2, "the round-end ACK reaches both");
-  assert.equal(f.room.ctRounds, 1, "the defenders (CT) score the round");
-  assert.equal(f.room.activeC4, false);
-  done(f);
-});
-
-test("only the leader speaks for a bot, and only in an AI room, and never for a seat a player holds", () => {
+test("no client speaks for a bot or another player", () => {
   const notLeader = aiBomb(2);
   install(notLeader, 1, BOT);
   assert.equal(notLeader.ops(5157).length, 0, "a guest cannot plant for a bot");
@@ -61,11 +49,33 @@ test("only the leader speaks for a bot, and only in an AI room, and never for a 
   [notLeader, noAi, humanSeat].forEach(done);
 });
 
-test("a second plant while the C4 is down is ignored (a retry after a dropped request)", () => {
+test("a player's own 5156 / 5158 plants and defuses nothing: the match decides (MissionData)", () => {
   const f = aiBomb(2);
-  install(f, 0, BOT);
-  install(f, 0, 13);
-  assert.equal(f.ops(5157).length, 2, "one ACK per human, not two");
-  assert.equal(f.room.bombSlot, BOT);
+  install(f, 0, 0);
+  assert.equal(f.ops(5157).length, 0);
+  assert.equal(f.room.activeC4, false);
+  f.room.activeC4 = true;
+  uninstall(f, 1, 1);
+  assert.equal(f.ops(5159).length, 0);
+  assert.equal(f.room.activeC4, true);
   done(f);
+});
+
+const matchBomb = (f: Fixture, type: number, slot: number) =>
+  fromServerMatch(f.room, { t: "bomb", room: { uniqueRoomId: f.room.uniqueRoomId, roomSeed: f.room.seed }, type, slot, bombArea: 1, pos: [3, 0.5, -4] } as unknown as GameSyncOut);
+
+test("the match's plant: one per C4, and a dead player's counts for nothing", () => {
+  const f = aiBomb(2);
+  matchBomb(f, 0, 0);
+  matchBomb(f, 0, 0);
+  assert.equal(f.ops(5157).length, 2, "one ACK per human, not two");
+  assert.equal(f.room.bombSlot, 0);
+  assert.equal(f.room.activeC4, true);
+  done(f);
+
+  const dead = aiBomb(2);
+  dead.room.slots[0].deathState = DeadEnum.Dead;
+  matchBomb(dead, 0, 0);
+  assert.equal(dead.ops(5157).length, 0);
+  done(dead);
 });

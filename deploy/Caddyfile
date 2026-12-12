@@ -1,6 +1,6 @@
 {$PB_DOMAIN:localhost} {
 	encode zstd gzip
-	@backend path /api/* /tcp /signal /health /ready
+	@backend path /api/* /tcp /match /health /ready
 	handle @backend {
 		reverse_proxy backend:8090 {
 			header_up X-Forwarded-For {remote_host}

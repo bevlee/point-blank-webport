@@ -16,6 +16,7 @@ import { DEFAULT_SETTINGS, type GameSettings, crosshairIndex, setCrosshairIndex,
 import { PB_FPS_CAMERA } from "../gameplay/pbConfig.ts";
 import { isFullscreen, toggleFullscreen } from "../ui/fullscreen.ts";
 import { playUiClick, playUiSound, UI_CLICK_OK, UI_CLICK_CANCEL } from "../ui/uiClick.ts";
+import { pageRect, toPage } from "../ui/viewport.ts";
 
 /** The Point Blank Cross client's own Popup_Option in UI_Project_Popup (pb-extract-tools export-classic-ui.mjs): the same 276 controls at
  * the same rects and atlas cells (only opCommunityChatFilter* more, under the hidden community tab), drawn from the Cross atlases
@@ -521,8 +522,8 @@ export class ClassicOptionWindow {
     if (prev) { this.hover(g.prev); prev.el.addEventListener("click", () => set(g.get(getSettings()) - g.step)); }
     if (next) { this.hover(g.next); next.el.addEventListener("click", () => set(g.get(getSettings()) + g.step)); }
     const at = (e: PointerEvent) => {
-      const r = track.el.getBoundingClientRect(), k = r.width / track.node.w;
-      const t = Math.max(0, Math.min(1, ((e.clientX - r.left) / k - x0 - thumb.node.w / 2) / (x1 - x0)));
+      const r = pageRect(track.el.getBoundingClientRect()), k = r.width / track.node.w;
+      const t = Math.max(0, Math.min(1, ((toPage(e.clientX, e.clientY).x - r.left) / k - x0 - thumb.node.w / 2) / (x1 - x0)));
       set(g.min + t * (g.max - g.min));
     };
     track.el.style.cursor = "pointer";

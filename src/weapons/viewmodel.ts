@@ -696,6 +696,8 @@ export class Viewmodel {
   /** length of the running throw (s): WeaponSystem sets it from throwDuration() */
   throwTotal = 1;
   hidden = false;
+  aimLowered = false;
+  private aimLower = 0;
 
   constructor(camera: THREE.Camera, base: string) {
     this.base = base;
@@ -1026,13 +1028,16 @@ export class Viewmodel {
 
   update(dt: number, camera: THREE.Camera, speed: number, grounded: boolean, aiming: boolean): void {
     this.t += dt;
-    if (this.reloadT >= 0 || this.switchT < 0.99 || aiming) this.inspectT = -1;
+    if (this.reloadT >= 0 || this.switchT < 0.99 || aiming || this.aimLowered) this.inspectT = -1;
     if (this.inspectT >= 0 && (this.inspectT += dt) > 5) this.inspectT = -1;
     const inspect = this.inspectT < 0 ? 0 : Math.sin(Math.PI * this.inspectT / 5);
     this.group.rotation.set(0.10 * inspect, -0.80 * inspect, 0.25 * inspect);
     this.group.position.copy(this.inspectPivot).applyEuler(this.group.rotation).multiplyScalar(-1).add(this.inspectPivot);
     this.group.position.x -= inspect * 0.16;
     this.group.position.z -= inspect * 0.08;
+    this.aimLower = THREE.MathUtils.damp(this.aimLower, this.aimLowered ? 1 : 0, 18, dt);
+    this.group.position.y -= this.aimLower * 0.12;
+    this.group.position.z -= this.aimLower * 0.05;
     if (this.rigActive && this.rig) this.updateJump(dt, grounded);
     for (let i = 0; i < 2; i++) {
       if (this.bladeBack[i] > 0 && (this.bladeBack[i] -= dt) <= 0) { const w = i ? this.rigWeaponL : this.rigWeapon; if (w) w.visible = true; }

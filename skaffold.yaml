@@ -16,9 +16,6 @@ build:
     - image: docker.io/bevdev1/pb
       docker:
         dockerfile: Dockerfile
-    - image: docker.io/bevdev1/pb-turn
-      docker:
-        dockerfile: deploy/Turn.Dockerfile
 deploy:
   kubectl:
     defaultNamespace: pb
@@ -26,3 +23,17 @@ manifests:
   kustomize:
     paths:
       - k8s
+profiles:
+  - name: app-release
+    patches:
+      - op: replace
+        path: /build/artifacts
+        value:
+          - image: docker.io/bevdev1/pb
+            docker:
+              dockerfile: Dockerfile
+      - op: replace
+        path: /manifests
+        value:
+          rawYaml:
+            - k8s/deployment.yaml

@@ -29,13 +29,6 @@ spec:
                 name: pb
                 port:
                   number: 8090
-          - path: /signal
-            pathType: Prefix
-            backend:
-              service:
-                name: pb
-                port:
-                  number: 8090
           - path: /match
             pathType: Prefix
             backend:

@@ -432,10 +432,16 @@ export async function loadSocialData(): Promise<void> {
   loadChatFilter();
 }
 
+function missionSelectionLocked(p: Account): boolean {
+  const seat = roomOf(p)?.getSlot(p.slotId);
+  return !!seat && seat.state >= SlotState.LOAD;
+}
+
 export async function handleQuestActiveIdx(c: GameClient, r: PacketReader): Promise<void> {
   const slot = r.readC(), card = r.readC(), flag = r.readH();
   const p = c.player;
   if (!p) return;
+  if (missionSelectionLocked(p) || slot >= 4 || card >= 10 || p.mission.at(slot).isEmpty) return;
   const m = p.mission;
   if (slot < 4 && m.at(slot).currentCard !== card) {
     m.at(slot).currentCard = card;
@@ -455,6 +461,7 @@ export async function handleBuyCardSet(c: GameClient, r: PacketReader): Promise<
     c.session.send(w.toBytes());
   };
   const m = p.mission;
+  if (missionSelectionLocked(p)) return ack(0x8000104d);
   if (m.ownsCardSet(setId)) return ack(0x8000104d);
   const store = missionStores.get(setId);
   // [INFERIDO] C# buy ignores Enable (MissionConfigXML only feeds MissionPage1/2, which nothing reads); a disabled set is refused with the same code as an unknown set.
@@ -486,7 +493,7 @@ export async function handleDeleteCardSet(c: GameClient, r: PacketReader): Promi
   const p = c.player;
   if (!p) return;
   const m = p.mission;
-  let ok = slot < 4 && !m.at(slot).isEmpty;
+  let ok = !missionSelectionLocked(p) && slot < 4 && !m.at(slot).isEmpty;
   if (ok) ok = await pool.query(`DELETE FROM player_mission_slots WHERE owner_id=$1 AND slot=$2`, [pidS(p), slot]).then(() => true, () => false);
   if (!ok) return c.session.send(W(8).writeH(2367).writeD(0x80001050).toBytes());
   const s = m.at(slot);

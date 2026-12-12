@@ -3,7 +3,7 @@
 // (no new table or column). Changes from the C#:
 //   - tickets: 3 per 24 h [RECRIADO]. The C# counter never refills; here a ticket is "used" for 24 h after the row it made in base_report_history,
 //     so the remaining count is derived from that table and player_reports.ticket_count just mirrors it
-//   - minimum rank PB_REPORT_MIN_RANK (default 3 [RECRIADO]; the original is 7, 0x80001E69)
+//   - no minimum rank [RECRIADO] (the original asks rank 7, 0x80001E69): new and guest players can report; the daily tickets limit spam
 //   - the same target is not reported twice by the same player in one match (in a room), nor twice in 24 h outside a room; self and GMs are ignored
 //   - 3 distinct "chat" reporters in 24 h on one target = automatic 30 min mute + notice to the GMs online [RECRIADO]; "hack" never punishes alone
 // The chat context shown to the GMs comes from the in-memory ring of the room (chatGuard.ts): never stored.
@@ -15,7 +15,7 @@ import type { Account } from "../shared/account.ts";
 import { convertDate, fmtDate, nowNum } from "../shared/time.ts";
 import { battleEndHooks, type RoomModel } from "./roomModel.ts";
 import { cleanChatText, ringLines } from "./chatGuard.ts";
-import { roomOf } from "./voteCommon.ts";
+import { roomOf } from "./roomHandlers.ts";
 import { serverReply, social } from "./socialHandlers.ts";
 import type { GameClient } from "./gameServer.ts";
 
@@ -62,14 +62,11 @@ export async function ticketsLeft(p: Account): Promise<number> {
   return left;
 }
 
-export const lowRank = (p: Account): boolean => p.rank < config.reportMinRank && !p.isGM();
-
 export interface ReportResult { err: number; /** the wire / reply was OK but nothing was stored (self, GM) */ ignored?: boolean; left?: number }
 
 /** Records a report of <p> against <target>. Does every check; the callers only translate the result. */
 export async function submitReport(p: Account, target: Account, kinds: ReportKinds, detailRaw: string): Promise<ReportResult> {
   if (!kinds.chat && !kinds.hack) return { err: REPORT_ERR.fail };
-  if (lowRank(p)) return { err: REPORT_ERR.rank };
   const left = await ticketsLeft(p);
   if (left <= 0) return { err: REPORT_ERR.noTickets };
   if (target.playerId === p.playerId || target.isGM()) return { err: 0, ignored: true, left };
@@ -141,12 +138,13 @@ async function maybeAutoMute(target: Account): Promise<void> {
 
 // ---- packets ---------------------------------------------------------------------------------------------------------
 
-/** REQ 3852 -> ACK 3853 {H 0, C canReport, D err}. The C# answers err 0 + the ticket flag; the rank error is added here (the C# only checks it on 3850). */
+/** REQ 3852 -> ACK 3853 {H 0, C canReport, D err}. The C# answers err 0 + the ticket flag; here a used-up daily limit also sends noTickets,
+ *  so the match menu can say why Report is unavailable before the player fills the form. */
 export async function handleReportCondition(c: GameClient): Promise<void> {
   const p = c.player;
   if (!p) return;
-  const err = lowRank(p) ? REPORT_ERR.rank : 0;
-  const can = err === 0 && (await ticketsLeft(p)) > 0;
+  const can = (await ticketsLeft(p)) > 0;
+  const err = can ? 0 : REPORT_ERR.noTickets;
   c.session.send(new PacketWriter(16).writeH(3853).writeH(0).writeC(can ? 1 : 0).writeD(err).toBytes());
 }
 

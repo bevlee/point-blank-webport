@@ -8,14 +8,15 @@ import { PacketReader, PacketWriter } from "../../src/net/packet.ts";
 import { pool } from "../src/db.ts";
 import { getPlayerMissionsDB } from "../src/shared/dao.ts";
 import { data, getMissionCards, loadMissionCards } from "../src/shared/data.ts";
-import { PlayerMissions } from "../src/shared/models.ts";
+import { PlayerMissions, PlayerEquipment } from "../src/shared/models.ts";
 import { MT, completeMissionKills, completeMission, endMatchMission, finishMissions, generateMissionAwards } from "../src/game/progress.ts";
-import { handleDeath } from "../src/game/roomHandlers.ts";
+import { handleQuestActiveIdx, handleDeleteCardSet } from "../src/game/socialHandlers.ts";
 import type { GameClient } from "../src/game/gameServer.ts";
 import type { FragInfo } from "../src/game/roomPackets.ts";
-import { battleRoom, opOf, type Sent } from "./fakeRoom.ts";
-// these cover the P2P trust path (client DEATH_REQ / leader 5166); the server-hosted match is src/p2p/test/serverMatch.test.ts
-process.env.PB_MATCH_MODE = "p2p";
+import { fromServerMatch } from "../src/game/roomHandlers.ts";
+import { recordProgressEvent, playerMatchOutcome } from "../src/game/progress.ts";
+import { RoomCondition, SlotState } from "../src/game/roomModel.ts";
+import { battleRoom, coreDeath, opOf, type Sent } from "./fakeRoom.ts";
 
 const SET = 99, MAP = 7, WEAPON = 105007; // item class 1, weapon class 5, number 7
 
@@ -98,15 +99,7 @@ test("every progress step sends 2359 twice (old value, new value; +240 on the fi
   assert.ok(acks(r.sent).some((x) => x.bytes[2] === 1 + 240 && x.bytes[3] === 2));
 });
 
-/** DEATH_REQ body (handleDeath): C type, C count, C killer, D weapon, T xyz, C flag, C unk; per frag C victim, C class,
- * C hitspot, H kill flag, C unk, T xyz, C assist, 4 B. */
-function deathReq(killer: number, victim: number, weapon: number): PacketReader {
-  const w = new PacketWriter(64).writeC(1).writeC(1).writeC(killer).writeD(weapon).writeT(0).writeT(0).writeT(0).writeC(0).writeC(0);
-  w.writeC(victim).writeC(5).writeC(0).writeH(0).writeC(0).writeT(0).writeT(0).writeT(0).writeC(killer).writeB(new Uint8Array(4));
-  return new PacketReader(w.toBytes());
-}
-
-test("real .mqf cards: one copy per task; one DEATH_REQ kill moves the killer's KILL task by exactly 1", () => {
+test("real .mqf cards: one copy per task; one core death moves the killer's KILL task by exactly 1", () => {
   data.missionCardAwards = []; data.missionItems = [];
   data.missionCards = loadMissionCards();
   for (const set of new Set(data.missionCards.map((c) => c.missionId))) {
@@ -117,13 +110,27 @@ test("real .mqf cards: one copy per task; one DEATH_REQ kill moves the killer's 
   r.m.at(1).cardSetId = t.missionId; r.m.at(1).currentCard = t.cardBasicId;
   r.s.missions = r.m.clone();
   r.sent.length = 0;
-  const killer = { player: r.p } as unknown as GameClient;
-  handleDeath(killer, deathReq(0, 1, WEAPON));
+  coreDeath(r.r, 0, 1, WEAPON);
   assert.equal(prog(r)[t.arrayIdx], 1, "1 kill = +1");
   const acks = r.sent.filter((x) => x.op === 2359 && x.to === r.p.playerId && (x.bytes[2] & 0x0f) === t.missionBasicId);
   assert.deepEqual(acks.map((x) => x.bytes[3]), [0, 1], "one 2359 pair (old, new)");
-  handleDeath(killer, deathReq(0, 1, WEAPON)); // the same victim reported again while dead: dropped
+  coreDeath(r.r, 0, 1, WEAPON); // the same victim reported again while dead: dropped
   assert.equal(prog(r)[t.arrayIdx], 1);
+});
+
+test("a disconnected victim still earns the attacker mission progress exactly once", () => {
+  const r = rig();
+  const victim = r.r.svc.getAccount(r.r.slots[1].playerId);
+  assert.ok(victim);
+  victim.connection = null;
+  victim.isOnline = false;
+  coreDeath(r.r, 0, 1, WEAPON);
+  assert.equal(prog(r)[0], 1);
+  coreDeath(r.r, 0, 1, WEAPON);
+  assert.equal(prog(r)[0], 1, "duplicate death cannot farm the mission");
+  finishMissions(r.r, r.p, r.s, 2, [[], []]);
+  assert.equal(r.p.mission.current.progress[0], 1);
+  assert.ok(queries.some(x => /player_mission_slots/.test(x.sql)), "progress is persisted");
 });
 
 test("completed card 4/4: ribbon + exp/gold, 2361(1,1), selectedCard, not twice", () => {
@@ -237,10 +244,10 @@ test("WIN at the end counts for the card; draw / loss rules follow EndMatchMissi
   assert.equal(prog(r)[3], 2);
 });
 
-test("aborted match: no clone applied, nothing written, live cards untouched", () => {
+test("a missing match snapshot cannot manufacture or persist quest progress", () => {
   const r = rig();
   kill(r, 3, { flag: 8 });
-  r.s.missions = null; // the slot reset on leave; calculateResult skips it, so finishMissions never runs
+  r.s.missions = null; // no recorded objectives to apply; normal departures settle before clearing this snapshot
   assert.ok(r.m.current.progress.every((b) => b === 0));
   assert.equal(queries.filter((x) => /player_mission_slots/.test(x.sql)).length, 0);
   finishMissions(r.r, r.p, r.s, 0, [[], []]); // a late finish without a clone neither applies nor persists
@@ -274,4 +281,94 @@ test("set 13 40/40 delivers the final items 103194 + 700178 (inventory ack lists
   const bytes = Buffer.from(inv.bytes);
   for (const id of [103194, 700178]) assert.ok(bytes.includes(Buffer.from(new Uint32Array([id]).buffer)), `item ${id} in packet`);
   assert.ok(r.sent.some((x) => opOf(x.bytes) === 2361 && x.bytes[6] === 4));
+});
+
+
+test("one headshot in a mixed multi-kill advances the headshot task only once", () => {
+  const r = rig(), k = fragInfo(2, WEAPON, 0);
+  k.frags[0].killFlag = 8;
+  completeMissionKills(r.r, r.s, k, 0, 0);
+  assert.equal(prog(r)[0], 2);
+  assert.equal(prog(r)[1], 1);
+});
+
+test("free-for-all kills count against every other slot, including the same slot parity", () => {
+  const r = rig(), k = fragInfo(1, WEAPON, 0);
+  r.r.roomType = RoomCondition.FreeForAll;
+  k.frags[0].victim = 2;
+  completeMissionKills(r.r, r.s, k, 0, 0);
+  assert.equal(prog(r)[0], 1);
+});
+
+test("inactive quests do not prevent the normal confirmed kill counter", () => {
+  const r = rig();
+  r.s.missions = null;
+  coreDeath(r.r, 0, 1, WEAPON);
+  assert.equal(r.s.allKills, 1);
+  assert.equal(r.sent.filter(x => x.op === 2359).length, 0);
+});
+
+
+test("a confirmed assist advances the assister's active quest once", () => {
+  const r=rig();
+  const task=data.missionCards.find(c=>c.cardBasicId===0 && c.missionBasicId===0)!;
+  task.missionType=MT.KILL_ASSIST;
+  const killer=r.r.slots[2];killer.state=SlotState.BATTLE;killer.playerId=102n;
+  const event={t:"death",room:{roomId:r.r.roomId,channelId:r.r.channelId,serverId:r.r.serverId,uniqueRoomId:r.r.uniqueRoomId,roomSeed:r.r.seed},
+    killerSlot:2,objectId:0,weaponId:WEAPON,killerPos:[0,0,0],deaths:[{slot:1,weaponClass:5,deathType:1,pos:[0,0,0],assistSlot:0}]} as const;
+  fromServerMatch(r.r,{...event,killerPos:[0,0,0],deaths:event.deaths.map(d=>({...d,pos:[0,0,0]}))});
+  assert.equal(r.s.allAssists,1);
+  assert.equal(prog(r)[0],1);
+  fromServerMatch(r.r,{...event,killerPos:[0,0,0],deaths:event.deaths.map(d=>({...d,pos:[0,0,0]}))});
+  assert.equal(r.s.allAssists,1);
+  assert.equal(prog(r)[0],1);
+});
+
+test("irrelevant objectives and inactive cards produce no quest notifications or writes", () => {
+  const r=rig();
+  const before=queries.length;
+  recordProgressEvent(r.r,{kind:"objective",slot:r.s,action:"plant"});
+  assert.equal(r.sent.filter(x=>x.op===2359).length,0);
+  assert.equal(queries.length,before);
+  r.s.missions!.selectedCard=true;
+  coreDeath(r.r,0,1,WEAPON);
+  assert.equal(r.s.allKills,1);
+  assert.equal(prog(r)[0],0);
+});
+
+test("one confirmed event advances all matching active objectives, never another card", () => {
+  const r=rig();
+  r.s.equipment=new PlayerEquipment(); r.s.equipment.weaponPrimary=WEAPON;
+  coreDeath(r.r,0,1,WEAPON,3);
+  assert.deepEqual([...prog(r).slice(0,4)],[1,1,1,1]);
+  assert.equal(prog(r)[4],0);
+});
+
+test("match outcomes are applied once and free-for-all compares player identity", () => {
+  const r=rig(),task=data.missionCards.find(c=>c.cardBasicId===0 && c.missionBasicId===0)!;
+  task.missionType=MT.WIN;task.missionLimit=3;
+  recordProgressEvent(r.r,{kind:"outcome",slot:r.s,winner:0});
+  recordProgressEvent(r.r,{kind:"outcome",slot:r.s,winner:0});
+  assert.equal(prog(r)[0],1);
+  r.r.roomType=RoomCondition.FreeForAll;
+  const winner=r.r.slots[2];winner.playerId=102n;winner.state=SlotState.BATTLE;winner.allKills=8;
+  r.s.allKills=2;
+  assert.equal(playerMatchOutcome(r.r,r.s,0),"loss","two kills is not winning slot 2");
+  assert.equal(playerMatchOutcome(r.r,winner,0),"win");
+  r.s.allKills=8;
+  assert.equal(playerMatchOutcome(r.r,r.s,0),"draw","tied leaders do not create an arbitrary winner");
+});
+
+
+test("quest selection and deletion cannot replace the active match snapshot", async () => {
+  const r=rig();
+  r.m.at(2).cardSetId=100;
+  const c=r.p.connection as GameClient;
+  const before=queries.length;
+  await handleQuestActiveIdx(c,new PacketReader(new PacketWriter().writeC(2).writeC(1).writeH(0).toBytes()));
+  assert.equal(r.m.actualMission,1);
+  assert.equal(r.m.at(2).currentCard,0);
+  await handleDeleteCardSet(c,new PacketReader(Uint8Array.of(1)));
+  assert.equal(r.m.at(1).cardSetId,SET);
+  assert.equal(queries.length,before);
 });

@@ -1,4 +1,4 @@
-import { defineConfig, loadEnv, type Plugin, type PreviewServer, type ViteDevServer } from "vite";
+import { defineConfig, type Plugin, type PreviewServer, type ViteDevServer } from "vite";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
@@ -74,23 +74,10 @@ function missingAssets404(): Plugin {
   };
 }
 
-/**a VITE_* value lands in the public bundle (import.meta.env), so a static TURN credential must never be
- *  one. The client no longer reads VITE_TURN_* (src/p2p/ice.ts: TURN only comes from /signal); a build that still sets them fails. */
-function noStaticTurn(): Plugin {
-  return {
-    name: "pb-no-static-turn",
-    apply: "build",
-    configResolved(c) {
-      const set = Object.keys(loadEnv(c.mode, c.envDir || c.root, "VITE_TURN_"));
-      if (set.length) throw new Error(`vite build: ${set.join(", ")} would put a TURN credential in the public bundle; set TURN on server (TURN_* / CF_TURN_*) instead`);
-    },
-  };
-}
-
 export default defineConfig(({ mode }) => ({
   root: ".",
   publicDir: mode === "prod" ? false : "public",
-  plugins: mode === "prod" ? [noStaticTurn(), publicWithoutAssets(), hashedAssets()] : [noStaticTurn(), hashedAssets(), missingAssets404()],
+  plugins: mode === "prod" ? [publicWithoutAssets(), hashedAssets()] : [hashedAssets(), missingAssets404()],
   server: {
     host: process.env.PB_VITE_HOST || "127.0.0.1",
     port: 8000,
@@ -106,6 +93,8 @@ export default defineConfig(({ mode }) => ({
     target: "es2022",
     assetsDir: "bundle",
     rollupOptions: {
+      // the game, plus the moderator reports page (/admin, src/admin/reports.ts)
+      input: { main: "index.html", admin: "admin/index.html" },
       output: {
         manualChunks(id) {
           if (id.includes("/node_modules/three/")) return "vendor-three";

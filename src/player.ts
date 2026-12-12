@@ -1,3 +1,4 @@
+import type { MovePrediction } from "./gameplay/movePrediction";
 import * as THREE from "three";
 import { aimLookScale, getSettings, lookScale } from "./gameplay/settings";
 import type RAPIER from "@dimforge/rapier3d-compat";
@@ -5,22 +6,16 @@ import {
   PB_CAPSULE, PB_CHARA, PB_CHARA_GLOBAL, PB_FPS_CAMERA, jumpBallistics, moveDirType, pbFallDamage,
   pbLive, type PbCharacter,
 } from "./gameplay/pbConfig";
-import {
-  PB_FALL_DAMAGE_MIN_TIME, newAccelState, pbAccelStep, pbCanJump, pbFallK, pbHitSlow, pbJumpRiseY,
-  pbJumpFactor, pbJumpStart, type PbHitPart, type PbJump,
-} from "./gameplay/pbMove";
+import type { PbHitPart } from "./gameplay/pbMove";
 import { PB_NECK, type NeckBob, type NeckTable } from "./gameplay/pbFpsCam.generated";
 import { CLIP_STRIDE } from "./game/charAnim";
-import { KCC_GROUND_PUSH, configurePbKcc, slideOffWalls, touchedGround } from "./gameplay/kcc";
 import type { Input } from "./game/input";
 import { held, pressed } from "./game/keymap";
-import { ACTOR_COLLISION_GROUPS, KCC_QUERY, WORLD_ONLY_QUERY } from "./game/types";
+import { MoveSim, type MoveCmd, type TitleMove } from "./gameplay/moveSim";
 
-// Movement from Character.pef 3.123 (src/gameplay/pbConfig.ts): default gait is RUN, Shift walks silently, speed per
-// direction type (_GetMoveVelocity 0x7f0db0) x the held weapon's MoveNormal_* %, the exe-2017 accel / jump / fall
-// curves of src/gameplay/pbMove.ts, fall damage from the fall height (_CalcFallingDamage 0x7f0ec0).
+// The movement physics is src/gameplay/moveSim.ts (shared with the server's movement simulation); this class adds the
+// mouse look, recoil, the FPS camera (Neck bob) and fall damage from the fall height (_CalcFallingDamage 0x7f0ec0).
 const CHARA: PbCharacter = PB_CHARA;
-const FALL_K = pbFallK(CHARA);
 export const PBMove = {
   /** constant fall acceleration 2K (exe-2017 0x7ef6d0), exported for code that only needs a gravity */
   gravity: jumpBallistics(CHARA).gravity,
@@ -54,12 +49,30 @@ export interface PlayerTickFlags {
 
 export class Player {
   camera: THREE.PerspectiveCamera;
+  /** the movement physics (body, capsule, controller and the move state) */
+  readonly sim: MoveSim;
   body: RAPIER.RigidBody;
   controller: RAPIER.KinematicCharacterController;
   collider: RAPIER.Collider;
+  /** movement trace hooks (net/moveTrace.ts MoveTraceRecorder, for the server's movement shadow): just before a step, after
+   *  it with its command, and just before a teleport / a collision change (the state they change is still the old one) */
+  trace: {
+    beforeStep(sim: MoveSim): void;
+    step(cmd: MoveCmd, sim: MoveSim): void;
+    teleport(sim: MoveSim, x: number, y: number, z: number, yaw: number): void;
+    collision(sim: MoveSim, on: boolean): void;
+  } | null = null;
 
-  private world: RAPIER.World;
-  private RAPIER: typeof RAPIER;
+  prediction: MovePrediction | null = null;
+  private readonly world: RAPIER.World;
+
+  /** Commit a KCC step without advancing props, grenades or the rest of the game world. */
+  commitMovement(): void {
+    this.body.setTranslation(this.body.nextTranslation(), true);
+    this.world.propagateModifiedBodyPositionsToColliders();
+    this.world.queryPipeline.update(this.world.colliders);
+  }
+
   private input: Input;
 
   yaw = 0;
@@ -67,10 +80,6 @@ export class Player {
   private recoilPitch = 0; // visual kick that recovers
 
   readonly velocity = new THREE.Vector3();
-  private grounded = false;
-  private crouching = false;
-  private silent = false;
-  private skipMove = false;
   /** 0 stand .. 1 crouch, linear over PB_FPS_CAMERA.postureTimeDown / Up */
   private posture = 0;
   private bobPhase: Record<BobKey, number> = { idle: 0, run: 0, walk: 0, sitIdle: 0, sitMove: 0 };
@@ -79,32 +88,14 @@ export class Player {
   private _off = new THREE.Vector3();
   private _q = new THREE.Quaternion();
   private _e = new THREE.Euler(0, 0, 0, "YXZ");
-  private takeoffY = 0; // feet Y at the apex / last ground point (MoveContext +0x18c, fall height reference 0x7f0ec0)
-  private accel = newAccelState();
   /**
-   * Designation (title) battle effects, family sums already added over the 3 title slots, signed (
-   *). move = Move_Ability (chara +0xc98, added to GetMoveSpeed), jump = Jump_Ability (+0xcbc,
-   * added to JumpHeight 0xa0ebd0), accel = AddSpeed_Ability (+0xcc0, added to AccelerationTime 0x7fbbc0), fall =
-   * FallDown_Damage (+0xcc4, added to the fall-damage min height 0x544720). All 0 = the plain character.
+   * Designation (title) battle effects, family sums already added over the 3 title slots, signed. move = Move_Ability
+   * (chara +0xc98, added to GetMoveSpeed), jump = Jump_Ability (+0xcbc, added to JumpHeight 0xa0ebd0), accel = AddSpeed_Ability
+   * (+0xcc0, added to AccelerationTime 0x7fbbc0), fall = FallDown_Damage (+0xcc4, added to the fall-damage min height 0x544720).
+   * All 0 = the plain character.
    */
-  titleMove = { move: 0, jump: 0, accel: 0, fall: 0 };
-  private accelChara: PbCharacter = CHARA;
-  /** maxSpeed (MoveContext +0x180): ProcessAccel stops refreshing it in the air */
-  private maxSpeed = 0;
-  /** time since landing (chara +0x578): JumpDelay gate and JumpPenalty tiers */
-  private sinceLanding = 0;
-  /** time since standing up (ActionControl +0x2c): crouch-jump window */
-  private sinceStandUp = Infinity;
-  /** active jump rise, null when not rising (MoveContext state 3) */
-  private jump: PbJump | null = null;
-  private jumpT = 0;
-  private jumpY0 = 0;
-  /** fall timer (+0x19c) and the previous drop (+0x198) */
-  private fallT = 0;
-  private fallPrev = 0;
-  /** hit slowdown (+0x184 timer, +0x188 rate) */
-  private slowLeft = 0;
-  private slowRate = 1;
+  get titleMove(): TitleMove { return this.sim.titleMove; }
+  set titleMove(t: TitleMove) { this.sim.titleMove = t; }
 
   constructor(
     world: RAPIER.World,
@@ -114,23 +105,16 @@ export class Player {
     input: Input
   ) {
     this.world = world;
-    this.RAPIER = RAPIER_MOD;
     this.camera = camera;
     this.input = input;
-
-    const bodyDesc = RAPIER_MOD.RigidBodyDesc.kinematicPositionBased().setTranslation(spawn.x, spawn.y, spawn.z);
-    this.body = world.createRigidBody(bodyDesc);
-
-    const colDesc = RAPIER_MOD.ColliderDesc.capsule(PB_CAPSULE.halfHeightStand, PB_CAPSULE.radius)
-      .setCollisionGroups(ACTOR_COLLISION_GROUPS);
-    this.collider = world.createCollider(colDesc, this.body);
-
-    this.controller = world.createCharacterController(0.02);
-    configurePbKcc(this.controller, PB_CAPSULE);
+    this.sim = new MoveSim(world, RAPIER_MOD, spawn);
+    this.body = this.sim.body;
+    this.collider = this.sim.collider;
+    this.controller = this.sim.controller;
   }
 
   private halfHeight(): number {
-    return this.crouching ? PB_CAPSULE.halfHeightCrouch : PB_CAPSULE.halfHeightStand;
+    return this.sim.halfHeight();
   }
 
   /** Capsule centre (legacy HUD readout). */
@@ -174,12 +158,12 @@ export class Player {
   /** Advances the stand/crouch height and the Neck bob cycles. */
   private updateNeck(dt: number): void {
     const P = PB_FPS_CAMERA;
-    const want = this.crouching ? 1 : 0;
+    const want = this.sim.crouching ? 1 : 0;
     if (this.posture < want) this.posture = Math.min(want, this.posture + dt / P.postureTimeDown);
     else if (this.posture > want) this.posture = Math.max(want, this.posture - dt / P.postureTimeUp);
     const speed = Math.hypot(this.velocity.x, this.velocity.z);
-    const moving = this.grounded && speed > 0.3;
-    const key: BobKey = this.crouching ? (moving ? "sitMove" : "sitIdle") : !moving ? "idle" : this.silent ? "walk" : "run";
+    const moving = this.sim.grounded && speed > 0.3;
+    const key: BobKey = this.sim.crouching ? (moving ? "sitMove" : "sitIdle") : !moving ? "idle" : this.sim.silent ? "walk" : "run";
     const T = PB_NECK[pbLive.fpsFamily].bob;
     const k = Math.min(1, dt / BOB_FADE);
     for (const b of Object.keys(this.bobW) as BobKey[]) {
@@ -193,14 +177,14 @@ export class Player {
   }
 
   isGrounded(): boolean {
-    return this.grounded;
+    return this.sim.grounded;
   }
   isCrouching(): boolean {
-    return this.crouching;
+    return this.sim.crouching;
   }
   /** Shift-walk: no footstep noise for bots to hear. */
   isSilent(): boolean {
-    return this.silent || this.crouching;
+    return this.sim.silent || this.sim.crouching;
   }
   speedRatio(): number {
     return Math.hypot(this.velocity.x, this.velocity.z) / CHARA.run.front;
@@ -219,38 +203,18 @@ export class Player {
   }
 
   teleportFeet(feet: THREE.Vector3, yaw: number): void {
-    if (this.crouching) {
-      this.crouching = false;
-      this.collider.setHalfHeight(PB_CAPSULE.halfHeightStand);
-    }
-    const c = feet.y + PB_CAPSULE.halfHeightStand + PB_CAPSULE.radius + 0.05;
-    this.body.setTranslation({ x: feet.x, y: c, z: feet.z }, true);
-    this.body.setNextKinematicTranslation({ x: feet.x, y: c, z: feet.z });
+    this.trace?.teleport(this.sim, feet.x, feet.y, feet.z, yaw);
+    this.sim.teleportFeet(feet.x, feet.y, feet.z);
     this.velocity.set(0, 0, 0);
-    // respawn / reset (0x53e31d, 0x540c98) zero the landing timer; OnReset 0x7ee0a0 clears the move context
-    this.accel = newAccelState();
-    this.jump = null;
-    this.fallT = this.fallPrev = 0;
-    this.sinceLanding = 0;
-    this.sinceStandUp = Infinity;
-    this.slowLeft = 0;
-    this.takeoffY = feet.y;
     this.yaw = yaw;
     this.pitch = 0;
     this.recoilPitch = 0;
     this.posture = 0;
-    this.skipMove = true;
   }
 
   setCollisionEnabled(on: boolean): void {
-    this.collider.setEnabled(on);
-  }
-
-  private headroomFor(dh: number): boolean {
-    const t = this.body.translation();
-    const top = t.y + this.halfHeight() + PB_CAPSULE.radius;
-    const ray = new this.RAPIER.Ray({ x: t.x, y: top - 0.02, z: t.z }, { x: 0, y: 1, z: 0 });
-    return !this.world.castRay(ray, dh * 2 + 0.05, true, undefined, WORLD_ONLY_QUERY);
+    if (this.sim.collider.isEnabled() !== on) this.trace?.collision(this.sim, on);
+    this.sim.setCollisionEnabled(on);
   }
 
   /** Returns the fall height (m, |takeoff.y - landing.y|) on the frame the player touches down, else 0. */
@@ -265,154 +229,23 @@ export class Player {
     }
     this.recoilPitch = Math.max(0, this.recoilPitch - dt * 0.25);
 
-    const pos = this.body.translation();
-    const dh = PB_CAPSULE.halfHeightStand - PB_CAPSULE.halfHeightCrouch;
-
-    // Crouch toggles resize the capsule and shift its centre so the feet stay put. Key map slot 6 = LCtrl (C is radio).
-    const wantCrouch = !!flags.hold || (flags.move && held(inp, "crouch"));
-    this.sinceLanding += dt;
-    this.sinceStandUp += dt;
-    if (wantCrouch !== this.crouching && (wantCrouch || this.headroomFor(dh))) {
-      if (!wantCrouch) this.sinceStandUp = 0; // stand-up 0xa0a250 stores the game time (ActionControl +0x2c)
-      this.crouching = wantCrouch;
-      this.collider.setHalfHeight(this.halfHeight());
-      // Standing up always keeps the feet; crouching mid-air keeps the head (legs tuck up).
-      const shift = wantCrouch ? (this.grounded ? -dh : 0) : dh;
-      this.body.setNextKinematicTranslation({ x: pos.x, y: pos.y + shift, z: pos.z });
-      this.skipMove = true;
-    }
-
-    let landing = 0;
-    if (this.skipMove) {
-      this.skipMove = false;
-    } else {
-      // three.js cameras look down -Z, so forward at yaw is (-sin, 0, -cos).
-      const fx = -Math.sin(this.yaw), fz = -Math.cos(this.yaw);
-      const rx = -fz, rz = fx;
-      let wx = 0, wz = 0;
-      let localX = 0, localZ = 0;
-      if (flags.hold) this.accel = newAccelState();
-      if (flags.move && !flags.hold) {
-        const W = held(inp, "forward"), S = held(inp, "back"), D = held(inp, "right"), A = held(inp, "left");
-        localZ = (W ? 1 : 0) - (S ? 1 : 0);
-        localX = (D ? 1 : 0) - (A ? 1 : 0);
-        if (W) { wx += fx; wz += fz; }
-        if (S) { wx -= fx; wz -= fz; }
-        if (D) { wx += rx; wz += rz; }
-        if (A) { wx -= rx; wz -= rz; }
-      }
-      const wl = Math.hypot(wx, wz);
-      if (wl > 0) { wx /= wl; wz /= wl; }
-
-      this.silent = flags.move && held(inp, "walk");
-      pbLive.walking = this.silent;
-      const airborne = !this.grounded || this.jump !== null;
-      // ProcessAccel 0x7f3600: maxSpeed from the gait / direction / MoveNormal chain, not refreshed in the air (0x7f3785)
-      if (!airborne && wl > 0) this.maxSpeed = this.moveSpeed(localX, localZ);
-      this.slowLeft = Math.max(0, this.slowLeft - dt); // 0x7efda0
-      const a = this.accel;
-      pbAccelStep(a, wx, wz, this.maxSpeed, dt, airborne, this.accelCharaNow(), this.slowLeft > 0 ? this.slowRate : 1);
-      const v = this.velocity;
-      v.x = a.vx;
-      v.z = a.vz;
-
-      // Jump start (OnActionJumpStart 0xa0a670): on the press, on the floor, JumpDelay after the last landing. A crouch
-      // jump keeps the crouch.
-      const feetNow = pos.y - this.halfHeight() - PB_CAPSULE.radius;
-      if (this.grounded && !this.jump && flags.move && !flags.hold && pressed(inp, "jump") && pbCanJump(this.sinceLanding, CHARA)) {
-        this.jump = pbJumpStart(this.sinceLanding, this.crouching, this.sinceStandUp, CHARA);
-        // Jump_Ability: (JumpHeight + sum) * f (0xa0a670); the fall K and the rise time stay unscaled. [INFERIDO] the sum
-        // also applies to the crouch-jump height (the getter 0xa0ebd0 is not seen split by posture).
-        if (this.titleMove.jump !== 0) {
-          this.jump.height = Math.max(0, this.jump.height + this.titleMove.jump * pbJumpFactor(this.sinceLanding, CHARA));
-        }
-        if (this.jump.crouchJump) this.sinceStandUp = Infinity;
-        this.jumpT = 0;
-        this.jumpY0 = feetNow;
-      }
-      // Vertical move of this frame (UpdateJumping 0x7ef780): sine rise to the apex, then drop = K t^2
-      let dy = 0;
-      let apex = false;
-      if (this.jump) {
-        if (this.jumpT > 0 && this.jumpT + dt > this.jump.halfTime) apex = true;
-        else {
-          this.jumpT += dt;
-          dy = Math.max(0, this.jumpY0 + pbJumpRiseY(this.jump, this.jumpT) - feetNow);
-        }
-      }
-      if (apex) this.toApex(feetNow);
-      if (!this.jump) {
-        if (this.grounded && !apex) dy = KCC_GROUND_PUSH * dt * 60; // exe -0.1: see KCC_GROUND_PUSH
-        else {
-          this.fallT += dt;
-          const drop = FALL_K * this.fallT * this.fallT;
-          dy = this.fallPrev - drop;
-          this.fallPrev = drop;
-        }
-      }
-      v.y = dy / dt;
-
-      const wasGrounded = this.grounded;
-      const desired = { x: v.x * dt, y: dy, z: v.z * dt };
-      this.controller.computeColliderMovement(this.collider, desired, undefined, KCC_QUERY);
-      let corrected = this.controller.computedMovement();
-      const rising = this.jump !== null && desired.y > 0;
-      const onGround = () => this.controller.computedGrounded() || touchedGround(this.controller, PB_CAPSULE.maxSlopeClimbDeg);
-      this.grounded = onGround() && !rising;
-      if (rising && corrected.y < desired.y * 0.5) this.toApex(feetNow + corrected.y); // bonked the ceiling
-
-      // Descent-only fallback: the exe's -0.1 ground push (`dy` above) is too short to reliably re-touch the next
-      // tread on a fast-running descent when enableSnapToGround(0.3) alone misses it, which briefly dropped
-      // `grounded` and fired the K t^2 fall / fall damage / jump-penalty path on ordinary stairs. Only retried when
-      // the primary query (which enableAutostep needs intact to climb) actually lost the ground, re-querying from
-      // the same start with the already-resolved x/z but a full step-height search down; only the collision probe
-      // widens, `dy`/v.y (the exe-accurate push/fall speed) stay untouched so jump/fall fidelity is unaffected.
-      if (!this.grounded && wasGrounded && !this.jump) {
-        this.controller.computeColliderMovement(
-          this.collider, { x: corrected.x, y: -PB_CAPSULE.maxStepHeight, z: corrected.z }, undefined, KCC_QUERY
-        );
-        if (onGround()) {
-          corrected = this.controller.computedMovement();
-          this.grounded = true;
-        }
-      }
-
-      // Kill velocity into walls (not stair edges) so we slide instead of sticking.
-      slideOffWalls(this.controller, v, feetNow, PB_CAPSULE.maxStepHeight);
-      a.vx = v.x;
-      a.vz = v.z;
-      const feetY = feetNow + corrected.y;
-      if (this.grounded) {
-        // landing 0x7ef5e0: fall damage needs more than 0.1 s of fall; the landing handler zeroes chara +0x578
-        if (!wasGrounded && this.fallT > PB_FALL_DAMAGE_MIN_TIME) landing = Math.max(1e-3, Math.abs(this.takeoffY - feetY));
-        if (!wasGrounded) this.sinceLanding = 0;
-        this.takeoffY = feetY; // 0x7ef570 keeps +0x18c at the ground position on every grounded frame
-        this.fallT = this.fallPrev = 0;
-        v.y = 0;
-      }
-
-      this.body.setNextKinematicTranslation({ x: pos.x + corrected.x, y: pos.y + corrected.y, z: pos.z + corrected.z });
-    }
+    const m = flags.move;
+    const cmd: MoveCmd = {
+      dt, yaw: this.yaw, move: m, hold: !!flags.hold,
+      keys: {
+        forward: m && held(inp, "forward"), back: m && held(inp, "back"), left: m && held(inp, "left"), right: m && held(inp, "right"),
+        walk: m && held(inp, "walk"), crouch: m && held(inp, "crouch"), jump: m && pressed(inp, "jump"),
+      },
+      moveNormal: pbLive.moveNormal, aiming: pbLive.aiming, firing: pbLive.firing,
+    };
+    this.trace?.beforeStep(this.sim);
+    const landing = this.prediction ? this.prediction.update(this.sim, dt, cmd, this.pitch) : this.sim.step(cmd);
+    this.velocity.set(this.sim.vel.x, this.sim.vel.y, this.sim.vel.z);
+    pbLive.walking = this.sim.silent;
+    this.trace?.step(cmd, this.sim);
 
     this.updateNeck(dt);
     return landing;
-  }
-
-  /** Apex (0x7ef570): the rise ends, the fall starts here and the fall height is measured from it. */
-  private toApex(feetY: number): void {
-    this.jump = null;
-    this.takeoffY = feetY;
-    this.fallT = this.fallPrev = 0;
-  }
-
-  /** CCharaInfo with AccelerationTime + AddSpeed_Ability (0x7fbbc0); the plain CHARA when the sum is 0. */
-  private accelCharaNow(): PbCharacter {
-    const add = this.titleMove.accel;
-    if (add === 0) return CHARA;
-    if (this.accelChara.accelerationTime !== CHARA.accelerationTime + add) {
-      this.accelChara = { ...CHARA, accelerationTime: CHARA.accelerationTime + add };
-    }
-    return this.accelChara;
   }
 
   /** Fall damage with the Designation FallDown_Damage sum on the min height (0x544720); same as {@link fallDamage} at 0. */
@@ -422,30 +255,12 @@ export class Player {
 
   /** Hit on a body part: SpeedReduction<Part> slowdown (exe-2017 0x7efc80; every value is 0 for the default soldier). */
   onHitPart(part: PbHitPart): void {
-    const r = pbHitSlow(part, CHARA);
-    if (!r) return;
-    this.slowRate = r.rate;
-    this.slowLeft = r.time;
+    this.sim.onHitPart(part);
   }
 
-  /**
-   * Speed for a local input direction, CGameCharaMoveContext::ProcessAccel 0x7f3600-0x7f376c:
-   *   v = GetMoveSpeed(RUN|WALK, dirType) x MoveNormal_(crouch ? Sit : Stand)% x (zoomed ? MoveNormal_Zoom%) x (firing ? MoveNormal_Fire%)
-   * (WeaponBase::GetMoveSpeed 0x615ea0; factors stack). MoveNormal_Zoom 0 means "no zoom mode" and is skipped.
-   * JumpPenaltyRate / JumpPenaltyTime do not slow the run: they only scale the next jump (pbMove.ts pbJumpFactor).
-   */
+  /** Speed for a local input direction (MoveSim.moveSpeed with the held weapon's live MoveNormal state). */
   moveSpeed(localX: number, localZ: number): number {
-    const table = this.silent ? CHARA.walk : CHARA.run;
-    // Move_Ability: GetMoveSpeed + chara[+0xc98] (0x544560), before the weapon MoveNormal % (0x615ea0).
-    // [INFERIDO] unit (m/s) and the order with MoveNormal_* (the exe order was not followed call by call).
-    let v = table[moveDirType(localX, localZ)] + this.titleMove.move;
-    const mn = pbLive.moveNormal;
-    if (mn) {
-      v *= (this.crouching ? mn.sit : mn.stand) / 100;
-      if (pbLive.aiming && mn.zoom > 0) v *= mn.zoom / 100;
-      if (pbLive.firing) v *= mn.fire / 100;
-    }
-    return v;
+    return this.sim.moveSpeed(localX, localZ, pbLive);
   }
 
   /** Places the first-person camera at the eye (uses the next kinematic position). */

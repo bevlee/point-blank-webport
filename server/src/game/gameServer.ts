@@ -34,17 +34,18 @@ import * as ch from "./clanHandlers.ts";
 import * as cw from "./clanWarHandlers.ts";
 import { handleExtraPacket } from "./extraHandlers.ts";
 import * as reports from "./reports.ts";
-import * as voteKick from "./voteKick.ts";
-import * as voteLeader from "./voteLeader.ts";
 import { handleBugReport } from "./bugReports.ts";
-import { signalGate, signalKey } from "../web/signal.ts";
+import { matchKey, matchUnlinkSlot, MATCH_DISCONNECT_GRACE_MS } from "../match/serverMatch.ts";
 import { matchHooks } from "../match/serverMatch.ts";
-import { readEnterTicket } from "../web/signalTicket.ts";
+import { readEnterTicket } from "../web/matchTicket.ts";
 
 const log = (m: string) => console.log(`${new Date().toISOString()} [game-ts] ${m}`);
 
 /** Every account connected to any TS game server (AccountManager.Accounts for online players). */
 export const onlineAccounts = new Map<bigint, Account>();
+export const DISCONNECT_GRACE_MS = MATCH_DISCONNECT_GRACE_MS;
+const disconnected = new Map<bigint, { player: Account; client: GameClient; timer: ReturnType<typeof setTimeout>; offline: ReturnType<typeof dao.update1> }>();
+const closingAccounts = new Map<bigint, Promise<void>>();
 const states = new Map<number, GameServerState>();
 export const gameStates = states;
 
@@ -106,7 +107,7 @@ export async function handleUserEnter(c: GameClient, r: PacketReader): Promise<v
     c.session.close(true);
   };
   // [web]the C# trusted the playerId because its Auth had told this Game about the login (internal sync).
-  // Here the proof is the enter ticket the Auth handed to the client at LOGIN (web/signalTicket.ts), sent as a WS text frame
+  // Here the proof is the enter ticket the Auth handed to the client at LOGIN (web/matchTicket.ts), sent as a WS text frame
   // before this packet (web/wsSocket.ts); a raw TCP socket has none and is refused. Same answer as the C# refusal (FAIL).
   const t = readEnterTicket((c.session.sock as { enterTicket?: string | null }).enterTicket);
   if (t !== playerId) return refuse(t === null ? "no valid enter ticket" : `ticket of pid ${t}`);
@@ -114,7 +115,30 @@ export async function handleUserEnter(c: GameClient, r: PacketReader): Promise<v
   if (entering.has(playerId)) return refuse("already entering");
   if (kickGameSession(playerId)) return refuse("account already in a Game session (that one kicked)");
   entering.add(playerId);
-  try { await enterAccount(c, username, playerId); } finally { entering.delete(playerId); }
+  try {
+    await closingAccounts.get(playerId);
+    const retained = disconnected.get(playerId);
+    if (retained) {
+      if (retained.client.serverId !== c.serverId || (username && retained.player.username !== username)) return refuse("reconnect identity/server mismatch");
+      clearTimeout(retained.timer);
+      disconnected.delete(playerId);
+      const p = retained.player;
+      const channel = c.channelOf(p);
+      const oldSession = p.session;
+      p.connection = c; p.session = { sessionId: c.session.sessionId, playerId }; p.isOnline = true;
+      c.player = p;
+      if (channel && oldSession) {
+        const index = channel.players.indexOf(oldSession);
+        if (index >= 0) channel.players[index] = p.session;
+      }
+      await retained.offline;
+      await dao.update1("accounts", "online", true, "player_id", playerId);
+      c.session.sendText({ t: "gameResume", resumed: rh.roomOf(p)?.state === RoomState.BATTLE });
+      sendEnterState(c, p);
+      return;
+    }
+    await enterAccount(c, username, playerId);
+  } finally { entering.delete(playerId); }
 }
 
 async function enterAccount(c: GameClient, username: string, playerId: bigint): Promise<void> {
@@ -144,13 +168,7 @@ async function enterAccount(c: GameClient, username: string, playerId: bigint): 
   onlineAccounts.set(p.playerId, p);
   c.player = p;
   await dao.update1("accounts", "ip4_address", c.session.ip, "player_id", p.playerId);
-  c.session.send(gp.userEnterAck(0));
-  c.session.send(gp.myInfoBasicAck(p, p.clan));
-  c.session.send(gp.invItemDataAck(p));
-  c.session.send(pointCashAck(0, p));
-  c.session.send(gp.myInfoRecordAck(p));
-  c.session.send(getCharaInfoAck(p));
-  c.session.send(gp.changeInventoryAck(p));
+  sendEnterState(c, p);
   log(`enter pid ${p.playerId} ${p.nickname} on server ${c.serverId}`);
 }
 
@@ -167,11 +185,25 @@ function channelBlocked(p: Account, ch: ChannelModel): boolean {
   return ch.type === -1;
 }
 
+function sendEnterState(c: GameClient, p: Account): void {
+  c.session.send(gp.userEnterAck(0));
+  c.session.send(gp.myInfoBasicAck(p, p.clan));
+  c.session.send(gp.invItemDataAck(p));
+  c.session.send(pointCashAck(0, p));
+  c.session.send(gp.myInfoRecordAck(p));
+  c.session.send(getCharaInfoAck(p));
+  c.session.send(gp.changeInventoryAck(p));
+}
+
 async function handleSelectChannel(c: GameClient, r: PacketReader): Promise<void> {
   r.skip(4);
   const chId = (r.readH() << 16) >> 16;
   const p = c.player;
-  if (!p || p.channelId >= 0) return;
+  if (!p) return;
+  if (p.channelId >= 0) {
+    c.session.send(gp.selectChannelAck(chId === p.channelId ? 0 : 0x80000000, p.serverId, p.channelId));
+    return;
+  }
   const ch = c.state.getChannel(chId);
   if (!ch) return c.session.send(gp.selectChannelAck(0x80000000));
   if (channelBlocked(p, ch)) return c.session.send(gp.selectChannelAck(0x80000202));
@@ -581,11 +613,7 @@ async function onPacket(c: GameClient, op: number, r: PacketReader, raw: Uint8Ar
     case 3611: return rh.handleRequestMain(c);
     case 3850: return reports.handleReport(c, r);
     case 3852: return reports.handleReportCondition(c);
-    case 5190: return voteKick.handleKickVoteStart(c, r); // [INFERIDO] REQ numbers (ACK - 1),
-    case 5194: return voteKick.handleKickVoteCast(c, r);
     case 9001: return handleBugReport(c, r);
-    case 9010: return voteLeader.handleLeaderVoteStart(c, r);
-    case 9014: return voteLeader.handleLeaderVoteCast(c, r);
     case 1060: return ih.handleGetPointCash(c);
     case 1050: return ih.handleEquipSingle(c, r);
     case 1047: return ih.handleItemAuth(c, r);
@@ -675,22 +703,47 @@ async function onPacket(c: GameClient, op: number, r: PacketReader, raw: Uint8Ar
 }
 
 /** GameClient.Close(ms, destroy). */
-async function onClose(c: GameClient, destroy: boolean): Promise<void> {
-  c.state.clients.delete(c.session.sessionId);
+export async function onClose(c: GameClient, destroy: boolean): Promise<void> {
+  if (c.state.clients.get(c.session.sessionId) === c) c.state.clients.delete(c.session.sessionId);
   const p = c.player;
   c.player = null;
-  if (!p) return;
-  if (destroy) {
-    if (p.isOnline) { await dao.update1("accounts", "online", false, "player_id", p.playerId); p.isOnline = false; log(`Account User: ${p.username}, Player UID: ${p.playerId}, Is Disconnected`); }
-    const r = rh.roomOf(p);
-    if (r) rh.removePlayer(r, p, false, 0);
-    await cw.dropTeamOf(p);
-    c.channelOf(p)?.removePlayer(p);
-    if (p.status.reset()) await dao.update1("accounts", "status", 0xffffffff, "player_id", p.playerId);
-    if (onlineAccounts.get(p.playerId) === p) onlineAccounts.delete(p.playerId);
+  if (!p || p.connection !== c) return;
+  const room = rh.roomOf(p), slot = room?.getSlot(p.slotId);
+  p.connection = null;
+  if (room?.state === RoomState.BATTLE && slot?.state === SlotState.BATTLE) {
+    p.isOnline = false;
+    if (slot.respawnTimer) clearTimeout(slot.respawnTimer);
+    slot.respawnTimer = null;
+    matchUnlinkSlot(room.uniqueRoomId, room.seed, slot.id);
+    const timer = setTimeout(() => {
+      const retained = disconnected.get(p.playerId);
+      if (retained?.player !== p) return;
+      disconnected.delete(p.playerId);
+      const cleanup = cleanupDisconnected(c, p).catch(e => log(`disconnect cleanup failed pid ${p.playerId}: ${e}`));
+      closingAccounts.set(p.playerId, cleanup);
+      void cleanup.finally(() => { if (closingAccounts.get(p.playerId) === cleanup) closingAccounts.delete(p.playerId); });
+    }, DISCONNECT_GRACE_MS);
+    timer.unref();
+    const offline = dao.update1("accounts", "online", false, "player_id", p.playerId);
+    disconnected.set(p.playerId, { player: p, client: c, timer, offline });
+    await offline;
     await sh.syncPlayerToFriends(p, false);
+    return;
   }
+  if (destroy) await cleanupDisconnected(c, p);
+  else if (onlineAccounts.get(p.playerId) === p) onlineAccounts.delete(p.playerId);
+}
+
+async function cleanupDisconnected(c: GameClient, p: Account): Promise<void> {
+  const r = rh.roomOf(p);
+  if (r) rh.removePlayer(r, p, false, 0);
+  c.channelOf(p)?.removePlayer(p);
   if (onlineAccounts.get(p.playerId) === p) onlineAccounts.delete(p.playerId);
+  p.isOnline = false;
+  await dao.update1("accounts", "online", false, "player_id", p.playerId);
+  await cw.dropTeamOf(p);
+  if (p.status.reset()) await dao.update1("accounts", "status", 0xffffffff, "player_id", p.playerId);
+  await sh.syncPlayerToFriends(p, false);
 }
 
 /** AccountManager.GetAccount lookups (memory first, then DB with searchFlag 31). */
@@ -743,11 +796,17 @@ export async function startGameServers(): Promise<net.Server[]> {
   sh.social.byNick = lookup.byNick;
   sh.social.byPid = lookup.byPid;
   const roomByKey = (key: string) => {
-    for (const st of states.values()) for (const chn of st.channels) for (const r of chn.rooms) if (signalKey(r.uniqueRoomId, r.seed) === key) return r;
+    for (const st of states.values()) for (const chn of st.channels) for (const r of chn.rooms) if (matchKey(r.uniqueRoomId, r.seed) === key) return r;
     return null;
   };
-  signalGate.allow = (key, role, slot, pid) => roomByKey(key)?.maySignal(role, slot, pid) ?? false;
-  // the server-hosted match (PB_MATCH_MODE=server): the leader's link carries the bots; the core's deaths are the kills
+  matchHooks.allow = (key, slot, pid) => roomByKey(key)?.mayJoinMatch(slot, pid) ?? false;
+  matchHooks.controls = (_key, _slot, pid) => !disconnected.has(pid);
+  matchHooks.expired = (key, slot) => {
+    const room = roomByKey(key), seat = room?.getSlot(slot);
+    const player = seat ? onlineAccounts.get(seat.playerId) : null;
+    if (room && player && player.room === room && player.slotId === slot) rh.removePlayer(room, player, true);
+  };
+  // Server-owned simulation reports authoritative deaths directly to Game.
   matchHooks.leader = (key) => roomByKey(key)?.leader ?? -1;
   matchHooks.game = (key, m) => { const r = roomByKey(key); if (r) rh.fromServerMatch(r, m); };
   const rows = await db.systemServers();

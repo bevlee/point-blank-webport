@@ -2,20 +2,18 @@
 // battle, bar1 0 → CT, bar2 0 → FR, no swap flip, other room types ignored.   node --test test/destroyGenerator.test.ts
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { handleGeneratorInfo } from "../src/game/roomHandlers.ts";
+import { handleGeneratorInfo, fromServerMatch } from "../src/game/roomHandlers.ts";
 import { PacketReader, PacketWriter } from "../../src/net/packet.ts";
 import { RoomCondition } from "../src/game/roomModel.ts";
 import { battleRoom } from "./fakeRoom.ts";
 import type { GameClient } from "../src/game/gameServer.ts";
-// these cover the P2P trust path (client DEATH_REQ / leader 5166); the server-hosted match is src/p2p/test/serverMatch.test.ts
-process.env.PB_MATCH_MODE = "p2p";
 
 const u16 = (b: Uint8Array, at: number) => b[at] | (b[at + 1] << 8);
 
 function send(f: ReturnType<typeof battleRoom>, slot: number, bar1: number, bar2: number, dmg: number[]): void {
-  const w = new PacketWriter(64).writeH(bar1).writeH(bar2);
-  for (let i = 0; i < 18; i++) w.writeH(dmg[i] ?? 0);
-  handleGeneratorInfo({ player: f.accounts[slot] } as unknown as GameClient, new PacketReader(w.toBytes()));
+  const room = f.room;
+  fromServerMatch(room, { t: "sabotage", room: { roomId: room.roomId, channelId: room.channelId, serverId: room.serverId, uniqueRoomId: room.uniqueRoomId, roomSeed: room.seed },
+    slot, bar1, bar2, ultraSync: 0, damage: 0, slotDamage: dmg });
 }
 
 test("5166 sets bars and slot damage, answers 5167 (42 bytes) to the battle", () => {
@@ -61,4 +59,14 @@ test("only Destroy takes 5166: a Bomb room drops it", () => {
   assert.equal(f.ops(5167).length, 0);
   assert.equal(f.ops(5155).length, 0);
   assert.equal(f.room.ctRounds + f.room.frRounds, 0);
+});
+
+test("a client cannot replace objective health with a 5166 report", () => {
+  const f = battleRoom(2);
+  f.room.roomType = RoomCondition.Destroy;
+  f.room.bar1 = f.room.bar2 = 6000;
+  handleGeneratorInfo({ player: f.accounts[0] } as GameClient, new PacketReader(new PacketWriter(64).writeH(0).writeH(0).writeB(new Uint8Array(36)).toBytes()));
+  assert.equal(f.room.bar1, 6000);
+  assert.equal(f.room.bar2, 6000);
+  assert.equal(f.ops(5167).length, 0);
 });

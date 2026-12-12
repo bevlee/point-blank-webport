@@ -41,6 +41,7 @@ import { chat } from "../../net/chatClient.ts";
 import { CrossState, FriendErr, crossState, findUser, friendList, requestFriend } from "../../net/friendClient.ts";
 import { noteList } from "../../net/noteClient.ts";
 import { CMC, CMC_TEXT, canClanInvite, lobbyMenuItems, roomMenuItems } from "./contextMenu.ts";
+import { pageRect, toPage } from "../../ui/viewport.ts";
 
 const BASE = `${UI_BASE}/cross`;
 /** row pitch of ctList (the context menu's list template is not decoded) [INFERIDO] */
@@ -843,11 +844,11 @@ export class LobbyScreenCross {
   private openContext(e: MouseEvent, nick: string, slot: number, items: number[]): void {
     const gui = this.gui, win = gui?.get("ContextMenu");
     if (!gui || !win || !items.length) return;
-    const r = this.stage.design.getBoundingClientRect();
+    const r = pageRect(this.stage.design.getBoundingClientRect()), p = toPage(e.clientX, e.clientY);
     this.ctx = this.menu = { nick, items, slot };
     this.fillRows(this.ctxRows, items.map((c) => this.str(CMC_TEXT[c][0], CMC_TEXT[c][1])), 0, -1);
-    win.el.style.left = `${Math.max(0, Math.min((e.clientX - r.left) * 1024 / r.width, 1024 - win.node.w))}px`;
-    win.el.style.top = `${Math.max(0, Math.min((e.clientY - r.top) * 768 / r.height, 768 - win.node.h))}px`;
+    win.el.style.left = `${Math.max(0, Math.min((p.x - r.left) * 1024 / r.width, 1024 - win.node.w))}px`;
+    win.el.style.top = `${Math.max(0, Math.min((p.y - r.top) * 768 / r.height, 768 - win.node.h))}px`;
     gui.show("ContextMenu");
     document.addEventListener("pointerdown", this.ctxOutside, true);
   }

@@ -7,6 +7,7 @@ import { loadIconIndex, paintIcon } from '../../screens/icons.ts';
 import { equipSlotOf, tabOf, type ItemTab } from '../../state/itemInfo.ts';
 import { itemName } from '../../state/itemNames.ts';
 import { isItemShown } from '../../state/weaponSupport.ts';
+import { isWeaponVariant } from '../../equipment/variants.ts';
 import { EquipSlot, ItemEquipType, type InventoryItem } from '../../types.ts';
 import type { ShopOffer, ShopOption } from '../../state/ShopStore.ts';
 import { weaponStats, type PageCtx } from './common.ts';
@@ -89,7 +90,7 @@ export class EquipmentPage {
       ? p.items().map(item => ({ kind: 'owned', item }))
       : (c.session?.shop.offers ?? []).flatMap(offer => {
         const option = offer.options.find(o => o.priceGold > 1);
-        return option && isEquipment(offer.itemId) && isItemShown(offer.itemId) ? [{ kind: 'offer', offer, option }] : [];
+        return option && isEquipment(offer.itemId) && !isWeaponVariant(offer.itemId) && isItemShown(offer.itemId) ? [{ kind: 'offer', offer, option }] : [];
       });
     this.entries = all.filter(e => (!loadoutView || Math.trunc(idOf(e) / 100000) === KIT_SLOTS.indexOf(this.slot) + 1) && tabOf(idOf(e)) === this.tab && (this.filter === 'all' || weaponType(idOf(e)) === this.filter) && (!q || itemName(idOf(e)).name.toLowerCase().includes(q)));
     const first = this.entries[0];

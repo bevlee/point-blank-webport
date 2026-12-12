@@ -572,7 +572,7 @@ function buildBattleRoom(c: GameClient, ch: ChannelModel, red: ClanTeam, blue: C
   const redMembers = red.members(), blueMembers = blue.members();
   for (const a of redMembers) room.addPlayer(a, Team.FR);
   for (const a of blueMembers) room.addPlayer(a, Team.CT);
-  // the host of the P2P battle is the red leader (C# room leader = red team); the seat of that account
+  // the room leader is the red leader (C# room leader = red team); the seat of that account
   const redLeader = room.slots.find((s) => s.playerId > 0n && s.playerId === red.slots[red.leader].playerId);
   if (redLeader) room.leader = redLeader.id;
   ch.rooms.push(room);

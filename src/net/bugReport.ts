@@ -15,7 +15,6 @@ export const ERR_BUG_LIMIT = 0x80002001;
 export interface BugContext {
   fps?: number | null;
   ping?: number | null;
-  p2p_role?: "host" | "guest" | "none";
   room_id?: number | null;
   map?: string | number | null;
   mode?: string | number | null;
@@ -23,7 +22,7 @@ export interface BugContext {
 export interface BugResult { ok: boolean; err: number; id: number; message: string }
 
 let ctx: () => BugContext = () => ({});
-/** The shell that knows the room / P2P state (lobby controller, boot.ts, battle) registers what it knows. */
+/** The shell that knows the room state (lobby controller, boot.ts, battle) registers what it knows. */
 export function setBugContext(fn: () => BugContext): void { ctx = fn; }
 
 // ---- average fps (rAF probe, started on first use) ----------------------------------------------------------------
@@ -56,7 +55,6 @@ export function buildBugMeta(extra?: BugContext): string {
     user_agent: typeof navigator === "undefined" ? "" : navigator.userAgent.slice(0, 200),
     fps: c.fps ?? (avgFps === null ? null : Math.round(avgFps)),
     ping: c.ping ?? null,
-    p2p_role: c.p2p_role ?? "none",
     room_id: c.room_id ?? null,
     map: c.map ?? null,
     mode: c.mode ?? null,

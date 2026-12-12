@@ -1,5 +1,9 @@
+import {VISIBILITY_STATE,decodeVisibility,type VisibilityState} from "./visibility.ts";
+import {COMBAT_STATE,COMBAT_EVENT,decodeCombatState,decodeCombatEvent,type CombatState,type CombatEvent} from "./combat.ts";
+import { PROP_STATE, decodePropState, type PropState } from "./propState.ts";
+import { MOVE_STATE, decodeMovementState, type MovementState } from "./movement.ts";
 // Client side of the match link (Server.Match datagrams: register 65/66, game data, ping). The transport is the
-// leader-hosted match: the leader's in-tab host or a WebRTC link to it.
+// server-hosted match over WebSocket.
 import { defaultServerUrl } from "./connection.ts";
 import type { MatchTransport, MatchTransportFactory } from "./matchTransport.ts";
 import {
@@ -11,10 +15,8 @@ export interface MatchSession extends RoomKey {
   slot: number;
   /** Low byte of the account PlayerId (Server.Game EquipmentSync writes GetBytes(PlayerId)[0]). */
   accountId: number;
-  /** the /signal ticket of this battle and slot (MatchEndpoint.signalTicket); /signal refuses a socket without it */
+  /** the /match ticket of this battle and slot (MatchEndpoint.signalTicket); /match refuses a socket without it */
   signalTicket?: string;
-  /** "server": the match runs on the server (/match, src/net/serverMatch.ts) and owns HP and kills; default the P2P host */
-  matchMode?: "server" | "p2p";
 }
 
 export class MatchLink {
@@ -27,8 +29,13 @@ export class MatchLink {
   rxPackets = 0;
   txPackets = 0;
   onActions: ((actions: ActionIn[], time: number) => void) | null = null;
+  onVisibility:((state:VisibilityState)=>void)|null=null;
+  onCombat: ((state:CombatState)=>void)|null=null;
+  onCombatEvent: ((event:CombatEvent)=>void)|null=null;
+  onProps: ((state: PropState) => void) | null = null;
+  onMovement: ((state: MovementState) => void) | null = null;
   onClose: ((reason: string) => void) | null = null;
-  /** set by PbBattleNet.connect() before open() (P2P host or guest link) */
+  /** set by PbBattleNet.connect() before open() (match server or guest link) */
   transport: MatchTransportFactory | null = null;
 
   private ws: MatchTransport | null = null;
@@ -43,7 +50,7 @@ export class MatchLink {
   /** Opens the tunnel and registers (opcode 65) until the server answers CONNECT (66). */
   open(timeoutMs = 8000): Promise<void> {
     return new Promise((resolve, reject) => {
-      if (!this.transport) { reject(new Error("match: no transport (P2P session not opened)")); return; }
+      if (!this.transport) { reject(new Error("match: no transport (server match not opened)")); return; }
       const ws = (this.ws = this.transport());
       let retry: ReturnType<typeof setInterval> | null = null;
       const timer = setTimeout(() => {
@@ -64,9 +71,14 @@ export class MatchLink {
         reject(new Error(`match: link closed before CONNECT (${reason})`)); // no-op once resolved
         this.onClose?.(reason);
       };
-      ws.onmessage = (data) => {
+      ws.onmessage = (data, _reliable, staleState) => {
         if (data.length < 2) return;
         const op = data[0];
+        if(op===VISIBILITY_STATE){const s=decodeVisibility(data);if(s)this.onVisibility?.(s);return;}
+        if(op===COMBAT_STATE){const s=decodeCombatState(data);if(s)this.onCombat?.(s);return;}
+        if(op===COMBAT_EVENT){const e=decodeCombatEvent(data);if(e)this.onCombatEvent?.(e);return;}
+        if (op === PROP_STATE) { const s=decodePropState(data);if(s)this.onProps?.(s);return; }
+        if (op === MOVE_STATE) { const s = decodeMovementState(data); if (s) this.onMovement?.(s); return; }
         if (op === MatchOp.CONNECT && !this.connected) {
           this.connected = true;
           clearTimeout(timer);
@@ -79,12 +91,14 @@ export class MatchLink {
           const dec = decodeServerGameData(data);
           if (!dec) return;
           this.rxPackets++;
-          this.onActions?.(decodeActions(dec.actions), dec.header.time);
+          const actions = decodeActions(dec.actions);
+          if (staleState) for (const action of actions) delete action.posRot;
+          this.onActions?.(actions, dec.header.time);
         } else if (op !== MatchOp.PING && op !== MatchOp.CONNECT) {
           console.debug(`[match] << op ${op} (${readHeader(data).length}b)`);
         }
       };
-      if (ws.isOpen) ws.onopen?.(); // a P2P link handed over already open fires no transition
+      if (ws.isOpen) ws.onopen?.(); // a transport that is already open fires no transition
     });
   }
 
@@ -103,7 +117,7 @@ export class MatchLink {
     if (!this.connected || !recs.length) return;
     const s = this.session;
     this.txPackets++;
-    // events a lost datagram would drop for good ride the reliable WebRTC channel (P2P; the UDP tunnel ignores it)
+    // events a lost datagram would drop for good ride the reliable event path
     const reliable = recs.some(({ a }) => !!(a.hits?.length || a.drop || a.pickup || a.radio || a.weapon || a.grenades?.length || a.dropped?.some((d) => d.d.resting)));
     const parts = recs.map(({ slot, a }) => encodeActions(slot, a));
     const body = new Uint8Array(parts.reduce((n, r) => n + r.length, 0));
@@ -138,6 +152,11 @@ export class MatchLink {
   private stopPing(): void {
     if (this.pingTimer) clearInterval(this.pingTimer);
     this.pingTimer = null;
+  }
+
+  /** a web-only datagram (net/moveTrace.ts): droppable under backpressure, like a state frame */
+  sendRaw(b: Uint8Array, reliable = false): void {
+    if (this.connected) this.raw(b, reliable);
   }
 
   private raw(b: Uint8Array, reliable: boolean): void {

@@ -1,4 +1,5 @@
 import { PB_CHARA } from "../gameplay/pbConfig";
+import { weaponBase } from "../lobby/equipment/variants";
 import { jsonOnce } from "../jsonOnce";
 import { FAMILY_PB } from "./pbFamilyDefaults";
 import { mineStat, throwableStat } from "./throwables";
@@ -142,6 +143,11 @@ export class WeaponDb {
     this.grenadeFuse = j.classes?.GRENADE?.fuse ?? GRENADE_FUSE;
     this.defaultLoadout = { ...this.defaultLoadout, ...j.defaultLoadout };
     for (const w of j.weapons) this.stats.set(w.id, dualKnifeAlias(w));
+    // a variant (skin) keeps its id and name, which pick its model and art, and fires with its base gun's stats
+    for (const w of j.weapons) {
+      const base = weaponBase(w.id) !== w.id ? this.stats.get(weaponBase(w.id)) : undefined;
+      if (base) this.stats.set(w.id, { ...base, id: w.id, name: w.name });
+    }
     this.loaded = true;
   }
 

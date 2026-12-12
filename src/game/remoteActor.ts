@@ -41,6 +41,8 @@ async function hasLaser(weapon: string | number): Promise<boolean> {
 const REMOTE_FIRE_STALE = 0.4;
 
 export class RemoteActor implements Actor {
+  networkVisible=true;
+  setNetworkVisible(on:boolean):void{this.networkVisible=on;this.visual.root.visible=on;if(this.beam&&!on)this.beam.visible=false;}
   readonly kind = "remote" as const;
   name: string;
   team: Team;

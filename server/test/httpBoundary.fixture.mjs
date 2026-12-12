@@ -10,6 +10,11 @@ const request=(headers)=>new Promise((resolve,reject)=>{
  socket.setTimeout(2000,()=>socket.destroy(new Error('Request timed out')));
 });
 try {
+ const missing=await fetch(`http://127.0.0.1:${address.port}/signal`);
+ assert.equal(missing.status,404);
+ assert.equal(await missing.text(),'Not Found\n');
+ const removedUpgrade=await request('GET /signal HTTP/1.1\r\nHost: localhost\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n');
+ assert.match(removedUpgrade,/^HTTP\/1\.1 404 /);
  for(const upgrade of [false,true]) {
   const reply=await request('GET http://[ HTTP/1.1\r\nHost: localhost\r\n'+(upgrade?'Connection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n':'Connection: close\r\n')+'\r\n');
   assert.match(reply,/^HTTP\/1\.1 400 /);

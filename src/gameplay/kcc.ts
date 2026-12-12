@@ -3,6 +3,13 @@ import type RAPIER from "@dimforge/rapier3d-compat";
 // Rapier KinematicCharacterController setup + wall slide shared by src/player.ts and the headless stair test
 // (scripts/dev/test-stairs.mjs). No runtime imports, so Node can load it with native type stripping.
 
+// Rapier interaction groups: (memberships << 16) | filter. World colliders keep the default (all bits). Actors live on bit 1
+// only, so a world-only query (filter = bit 0) passes through them.
+export const ACTOR_COLLISION_GROUPS = (0x0002 << 16) | 0xffff;
+export const WORLD_ONLY_QUERY = (0xffff << 16) | 0x0001;
+/** Character-controller queries: world + other capsules, never hitboxes. */
+export const KCC_QUERY = (0xffff << 16) | 0x0003;
+
 export interface KccShape {
   maxStepHeight: number;
   maxSlopeClimbDeg: number;

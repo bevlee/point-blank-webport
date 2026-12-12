@@ -7,7 +7,6 @@ RUN npm --prefix server ci
 COPY . .
 
 FROM dependencies AS frontend-build
-ARG VITE_RELAY_ONLY=0
 RUN npm run build:prod
 
 FROM nginx:1.31.9-alpine AS frontend
@@ -29,6 +28,6 @@ USER node
 EXPOSE 8090
 CMD ["node", "server/src/main.ts"]
 
-# Separate target for real WebRTC tests on Linux, including relay-only verification.
+# Integration verification for the server-hosted match.
 FROM dependencies AS verification
-CMD ["npm", "run", "test:p2p"]
+CMD ["npm", "run", "test:match"]

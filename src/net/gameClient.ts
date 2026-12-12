@@ -124,6 +124,7 @@ export class GameClient {
   channelId = -1;
   /** Pushes that followed USER_ENTER_ACK (2371/2395/1061/2369/2453/3082), set by enter(). */
   enterPushes: EnterPushes | null = null;
+  private identity: { username: string; playerId: bigint } | null = null;
 
   constructor(target: TcpTarget, serverUrl = defaultServerUrl()) {
     this.conn = new PbConnection(target, serverUrl);
@@ -133,9 +134,10 @@ export class GameClient {
    * Connects and sends USER_ENTER (C len + S username + Q playerId), then waits for the pushes up to 3082 so
    * 2453 and 3082 are known before any 6149. Also kept in `enterPushes`.
    */
-  async enter(username: string, playerId: bigint, serverId: number): Promise<EnterPushes> {
+  async enter(username: string, playerId: bigint, serverId: number, reconnecting = false): Promise<EnterPushes> {
+    this.identity = { username, playerId };
     this.serverId = serverId;
-    await this.conn.connect();
+    await this.conn.connect(reconnecting ? 0 : 6, reconnecting ? 3000 : 8000);
     // the Auth's enter ticket of this login, before USER_ENTER
     const ticket = enterTickets.get(playerId);
     if (ticket) this.conn.sendText({ t: "enter", ticket });
@@ -149,6 +151,24 @@ export class GameClient {
     const got = await pushes.done;
     if (!got.loadout || !got.charaInfo) console.warn("[game] USER_ENTER: 2453/3082 not received; 6149 will keep both character slots (255)");
     return (this.enterPushes = got);
+  }
+
+  /** Rebind the existing room/account after a brief Game transport outage. */
+  async reconnectBattle(): Promise<void> {
+    const identity = this.identity;
+    if (!identity) throw new Error("no Game identity to reconnect");
+    const deadline = Date.now() + 25_000;
+    while (true) {
+      try { await this.enter(identity.username, identity.playerId, this.serverId, true); }
+      catch (error) {
+        this.conn.close();
+        if (Date.now() >= deadline) throw error;
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        continue;
+      }
+      if (!this.conn.gameResumed) throw new Error("battle reconnect grace period expired");
+      return;
+    }
   }
 
   async getChannels(timeoutMs = 3000): Promise<ChannelListInfo | null> {

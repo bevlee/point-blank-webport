@@ -6,7 +6,8 @@ import { loadCrossIcons } from '../lobby/screens/icons.ts';
 import { loadStrings, tOr } from '../lobby/ui/i18n.ts';
 import { itemName, loadItemNames } from '../lobby/state/itemNames.ts';
 import { initialLoadouts, type SavedLoadouts } from '../lobby/equipment/loadouts.ts';
-import { control, kitCards, kitTabs, node, paintKit } from '../lobby/equipment/kitView.ts';
+import { control, kitCards, kitTabs, node, paintKit, withKey } from '../lobby/equipment/kitView.ts';
+import './matchMenu.css';
 import { BAREFIST_ID, CHANGE_WEAPON_KEY, KNUCKLE_STAGE, RESPAWN_SLOTS, RespawnSelection, catalogFromWeapons, type RespawnInventory, type WeaponCatalog, type RespawnSlot } from './respawnSelect.ts';
 import { testInventory } from './testLoadout.ts';
 import { jsonOnce } from '../jsonOnce.ts';
@@ -17,6 +18,7 @@ const CROSS = `${UI_BASE}/cross`;
 
 export class RespawnMenu {
   readonly sel: RespawnSelection;
+  onOpen: (() => void) | null = null;
   readonly catalog: WeaponCatalog;
   private stage: Stage;
   private gui: I3Gui;
@@ -27,6 +29,8 @@ export class RespawnMenu {
   private preset: number;
   private changedSlot: RespawnSlot | null = null;
   private signature = '';
+  private shortcut = withKey(control('Loadouts', () => this.open(), 'pb-loadout-shortcut'), CHANGE_WEAPON_KEY.name);
+  private queued = node('div', 'pb-loadout-queued');
 
   private constructor(host: HTMLElement, sel: RespawnSelection, catalog: WeaponCatalog, tree: GNode, private saved: SavedLoadouts) {
     this.sel = sel; this.catalog = catalog; this.preset = saved.active;
@@ -34,6 +38,10 @@ export class RespawnMenu {
     this.gui = new I3Gui({ base: CROSS }); this.gui.build(tree, this.stage.design, 0, 0);
     for (const name of ['Respawn_Text','Respawn_Seconds','Respawn_Wep_SelectBG','Respawn_Wait']) this.gui.hide(name);
     this.overlay.hidden = true; this.dialog.setAttribute('role', 'dialog'); this.dialog.setAttribute('aria-modal', 'true'); this.dialog.setAttribute('aria-label', 'Change loadout'); this.overlay.append(this.dialog); document.body.append(this.overlay);
+    this.shortcut.hidden = true; this.queued.hidden = true; this.queued.setAttribute('role', 'status');
+    this.shortcut.addEventListener('click', event => event.stopPropagation());
+    this.overlay.addEventListener('click', event => event.stopPropagation());
+    document.body.append(this.shortcut, this.queued);
     const signal = this.abort.signal;
     window.addEventListener('keydown', e => {
       if ((e.target instanceof HTMLElement && e.target.closest('input,textarea,select')) || e.repeat) return;
@@ -42,6 +50,7 @@ export class RespawnMenu {
         e.preventDefault(); e.stopPropagation(); return;
       }
       if (this.sel.isOpen && e.code === 'Enter' && e.target instanceof HTMLElement && e.target.closest('button')) return;
+      if (this.sel.isOpen && (e.code === 'Enter' || e.code === 'NumpadEnter')) { e.preventDefault(); e.stopPropagation(); this.close(true); return; }
       if (this.sel.isOpen && this.sel.key(e.code)) {
         e.preventDefault(); e.stopPropagation(); if (!this.sel.isOpen) this.afterClose(); else this.renderPanel();
       }
@@ -61,14 +70,19 @@ export class RespawnMenu {
     return new RespawnMenu(host, selection, catalog, cloneNode(root), opts.savedLoadouts ?? initialLoadouts(inv.equipped));
   }
   get isOpen(): boolean { return this.sel.isOpen; }
-  open(): void { this.sel.open(); this.preset = this.saved.presets.findIndex(p => RESPAWN_SLOTS.every(slot => p.kit[slot] === this.sel.current()[slot])); this.overlay.hidden = false; this.changedSlot = null; this.renderPanel(); this.dialog.querySelector<HTMLButtonElement>('.kit-tab[aria-pressed=true]')?.focus(); this.gui.hide('Respawn_Wait'); if (document.pointerLockElement) document.exitPointerLock(); }
-  close(confirm: boolean): void { this.sel.close(confirm); this.afterClose(); }
+  open(): void { if (!this.canOpen) return; this.onOpen?.(); this.sel.open(); this.preset = this.saved.presets.findIndex(p => RESPAWN_SLOTS.every(slot => p.kit[slot] === this.sel.current()[slot])); this.overlay.hidden = false; this.changedSlot = null; this.renderPanel(); this.dialog.querySelector<HTMLButtonElement>('.kit-tab[aria-pressed=true]')?.focus(); this.gui.hide('Respawn_Wait'); if (document.pointerLockElement) document.exitPointerLock(); }
+  close(confirm: boolean): void {
+    if (confirm) this.queued.textContent = 'Next spawn: ' + (this.preset >= 0 ? this.saved.presets[this.preset].name : itemName(this.sel.current().primary).name);
+    this.sel.close(confirm); this.afterClose();
+  }
   private afterClose(): void {
     this.overlay.hidden = true;
     if (document.pointerLockElement !== document.body) { try { void lockPointer().catch(() => { document.getElementById('blocker')?.classList.remove('hidden'); }); } catch { document.getElementById('blocker')?.classList.remove('hidden'); } }
   }
   update(s: RespawnHudState): void {
-    this.canOpen = s.canOpen; if (!s.canOpen && this.sel.isOpen) this.close(false);
+    this.canOpen = s.canOpen;
+    this.shortcut.hidden = !s.canOpen || this.sel.isOpen;
+    this.queued.hidden = !s.canOpen || !this.sel.hasPending() || this.sel.isOpen; if (!s.canOpen && this.sel.isOpen) this.close(false);
     if (!this.sel.isOpen && !this.overlay.hidden) this.afterClose();
     this.gui.show('Respawn_Wait', s.dead && !this.sel.isOpen);
     if (s.dead) {
@@ -81,8 +95,8 @@ export class RespawnMenu {
   }
   private renderPanel(): void {
     this.signature = JSON.stringify([this.sel.current(), this.sel.weaponsFlag, this.sel.focus]);
-    const header = node('div', 'kit-dialog-header'); header.append(node('b', '', 'BLACKOUT'), node('span', '', 'Applies on next respawn'));
-    const title = node('div', 'kit-dialog-title', 'Choose your loadout');
+    const header = node('div', 'kit-dialog-header'); header.append(node('b', '', 'BLACKOUT'), node('span', '', 'Next spawn'));
+    const title = node('div', 'kit-dialog-title', 'Loadouts');
     const tabs = kitTabs(this.saved, this.preset, index => { this.preset = index; this.sel.selectKit(this.saved.presets[index].kit); this.changedSlot = null; this.renderPanel(); });
     const cards = kitCards(this.sel.current());
     cards.querySelectorAll<HTMLElement>('[data-slot]').forEach(card => {
@@ -98,7 +112,7 @@ export class RespawnMenu {
       select.onchange = () => { this.sel.selectItem(slot, Number(select.value)); this.preset = -1; this.renderPanel(); }; label.append(select); this.dialog.append(label);
     }
     if (this.sel.limited()) this.dialog.append(node('div', 'kit-error', 'Room weapon restrictions apply.'));
-    const footer = node('div', 'kit-dialog-footer'); footer.append(control('Cancel', () => this.close(false)), control('Confirm loadout', () => this.close(true), 'kit-confirm')); this.dialog.append(footer); paintKit(this.dialog);
+    const footer = node('div', 'kit-dialog-footer'); footer.append(withKey(control('Back to match', () => this.close(false)), 'Esc', 'Escape'), withKey(control('Use next spawn', () => this.close(true), 'kit-confirm'), 'Enter')); this.dialog.append(footer); paintKit(this.dialog);
   }
-  dispose(): void { this.abort.abort(); this.overlay.remove(); this.stage.destroy(); }
+  dispose(): void { this.abort.abort(); this.overlay.remove(); this.shortcut.remove(); this.queued.remove(); this.stage.destroy(); }
 }

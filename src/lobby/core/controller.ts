@@ -287,10 +287,10 @@ export class Lobby2017 {
     setPreviewEquip(() => this.previewEquip());
     startFpsProbe();
     setBugOpener(() => this.openBug());
-    // what the bug report says about the room (p2p_role / ping come from the battle shell through sendBugReport's `extra`)
+    // what the bug report says about the room (ping come from the battle shell through sendBugReport's `extra`)
     setBugContext(() => {
       const info = this.roomScreen?.room?.room;
-      return { room_id: info?.roomId ?? null, map: info ? stageName(info.mapId) : null, mode: info ? modeLabel(info.rule, info.stage, info.roomType) : null, p2p_role: "none" };
+      return { room_id: info?.roomId ?? null, map: info ? stageName(info.mapId) : null, mode: info ? modeLabel(info.rule, info.stage, info.roomType) : null };
     });
   }
 
@@ -765,7 +765,7 @@ export class Lobby2017 {
     if (r.ai && md.ai) r.ai.allies = cr.botAllies;
     r.changeRoomInfo({
       name: cr.name.trim() || r.room?.name, mapId: cr.map.mapId, rule: md.rule, stage: md.stage, roomType: md.roomType,
-      weaponsFlag: weaponsFlagFor(cr), killTime: cr.killTime, ai: md.ai ? { count: cr.botCount, level: cr.aiLevel } : undefined,
+      weaponsFlag: weaponsFlagFor(cr), killTime: cr.killTime, ai: md.ai ? { count: cr.botCount, level: cr.aiLevel, allies: cr.botAllies } : undefined,
       balanceType: md.ai ? 0 : cr.balance, slots: md.ai ? undefined : peopleOf(cr), limit: cr.limitEnter ? 1 : 0, watchRuleFlag: cr.watch,
       flag: ((r.room?.opts?.flag ?? 0) & ~STAGE_RANDOM_MAP) | randomFields(cr).flag, randomMaps: randomFields(cr).randomMaps,
       // the password can't be read back: unticked = clear it, ticked with a new one = set it, ticked and empty = keep the room's

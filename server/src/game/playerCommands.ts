@@ -1,24 +1,34 @@
 // Player commands, called by handleChat before the broadcast. The GM commands (":name",
 // gmCommands.ts) are a different prefix and untouched. The reply goes only to the author, as a line from "Server" (lobbyChatAck(0, "Server", 5)).
 // Everything is validated here again: the client only parses to open the right popup.
-//   /ajuda  /w <nick> <texto>  /r <texto>  /ping  /denunciar <nick> <hack|chat> [detalhe]  /votekick <nick> <hack|chat>
-//   /votelider [nick]  /sim  /nao  /bug
+//   /ajuda  /w <nick> <texto>  /r <texto>  /ping  /denunciar <nick> <hack|chat> [detalhe]  /bug
+//   (no vote kick / host vote: the room host kicks before a match; reports go to the admin page, web/adminReports.ts)
 //   /bloquear <nick>, /desbloquear <nick>: CLIENT-side filters, playerCommands returns false for them (handleChat drops them, isClientCommand)
 // A nick with spaces goes "in quotes". A nick is resolved by unique prefix among the players of the sender's room (exact match wins; an
 // ambiguous prefix is an error line), then by exact match among the players online.
 // /bug answers the line "\u0001BUG" (SOH + BUG): the client sees the prefix and opens the bug popup instead of printing it.
 import { config } from "../config.ts";
 import type { Account } from "../shared/account.ts";
-import { RoomState } from "./roomModel.ts";
-import * as rp from "./roomPackets.ts";
-import { handleRequestMain } from "./roomHandlers.ts";
+import { RoomState, type RoomModel } from "./roomModel.ts";
+import { roomOf } from "./roomHandlers.ts";
 import { banState, lastWhisperPartner, sendWhisper, serverReply, social } from "./socialHandlers.ts";
 import { PLAYER_HELP as HELP, cleanChatText, tokenize, type Token } from "./chatGuard.ts";
-import { KICK_ERR, castKickVote, startKickVote } from "./voteKick.ts";
-import { LEADER_ERR, LEADER_MIN_HUMANS, castLeaderVote, pingOf, startLeaderVote } from "./voteLeader.ts";
-import { activeVote, roomOf } from "./voteCommon.ts";
 import { REPORT_ERR, submitReport, type ReportKinds } from "./reports.ts";
 import type { GameClient } from "./gameServer.ts";
+
+/** Ping of <slot> for /ping: mean of what the other slots reported for it in 5146 SENDPING (0 / 255 = no data); the slot's own
+ * TIMERSYNC ping when nobody did [INFERIDO: the unit of the 5146 bytes is not decoded, treated as ms]. 255 = unknown. */
+export function pingOf(r: RoomModel, slot: number): number {
+  let sum = 0, n = 0;
+  for (const [from, b] of r.pingReports) {
+    const v = from === slot ? 0 : (b[slot] ?? 0);
+    if (v > 0 && v < 255) { sum += v; n++; }
+  }
+  if (n) return Math.round(sum / n);
+  if (r.pingReports.size > 0) return 255; // others measured the room and nobody saw this slot: unknown
+  const own = r.slots[slot]?.ping ?? 255;
+  return own > 0 ? own : 255;
+}
 
 /** The first line of the reply to /bug: the marker the client turns into the bug popup. */
 export const BUG_POPUP_LINE = "\u0001BUG";
@@ -61,38 +71,17 @@ export function resolveNick(p: Account, query: string, roomOnly = false): Target
   return { err: `Player '${query}' not found${roomOnly ? " in the room" : ""}.` };
 }
 
-const KICK_TEXT = (): Record<number, string> => ({
-  [KICK_ERR.fail]: "Could not start the vote.",
-  [KICK_ERR.active]: "A vote is already in progress.",
-  [KICK_ERR.cooldown]: "Wait 1 minute between votes.",
-  [KICK_ERR.rank]: `You must hold rank ${config.voteMinRank} or more to start a kick vote.`,
-  [KICK_ERR.voted]: "You have already voted.",
-  [KICK_ERR.fewPlayers]: "At least 4 human players are required in the match.",
-  [KICK_ERR.protectedTarget]: "This player cannot be kicked by vote.",
-});
-const LEADER_TEXT = (): Record<number, string> => ({
-  [LEADER_ERR.fail]: "Could not start the vote.",
-  [LEADER_ERR.active]: "A vote is already in progress.",
-  [LEADER_ERR.cooldown]: "Wait 2 minutes between host votes.",
-  [LEADER_ERR.rank]: `You must hold rank ${config.voteMinRank} or more to vote for a new host.`,
-  [LEADER_ERR.voted]: "You have already voted.",
-  [LEADER_ERR.fewPlayers]: `Requires at least ${LEADER_MIN_HUMANS} human players in the match.`,
-  [LEADER_ERR.badTarget]: "This player cannot become the new host.",
-  [LEADER_ERR.highPing]: "This player's ping is too high to become host.",
-  [LEADER_ERR.rejected]: "Vote rejected.",
-});
 const REPORT_TEXT = (): Record<number, string> => ({
   [REPORT_ERR.noTickets]: `No report tickets (${config.reportTickets} every 24 h).`,
-  [REPORT_ERR.rank]: `You must hold rank ${config.reportMinRank} or higher to submit a report.`,
   [REPORT_ERR.duplicate]: "You have already reported this player.",
   [REPORT_ERR.fail]: "Could not submit the report.",
 });
 
-/** "hack" / "chat" -> report kinds + the vote motive (0 chat, 1 hack [INFERIDO]); null when it is neither. */
-export function parseKind(w: string | undefined): { kinds: ReportKinds; motive: number } | null {
+/** "hack" / "chat" -> report kinds; null when it is neither. */
+export function parseKind(w: string | undefined): { kinds: ReportKinds } | null {
   const k = fold(w ?? "");
-  if (k === "hack") return { kinds: { chat: false, hack: true }, motive: 1 };
-  if (k === "chat") return { kinds: { chat: true, hack: false }, motive: 0 };
+  if (k === "hack") return { kinds: { chat: false, hack: true } };
+  if (k === "chat") return { kinds: { chat: true, hack: false } };
   return null;
 }
 
@@ -147,48 +136,6 @@ export async function playerCommands(p: Account, text: string): Promise<boolean>
       const res = await submitReport(p, r.acc, k.kinds, cmd.rest(1));
       if (res.err !== 0) say(REPORT_TEXT()[res.err] ?? REPORT_TEXT()[REPORT_ERR.fail]);
       else say(res.ignored ? "Report ignored: you cannot report yourself or a GM." : `Report submitted against ${r.acc.nickname}. Reports remaining: ${res.left}.`);
-      return true;
-    }
-    case "votekick": {
-      if (!room || room.state !== RoomState.BATTLE) { say("Kick voting is only available during a match."); return true; }
-      if (a.length < 2) { say("Usage: /votekick <nick> <hack|chat>"); return true; }
-      const k = parseKind(a[1].value);
-      if (!k) { say("Invalid reason: use hack or chat."); return true; }
-      const r = resolveNick(p, a[0].value, true);
-      if ("err" in r) { say(r.err); return true; }
-      let acked = false;
-      const err = startKickVote(p, r.acc.slotId, k.motive, () => { acked = true; client?.session.send(rp.errAck(5191, 0)); });
-      if (!acked) client?.session.send(rp.errAck(5191, err));
-      say(err === 0 ? `Kick vote started against ${r.acc.nickname}. Vote with /sim or /nao.` : KICK_TEXT()[err] ?? KICK_TEXT()[KICK_ERR.fail]);
-      return true;
-    }
-    case "votelider": {
-      if (!room) { say("You must be in a room."); return true; }
-      if (room.state === RoomState.READY) {
-        // out of battle: 3611 REQUEST_MAIN, a vote to take the leadership for yourself
-        const r = a.length ? resolveNick(p, a[0].value, true) : { acc: p };
-        if ("err" in r) { say(r.err); return true; }
-        if (r.acc.playerId !== p.playerId) { say("In a room, /votelider requests host status for yourself."); return true; }
-        if (room.leader === p.slotId) { say("You are already the host."); return true; }
-        if (client) handleRequestMain(client);
-        say("Host request sent to the room.");
-        return true;
-      }
-      if (room.state !== RoomState.BATTLE) { say("Host voting is only available in a room or during a match."); return true; }
-      let slot = 255;
-      if (a.length) { const r = resolveNick(p, a[0].value, true); if ("err" in r) { say(r.err); return true; } slot = r.acc.slotId; }
-      let acked = false;
-      const err = startLeaderVote(p, slot, () => { acked = true; client?.session.send(rp.errAck(9011, 0)); });
-      if (!acked) client?.session.send(rp.errAck(9011, err));
-      say(err === 0 ? "Host vote started. Vote with /sim or /nao." : LEADER_TEXT()[err] ?? LEADER_TEXT()[LEADER_ERR.fail]);
-      return true;
-    }
-    case "sim": case "nao": {
-      const v = room ? activeVote(room) : null;
-      if (!room || !v) { say("No vote in progress."); return true; }
-      const yes = cmd.name === "sim";
-      const err = v.kind === "kick" ? castKickVote(p, yes) : castLeaderVote(p, yes);
-      say(err === 0 ? "Vote recorded." : err === KICK_ERR.voted ? "You have already voted." : "You cannot vote now.");
       return true;
     }
     default:

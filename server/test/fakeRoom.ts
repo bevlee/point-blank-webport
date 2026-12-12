@@ -1,8 +1,9 @@
-// Offline fixtures for the chat / vote tests: a real RoomModel with fake accounts that record every packet they are sent.
+import { fromServerMatch } from "../src/game/roomHandlers.ts";
+// Offline fixtures for the chat / report tests: a real RoomModel with fake accounts that record every packet they are sent.
+import { PlayerMissions, PlayerStatistic } from "../src/shared/models.ts";
 import type { Account } from "../src/shared/account.ts";
 import { RoomModel, RoomState, SlotState } from "../src/game/roomModel.ts";
 import type { ChannelModel } from "../src/game/channel.ts";
-import { clock } from "../src/game/voteCommon.ts";
 
 export interface Sent { to: bigint; op: number; bytes: Uint8Array }
 export interface Fixture { room: RoomModel; accounts: Account[]; sent: Sent[]; ops(op: number, to?: bigint): Sent[]; clear(): void }
@@ -25,6 +26,7 @@ export function chatText(b: Uint8Array): string {
 
 export function fakeAccount(pid: number, nick: string, sent: Sent[], opts: Partial<{ rank: number; gm: boolean }> = {}): Account {
   const a = {
+    mission: new PlayerMissions(), statistic: new PlayerStatistic(), exp: 0, gold: 0, cash: 0,
     playerId: BigInt(pid), nickname: nick, rank: opts.rank ?? 10, slotId: -1, room: null, isOnline: true, antiKickGM: false,
     report: { ticketCount: 3, reportedCount: 0 }, hideGMcolor: false, nickColor: 0, last: {} as Record<string, number>,
     session: { sessionId: pid, playerId: BigInt(pid) }, status: { roomId: 0 }, friends: [],
@@ -62,19 +64,11 @@ export function battleRoom(n: number, opts: { rank?: number } = {}): Fixture {
   return { room, accounts, sent, ops: (op, to) => sent.filter((x) => x.op === op && (to === undefined || x.to === to)), clear: () => { sent.length = 0; } };
 }
 
-/** Manual clock + timers for clock (voteCommon). */
-export function manualClock() {
-  let now = 1_000_000;
-  const timers: { at: number; fn: () => void; id: number; live: boolean }[] = [];
-  let seq = 0;
-  clock.now = () => now;
-  clock.setTimer = (fn, ms) => { const t = { at: now + ms, fn, id: ++seq, live: true }; timers.push(t); return t as unknown as ReturnType<typeof setTimeout>; };
-  clock.clearTimer = (h) => { (h as unknown as { live: boolean }).live = false; };
-  return {
-    advance(ms: number) {
-      now += ms;
-      for (const t of timers.filter((x) => x.live && x.at <= now).sort((a, b) => a.at - b.at)) { t.live = false; t.fn(); }
-    },
-    pending: () => timers.filter((t) => t.live).length,
-  };
+/** A death emitted by the server match core, through the real Game scoring boundary. */
+export function coreDeath(room: RoomModel, killer: number, victim: number, weapon = 105007, deathType = 1): void {
+  fromServerMatch(room, {
+    t: "death", room: { roomId: room.roomId, channelId: room.channelId, serverId: room.serverId, uniqueRoomId: room.uniqueRoomId, roomSeed: room.seed },
+    killerSlot: killer, objectId: 0, weaponId: weapon, killerPos: [0, 0, 0],
+    deaths: [{ slot: victim, weaponClass: 5, deathType, pos: [0, 0, 0], assistSlot: killer }],
+  });
 }

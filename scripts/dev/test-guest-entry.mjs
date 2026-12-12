@@ -1,0 +1,90 @@
+// Run against guest-ui.fixture.mjs and local Vite on 18001. PB_PLAYWRIGHT_MODULE may select an installed Playwright.
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import path from 'node:path';
+const { chromium } = await import(process.env.PB_PLAYWRIGHT_MODULE ?? 'playwright');
+const output = path.resolve(`.audit/game-verify/guest-entry-${Date.now()}`);
+await fs.mkdir(output, { recursive: true });
+const browser = await chromium.launch({ headless: true });
+const context = await browser.newContext({ viewport: { width: 1280, height: 800 }, recordVideo: { dir: output, size: { width: 1280, height: 800 } } });
+const page = await context.newPage();
+const errors = []; const actions = [];
+page.on('pageerror', error => errors.push(error.message));
+const shot = async name => { await page.screenshot({ path: path.join(output, name + '.png') }); actions.push({ name, time: Date.now() }); };
+const lobbyReady = async () => {
+  await page.waitForSelector('[data-name="lbCreate"]', { timeout: 30000 });
+  await page.locator('[data-name="cxMsgWin"]').waitFor({ state: 'hidden', timeout: 30000 });
+};
+try {
+  const base = 'http://127.0.0.1:8090';
+  const tag = Date.now().toString(36);
+  const taken = `Taken${tag}`;
+  const seeded = await fetch(base + '/api/guest', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: taken }) });
+  assert.equal(seeded.status, 200);
+  const first = page.waitForResponse(response => response.url().endsWith('/api/session'));
+  await page.goto('http://127.0.0.1:18001/');
+  assert.equal((await (await first).json()).kind, 'choose-name');
+  await page.getByRole('heading', { name: 'Choose your name', exact: true }).waitFor();
+  await shot('01-choose-name');
+  await page.getByRole('button', { name: 'Existing PB account', exact: true }).click();
+  await page.getByRole('button', { name: 'BACK TO GUEST' }).waitFor();
+  await shot('02-existing-account');
+  await page.getByRole('button', { name: 'BACK TO GUEST' }).click();
+  await page.getByRole('heading', { name: 'Choose your name', exact: true }).waitFor();
+  await page.getByLabel('Player name', { exact: true }).fill(taken.toLowerCase());
+  await page.getByRole('button', { name: 'Start playing', exact: true }).click();
+  await page.getByText('That name is taken. Try another.', { exact: true }).waitFor();
+  await shot('03-name-taken');
+  const playerName = `Player${tag}`;
+  await page.getByLabel('Player name', { exact: true }).fill(playerName);
+  const created = page.waitForResponse(response => response.url().endsWith('/api/session'));
+  await page.getByRole('button', { name: 'Start playing', exact: true }).click();
+  const identity = await (await created).json();
+  assert.equal(identity.kind, 'guest'); assert.equal(identity.nickname, playerName);
+  const linkButton = () => page.getByRole('button', { name: 'Link Bevsoft to play on multiple devices', exact: true });
+  await linkButton().waitFor(); await lobbyReady();
+  await shot('04-guest-lobby');
+  await linkButton().click();
+  await page.getByRole('heading', { name: 'Link Bevsoft', exact: true }).waitFor();
+  await page.getByText('Sign in with Bevsoft to keep your progress across multiple devices.', { exact: true }).waitFor();
+  await shot('05-link-bevsoft');
+  await page.getByRole('button', { name: 'Back to game', exact: true }).click();
+  const resumed = page.waitForResponse(response => response.url().endsWith('/api/session'));
+  await page.reload();
+  assert.equal((await (await resumed).json()).playerId, identity.playerId);
+  await linkButton().waitFor();
+  await lobbyReady();
+  await shot('04-returning-guest');
+
+  await page.route('**/api/session', route => route.fulfill({ status: 503, contentType: 'application/json', body: JSON.stringify({ error: 'Bevsoft is unavailable in this test.' }) }), { times: 1 });
+  await page.reload();
+  await page.getByRole('heading', { name: 'Could not connect' }).waitFor();
+  await shot('05-unavailable');
+  const fallback = page.waitForResponse(response => response.url().endsWith('/api/guest'));
+  await page.getByRole('button', { name: 'Continue as guest', exact: true }).click();
+  assert.equal((await (await fallback).json()).playerId, identity.playerId);
+  await linkButton().waitFor();
+  await lobbyReady();
+  await shot('06-guest-fallback');
+
+  await linkButton().click();
+  const upgraded = page.waitForResponse(response => response.url().endsWith('/api/session'));
+  await page.getByRole('link', { name: 'Sign in with Bevsoft', exact: true }).click();
+  const linked = await (await upgraded).json();
+  assert.equal(linked.kind, 'bevsoft'); assert.equal(linked.playerId, identity.playerId);
+  await lobbyReady();
+  await page.getByText('Bevsoft linked', { exact: true }).waitFor();
+  assert.equal(linked.nickname, playerName);
+  await shot('07-linked-account');
+  await shot('08-back-to-lobby');
+  assert.deepEqual(errors, []);
+  await fs.writeFile(path.join(output, 'observations.json'), JSON.stringify({ playerId: identity.playerId, errors, actions }, null, 2));
+  console.log(output);
+} catch (error) {
+  await shot('failed');
+  await fs.writeFile(path.join(output, 'failed.txt'), String(error) + '\n' + await page.locator('body').innerText());
+  throw error;
+} finally {
+  await context.close(); await browser.close();
+  await fs.writeFile(path.join(output, 'errors.json'), JSON.stringify(errors, null, 2));
+}

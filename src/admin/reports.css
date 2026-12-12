@@ -1,0 +1,24 @@
+/* [RECRIADO] /admin reports page: the match menu palette (game/matchMenu.css) */
+:root { color-scheme: dark; }
+body { margin: 0; min-height: 100vh; background: #0f140d; color: #eceee0; font: 14px/1.45 'Segoe UI', Tahoma, sans-serif; }
+#admin { max-width: 1100px; margin: 0 auto; padding: 32px 20px; }
+h1 { margin: 0; font-size: 24px; font-weight: 750; }
+header { display: flex; align-items: baseline; gap: 12px; margin-bottom: 18px; }
+.count { color: #a6aa96; font-size: 13px; }
+.state { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; }
+.state p { margin: 0; color: #a6aa96; }
+.action { display: inline-block; padding: 9px 16px; border-radius: 3px; border: 1px solid #9c7c27; background: linear-gradient(#edc95b, #d9ae35); color: #1b2312; font-weight: 700; text-decoration: none; }
+.action:focus-visible { outline: 2px solid #e5b841; outline-offset: 3px; }
+table { width: 100%; border-collapse: collapse; background: #1b2317; border: 1px solid #465039; border-radius: 4px; overflow: hidden; }
+th, td { text-align: left; padding: 10px 12px; border-bottom: 1px solid #2c3526; vertical-align: top; }
+th { color: #a6aa96; font-size: 11px; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; background: #20291b; }
+tr:last-child td { border-bottom: 0; }
+td.when { white-space: nowrap; color: #a6aa96; }
+td.nick { font-weight: 600; }
+td.none { color: #6b705f; }
+@media (max-width: 640px) {
+  thead { display: none; }
+  table, tbody, tr, td { display: block; }
+  tr { padding: 10px 12px; border-bottom: 1px solid #2c3526; }
+  td { padding: 2px 0; border: 0; }
+}

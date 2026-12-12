@@ -22,6 +22,25 @@ spec:
         runAsGroup: 1000
         fsGroup: 1000
         seccompProfile: {type: RuntimeDefault}
+      initContainers:
+        - name: fetch-assets
+          image: docker.io/bevdev1/pb
+          command: [node, /app/deploy/bootstrap-assets.mjs]
+          env:
+            - name: PB_ASSETS_ARCHIVE_URL
+              valueFrom:
+                secretKeyRef: {name: pb-authority-assets-20261124, key: url}
+            - {name: PB_ASSETS_ARCHIVE_SHA256, value: 'da5aa2a72be528d8f17b13579d847aa78016ccb233ee3fbc0f77a9677a73a3f3'}
+            - {name: PB_ASSETS_DIR, value: /cache/files}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          resources:
+            requests: {cpu: 100m, memory: 64Mi, ephemeral-storage: 2Gi}
+            limits: {cpu: '1', memory: 256Mi, ephemeral-storage: 3Gi}
+          volumeMounts:
+            - {name: assets, mountPath: /cache}
       containers:
         - name: backend
           image: docker.io/bevdev1/pb
@@ -31,10 +50,11 @@ spec:
               valueFrom:
                 secretKeyRef: {name: pb-db, key: url}
             - {name: PB_WEB_ORIGINS, value: 'https://pb.bevsoft.com'}
+            - {name: PB_SHARED_AUTH_URL, value: 'https://auth.bevsoft.com'}
             - {name: PB_TRUST_PROXY, value: '1'}
             - {name: PB_IDLE_KICK_MIN, value: '0'}
-          envFrom:
-            - secretRef: {name: pb-turn}
+            # map collision for the match's wall / movement checks (server/src/match/mapAssets.ts)
+            - {name: PB_ASSETS_DIR, value: /game-assets}
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
@@ -54,6 +74,7 @@ spec:
             periodSeconds: 15
           volumeMounts:
             - {name: backend-tmp, mountPath: /tmp}
+            - {name: assets, mountPath: /game-assets, subPath: files, readOnly: true}
         - name: frontend
           image: docker.io/bevdev1/pb
           command: [nginx, -c, /app/deploy/kubernetes-nginx.conf, -g, 'daemon off;']
@@ -73,11 +94,11 @@ spec:
             periodSeconds: 15
           volumeMounts:
             - {name: frontend-tmp, mountPath: /tmp}
-            - {name: assets, mountPath: /game-assets, readOnly: true}
+            - {name: assets, mountPath: /game-assets, subPath: files, readOnly: true}
       volumes:
         - name: backend-tmp
           emptyDir: {sizeLimit: 64Mi}
         - name: frontend-tmp
           emptyDir: {sizeLimit: 64Mi}
         - name: assets
-          persistentVolumeClaim: {claimName: pb-assets}
+          emptyDir: {sizeLimit: 3Gi}

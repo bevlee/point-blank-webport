@@ -17,6 +17,7 @@ import { applyPbCharaLighting, createPbMtl, disposePbMtl, loadPbLighting, pbLigh
 /** the panel shows the body ~700 px tall: full textures, unless "Texturas leves" is on */
 export const charaLod = (): "lod" | "full" => (getSettings().lowTextures ? "lod" : "full");
 import { attachHeadgear, equipKey, type HeadEquip } from "../../game/charEquip.ts";
+import { toPage } from "../../ui/viewport.ts";
 
 /** Stage whose lighting.json + env_ref.dds light the lobby body when no match has loaded one [RECRIADO: the original's showroom light is not analysed] */
 const LOBBY_LIGHT_MAP = "nstation";
@@ -96,14 +97,15 @@ export class ItemPreview {
     // window-level move/up: the lobby view re-appends the canvas on every apply(), which drops pointer capture mid-drag
     const move = (e: PointerEvent) => {
       if (this.dragX === null) return;
-      const dx = (e.clientX - this.dragX) * 0.012;
+      const p = toPage(e.clientX, e.clientY);
+      const dx = (p.x - this.dragX) * 0.012;
       if (this.free) {
         // loose items: trackball, every direction (world-axis turns premultiplied)
-        const dy = (e.clientY - this.dragY) * 0.012;
+        const dy = (p.y - this.dragY) * 0.012;
         this.holder.quaternion.premultiply(new THREE.Quaternion().setFromEuler(new THREE.Euler(dy, dx, 0)));
       } else this.holder.rotation.y += dx;
-      this.dragX = e.clientX;
-      this.dragY = e.clientY;
+      this.dragX = p.x;
+      this.dragY = p.y;
     };
     const release = () => {
       if (this.dragX === null) return;
@@ -116,8 +118,9 @@ export class ItemPreview {
     this.el.addEventListener("pointerdown", (e) => {
       e.preventDefault();
       e.stopPropagation();
-      this.dragX = e.clientX;
-      this.dragY = e.clientY;
+      const p = toPage(e.clientX, e.clientY);
+      this.dragX = p.x;
+      this.dragY = p.y;
       this.el.style.cursor = "grabbing";
       window.addEventListener("pointermove", move);
       window.addEventListener("pointerup", release);

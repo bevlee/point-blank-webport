@@ -13,7 +13,7 @@ const hex = (b: Uint8Array) => Buffer.from(b).toString("hex");
 const bytes = (h: string) => Uint8Array.from(Buffer.from(h, "hex"));
 const KEY = { uniqueRoomId: 0x00101005, roomSeed: 0x02401004 };
 /** Settings.ini as deployed for the dedicated server (AntiScript = False): the port's own behaviour, nochecks */
-const SERVER_MATCH = { antiScript: false, checkLoadout: false, fireRateCap: false };
+const SERVER_MATCH = { antiScript: false, checkLoadout: false, fireRateCap: false, hitGeometry: false, moveCheck: false };
 
 test("BaseWriteCode + EncryptServerToClient reproduce the C# S->C datagram byte for byte", () => {
   const dg = bytes(v.s2cDatagram);
@@ -95,126 +95,11 @@ test("a stale respawn counter makes the shooter's User hits invalid (RespawnIsVa
   assert.equal(ok.find((a) => a.slot === 1 && a.hp !== undefined)!.hp, 90);
 });
 
-// ---- host handoff: MatchCore.snapshot() / restore()
+// ---- shared match data
 
 const mapData = JSON.parse(readFileSync(new URL("../data/matchData.json", import.meta.url), "utf8")) as MatchData;
 // Metro TDM seed (map 36, rule 1, DeathMatch 4): MapStructure objects load at the first respawn
 const MAP_KEY = { uniqueRoomId: (1 << 20) | 7, roomSeed: (36 << 20) | (1 << 12) | 4 };
-const WEAPONS = { primary: 100003001, secondary: 601002003, melee: 702001001, explosive: 803007001, special: 904007002 };
-const norm = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
-
-/** a core with 2 registered, respawned players; slot 1 took a 30 damage hit from slot 0 */
-function playedCore(now: () => number, sent: { peer: string; data: Uint8Array }[], game: GameSyncOut[] = []): MatchCore {
-  const core = new MatchCore({ send: (peer, data) => sent.push({ peer, data }), game: (m) => game.push(m) }, { now, data: mapData, config: SERVER_MATCH });
-  core.receive("a", buildHandshake(65, 0, 1, MAP_KEY));
-  core.receive("b", buildHandshake(65, 1, 2, MAP_KEY));
-  for (const [slot, acc] of [[0, 1], [1, 2]]) core.respawnSync({ ...MAP_KEY, startTick: now() - 8000, type: 0, round: 1, slot, respawnCount: 4, accountId: acc, charaId: 602002, weapons: WEAPONS, accessory: 0 });
-  return core;
-}
-const userHit = (from: number, victim: number, damage: number, accountId: number, respawn = 4) =>
-  buildGameData({ slot: from, time: 1, round: 0, respawn, roundNumber: 0, accountId, unk1: 0 },
-    encodeUserAction(from, { hits: [{ start: [0, 1.5, 0], end: [1, 1.5, 0], victimSlot: victim, damage, part: 1, objectType: 1, weaponId: WEAPONS.primary }] }), MAP_KEY);
-const hpOf = (out: Uint8Array, slot: number) => decodeActions(decodeServerGameData(out)!.actions).find((a) => a.slot === slot && a.hp !== undefined && !a.posRot)?.hp;
-
-test("snapshot() is JSON / structured-clone safe and restore() gives back the same state", () => {
-  const sent: { peer: string; data: Uint8Array }[] = [];
-  const now = () => 2_000_000;
-  const a = playedCore(now, sent);
-  a.receive("a", userHit(0, 1, 30, 1));
-  assert.equal(a.rooms[0].players[1].life, 70);
-  a.rooms[0].players[1].position = { x: 0x3c00, y: 0x4000, z: 0x4200 };
-  a.rooms[0].bombPosition = { x: 1, y: 2, z: 3 };
-  a.rooms[0].hasC4 = true;
-  a.rooms[0].dropCounter = 9;
-
-  const snap = a.snapshot();
-  assert.equal(snap.v, 1);
-  assert.deepEqual(norm(snap), snap, "survives JSON (no Map / undefined / class instance)");
-  assert.deepEqual(structuredClone(snap), snap, "survives structuredClone (postMessage to the Worker)");
-  const room = snap.rooms[0];
-  assert.ok(room.objects.length > 0 && room.objects.every((o) => o.model), "the map objects of MapStructure.xml are in it");
-  assert.equal(room.players[1].life, 70);
-  assert.equal(room.players[1].maxLife, 100);
-  assert.equal(room.players[1].dead, false);
-  assert.equal(room.players[0].equip!.wpnPrimary, WEAPONS.primary);
-  assert.equal(room.players[1].respawnByServer, 4);
-  assert.deepEqual([room.players[0].connected, room.players[1].connected, room.players[2].connected], [true, true, false]);
-
-  const b = new MatchCore({ send() {} }, { now, data: mapData });
-  const r = b.restore(structuredClone(snap));
-  assert.deepEqual(r.slots, [0, 1]);
-  assert.equal(r.startTick, room.lastStartTick);
-  assert.deepEqual(b.snapshot(), snap, "restore -> snapshot is the identity");
-  assert.ok(b.rooms[0].players.every((p) => p.client === null), "no peer is carried over: guests register again");
-  assert.ok(b.rooms[0].objects.filter((o) => o.model).length === room.objects.length, "object models are tied to the map again");
-  assert.throws(() => b.restore(snap), /fresh core/);
-  assert.throws(() => new MatchCore({ send() {} }).restore({ ...snap, v: 99 }), /version 99/);
-});
-
-test("a tick after restore behaves like the original core (hp kept through the re-register, damage continues)", () => {
-  const sentA: { peer: string; data: Uint8Array }[] = [];
-  const a = playedCore(() => 3_000_000, sentA);
-  a.receive("a", userHit(0, 1, 30, 1));
-  const snap = a.snapshot();
-
-  // the new host: a fresh core from the snapshot, then the guests REGISTER (65) from their new links
-  const sentB: { peer: string; data: Uint8Array }[] = [];
-  const b = new MatchCore({ send: (peer, data) => sentB.push({ peer, data }) }, { now: () => 3_000_000, data: mapData, config: SERVER_MATCH });
-  b.restore(snap);
-  b.receive("x", buildHandshake(65, 0, 1, MAP_KEY));
-  b.receive("y", buildHandshake(65, 1, 2, MAP_KEY));
-  assert.deepEqual(sentB.map((s) => [s.peer, s.data[0]]), [["x", 66], ["y", 66]], "CONNECT to both");
-  const pb = b.rooms[0].players;
-  assert.equal(pb[1].life, 70, "the re-register did not reset the restored slot (ProcessUnregister_65's !Integrity reset)");
-  assert.equal(pb[1].respawnByServer, 4);
-  assert.equal(pb[0].client, "x");
-
-  // the same next hit on both cores: same outcome (70 - 30 = 40)
-  sentA.length = 0; sentB.length = 0;
-  a.receive("a", userHit(0, 1, 30, 1));
-  b.receive("x", userHit(0, 1, 30, 1));
-  assert.equal(hpOf(sentA.find((s) => s.peer === "b")!.data, 1), 40);
-  assert.equal(hpOf(sentB.find((s) => s.peer === "y")!.data, 1), 40, "restored core: 70 -> 40, not 100 -> 70");
-  // and a kill reaches Game from the restored core
-  const game: GameSyncOut[] = [];
-  (b as unknown as { out: { game: (m: GameSyncOut) => void } }).out.game = (m) => game.push(m);
-  b.receive("x", userHit(0, 1, 60, 1));
-  assert.equal(b.rooms[0].players[1].dead, true);
-  assert.equal(game.find((g) => g.t === "death")?.t, "death");
-  // a hit with a stale respawn counter is still refused (RespawnIsValid state survived)
-  sentB.length = 0;
-  b.receive("y", userHit(1, 0, 10, 2, 3));
-  assert.equal(b.rooms[0].players[0].life, 100);
-});
-
-test("restore() keeps ages, not clocks: the new host's clock may be anywhere", () => {
-  let nowA = 5_000_000;
-  const a = playedCore(() => nowA, []);
-  nowA += 1500;
-  const snap = a.snapshot();
-  const b = new MatchCore({ send() {} }, { now: () => 90_000_000, data: mapData });
-  const r = b.restore(snap);
-  const s2 = b.snapshot();
-  assert.equal(s2.now, 90_000_000);
-  assert.equal(s2.now - s2.rooms[0].startTime, snap.now - snap.rooms[0].startTime, "StartTime is as old as before");
-  assert.equal(r.startTick, s2.rooms[0].lastStartTick);
-  const withUse = snap.rooms[0].objects.find((o) => o.useDate !== 0);
-  if (withUse) assert.equal(s2.now - s2.rooms[0].objects.find((o) => o.id === withUse.id)!.useDate, snap.now - withUse.useDate, "object animation clocks keep their age");
-  assert.equal(s2.rooms[0].lastObjsSync === 0, snap.rooms[0].lastObjsSync === 0);
-});
-
-test("a RESPAWN_ACK parked for an unregistered slot survives the handoff", () => {
-  const a = new MatchCore({ send() {} }, { now: () => 7_000_000, data: mapData });
-  a.receive("a", buildHandshake(65, 0, 1, MAP_KEY));
-  a.respawnSync({ ...MAP_KEY, startTick: 6_990_000, type: 0, round: 1, slot: 1, respawnCount: 2, charaId: 602002, weapons: WEAPONS }); // slot 1 not registered: parked
-  const snap = a.snapshot();
-  assert.equal(snap.pendingRespawn.length, 1);
-  const b = new MatchCore({ send() {} }, { now: () => 7_000_500, data: mapData });
-  b.restore(snap);
-  b.receive("y", buildHandshake(65, 1, 2, MAP_KEY));
-  assert.equal(b.rooms[0].players[1].respawnByServer, 2, "applied on register, as in the original core");
-});
-
 // ----anti-cheat: every rule lets an honest case through and
 // drops a forged one. The web client's hits are ObjectType.UserObject: Server.Match relays them untouched and the victim
 // applies them, so a dropped hit is one missing from the relayed record.
@@ -233,7 +118,7 @@ const concat = (parts: Uint8Array[]) => {
 };
 type Loadout = Partial<{ primary: number; secondary: number; melee: number; explosive: number; special: number }>;
 
-/** a P2P core as runtime.ts builds it: peer "host" = the leader's own link (slot 0), "g<slot>" = a guest */
+/** a server core with delegated AI seats: peer "host" = the leader's own link (slot 0), "g<slot>" = a guest */
 class Bench {
   t = 20_000_000;
   sent: { peer: string; data: Uint8Array }[] = [];
@@ -244,7 +129,7 @@ class Bench {
   constructor(key = MAP_KEY, config: Partial<typeof DEFAULT_CONFIG> = {}) {
     this.key = key;
     this.core = new MatchCore({ send: (peer, data) => this.sent.push({ peer, data }), kick: (peer) => this.kicks.push(peer), warn: (l) => this.warns.push(l) },
-      { now: () => this.t, data: mapData, hostPeer: (p) => p === "host", config });
+      { now: () => this.t, data: mapData, config });
   }
   peer(slot: number): string { return slot === 0 ? "host" : `g${slot}`; }
   join(slot: number, w: Loadout = {}): void {
@@ -297,13 +182,13 @@ test("(a) damage: honest maximum passes, inflated damage is dropped", () => {
   assert.ok(b.warns.some((l) => /slot 0: hit 37 part 1 with 103004/.test(l)), b.warns.join("\n"));
 });
 
-test("(a) a record that breaks a prop may carry its car blast; without the break it may not", () => {
+test("(a) a client prop-break notification cannot authorize extra car-blast damage", () => {
   const b = new Bench({ uniqueRoomId: MAP_KEY.uniqueRoomId, roomSeed: (6 << 20) | (1 << 12) | 4 }); // a map with exploding cars
   assert.equal(mapData.propBlast![6], 100);
   b.join(0); b.join(1, { secondary: PISTOL }); b.join(2);
   const car: Hit = { victim: 0x8000 + 3, damage: 1, weapon: PISTOL, objectType: 3 }; // battle.ts prop break
   assert.equal(b.hits(1, { victim: 2, damage: 90, weapon: PISTOL }).length, 0, "pistol 25: 90 is no bullet");
-  assert.equal(b.hits(1, { victim: 2, damage: 90, weapon: PISTOL }, car).length, 2, "the car's blast rides the record that breaks it");
+  assert.equal(b.hits(1, { victim: 2, damage: 90, weapon: PISTOL }, car).length, 0, "only a server-confirmed prop explosion can apply blast damage");
 });
 
 test("(b) loadout: the RESPAWN's items (by name group), Dual swap, defaults and dropped pick-ups pass; any other weapon is dropped", () => {
@@ -335,14 +220,14 @@ test("(b) the active client's Claymore hits pass in the explosive slot and over-
   assert.equal(b.hits(1, { victim: 0, damage: 2047, weapon: claymore }).length, 0);
 });
 
-test("(b) a guest's record for another slot is dropped; the host's AI seats pass (and are checked)", () => {
+test("(b) all clients, including the leader, may only send their own slot", () => {
   const b = new Bench();
   b.join(0, { primary: K2 }); b.join(1, { primary: K2 }); b.join(2, { primary: K2 });
   const forged = b.send(1, [1, { hp: 100 }], [2, { hits: [webHit({ victim: 0, damage: 30, weapon: K2 })] }]);
   assert.ok(forged.some((a) => a.slot === 1) && !forged.some((a) => a.slot === 2), "slot 1 may not speak for slot 2");
   // the host's bot in seat 5 (no RESPAWN): legacy WEAPON_IDS K-2 id, damage still capped
   const bot = (damage: number) => b.send(0, [0, { hp: 100 }], [5, { hits: [webHit({ victim: 1, damage, weapon: 100003001 })] }]).find((a) => a.slot === 5)?.hits ?? [];
-  assert.equal(bot(27).length, 1);
+  assert.equal(bot(27).length, 0);
   assert.equal(bot(300).length, 0);
 });
 
@@ -375,7 +260,7 @@ test("(c) fire rate: K-2 at twice its rate loses the excess, not a strike", () =
   assert.deepEqual(b.kicks, [], "jitter can bunch honest hits: the rate never strikes");
 });
 
-test("strikes: strikeLimit hard rejections drop the guest and its slot may not register again; the host is never dropped", () => {
+test("strikes: strikeLimit hard rejections drop the guest and its slot may not register again; the leader is subject to the same limit", () => {
   const b = new Bench(MAP_KEY, { strikeLimit: 3 });
   b.join(0, { primary: K2 }); b.join(1, { primary: K2 });
   for (let i = 0; i < 2; i++) b.hits(1, { victim: 0, damage: 500, weapon: K2 });
@@ -388,9 +273,24 @@ test("strikes: strikeLimit hard rejections drop the guest and its slot may not r
   b.core.receive("g1b", buildHandshake(65, 1, 2, MAP_KEY));
   assert.equal(b.sent.length, 0, "no CONNECT for the dropped slot");
   for (let i = 0; i < 10; i++) b.hits(0, { victim: 1, damage: 500, weapon: K2 });
-  assert.deepEqual(b.kicks, ["g1"], "the leader's own link passes the checks but is never dropped");
-  // the strike state and the loadouts cross a host handoff
-  const snap = b.core.snapshot();
-  assert.deepEqual(snap.rooms[0].kicked, [1]);
-  assert.ok(snap.rooms[0].players[0].loadout!.includes(K2));
+  assert.deepEqual(b.kicks, ["g1", "host"], "the leader is dropped under the same strike limit");
+
+});
+
+test('late reliable hits retain events without rolling the actor position backwards', () => {
+  const sent: { peer: string; data: Uint8Array; rel: boolean }[] = [];
+  const now = 1_000_000;
+  const core = new MatchCore({ send: (peer, data, rel) => sent.push({ peer, data, rel }) }, { now: () => now, config: SERVER_MATCH });
+  core.receive('a', buildHandshake(65, 3, 42, KEY)); core.receive('b', buildHandshake(65, 2, 7, KEY));
+  for (const [slot, accountId] of [[3,42],[2,7]]) core.respawnSync({ ...KEY, startTick: now - 5000, type: 0, round: 1, slot, respawnCount: 1, accountId, charaId: 602002 });
+  const fresh = buildGameData({slot:3,time:2,round:0,respawn:1,roundNumber:0,accountId:42,unk1:0}, encodeUserAction(3,{posRot:{x:20,y:1.75,z:-30,yaw:0,pitch:0,area:0}}), KEY);
+  core.receive('a', fresh);
+  const player = core.getRoom(KEY.uniqueRoomId,KEY.roomSeed)?.getPlayer(3);
+  assert.ok(player); const position = {...player.position}; sent.length = 0;
+  core.receive('a', bytes(v.c2sDatagram), true);
+  assert.deepEqual(player.position,position);
+  const relay = sent.find(s=>s.peer==='b'); assert.ok(relay); assert.equal(relay.rel,true);
+  const decoded=decodeServerGameData(relay.data);assert.ok(decoded);
+  const action=decodeActions(decoded.actions).find(a=>a.slot===3);assert.ok(action);
+  assert.equal(action.posRot,undefined);assert.equal(action.hits?.[0].damage,33);
 });

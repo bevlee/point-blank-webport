@@ -1,8 +1,12 @@
+import {helmetDefenseOf} from "../../../src/game/actorEquip.ts";
+import { matchBombBlast } from "../match/serverMatch.ts";
+import { itemEffectsOf } from "../../../src/game/loadout.ts";
 // Server.Game room + battle handlers (ROOM_CREATE/JOIN/team/slot, READYBATTLE, countdown, StartBattle, LOADING_START,
 // GET_USER_EQUIPMENT, PRESTART, STARTBATTLE, SENDPING, RESPAWN, DEATH, TIMERSYNC, GIVEUP, room leave) and the end of
 // match (AllUtils.EndBattle / CalculateBattleResults / ResetBattleInfo).
 import { PacketReader, PacketWriter } from "../../../src/net/packet.ts";
 import { BAREFIST_ID, KNUCKLE_STAGE } from "../../../src/game/respawnSelect.ts";
+import { titleFxSum } from "../../../src/gameplay/titleFx.ts";
 import { pool } from "../db.ts";
 import { config } from "../config.ts";
 import type { Account } from "../shared/account.ts";
@@ -23,17 +27,23 @@ import {
 } from "./roomModel.ts";
 import * as rp from "./roomPackets.ts";
 import * as pg from "./progress.ts";
-import { handoffLeader } from "./voteLeader.ts";
+import { myInfoRecordAck } from "./packets.ts";
 import { syncPlayerToFriends } from "./socialHandlers.ts"; // cycle: socialHandlers imports roomOf; both are call-time only
 import { applyClanMatchResult, broadcastRosterOf, checkClanMatchRestrict, clanMatchCheck, loadClanRanks, releaseClanMatch, releaseClanMatchIfUnused } from "./clanWarHandlers.ts";
 import type { GameClient } from "./gameServer.ts";
-import { signalKey } from "../web/signal.ts";
-import { mintSignalTicket } from "../web/signalTicket.ts";
-import { matchEnd, matchMode, matchOpen, matchRemoveSlot, matchRespawn, matchStartTick } from "../match/serverMatch.ts";
+import { mintMatchTicket } from "../web/matchTicket.ts";
+import { matchAwaitingReconnect, matchEnd, matchIsBot, matchCanSee, matchKey, matchOpen, matchRemoveSlot, matchRespawn, matchStartTick } from "../match/serverMatch.ts";
 import type { GameSyncOut } from "../../../src/host/matchCore.ts";
 
 const log = (m: string) => console.log(`${new Date().toISOString()} [game-ts] ${m}`);
 export const roomOf = (a: Account | null): RoomModel | null => (a?.room as RoomModel | null) ?? null;
+
+/** Moves the room leadership to <slot> and tells the room (SLOTINFO + 3616). */
+function handoffLeader(r: RoomModel, slot: number): void {
+  r.setNewLeader(slot, SlotState.EMPTY, -1, false);
+  r.updateSlotsInfo();
+  r.sendToPlayers(rp.leaderChangedAck(r.leader), r.getAllPlayers(SlotState.RENDEZVOUS, 1));
+}
 const pct = (t: number, p: number) => Math.trunc((t * p) / 100);
 const INT_MAX = 2147483647;
 
@@ -59,7 +69,7 @@ const running = <T extends { begin: number; end: number }>(l: T[]) => { const n 
 function send(a: Account, b: Uint8Array): void { (a.connection as GameClient | null)?.session.send(b); }
 
 // ---- battle guard ------------------------------------------------------------------
-// The battle runs in the leader's tab (P2P): kills (DEATH_REQ), respawns and the end of the clock (TIMERSYNC 0) are what the clients
+// The server match core owns kills. Clients request respawns, report world deaths and synchronize the round clock; these inputs
 // declare. These checks are web-port deviations from Server.Game [desvio do C#]; an honest client never trips them. A rejected packet is
 // dropped with a rate-limited log line and a strike on the sender's slot; `strikes` of them in one match drop the session.
 
@@ -74,7 +84,7 @@ const RESPAWN_CUTS = [["Respawn100", 1], ["Respawn50", 0.5], ["Respawn30", 0.3],
 /** [RECRIADO] slack of the respawn hold (the killer's DEATH_REQ reaches the server later than the victim died) and of the TIMERSYNC
  * clock (whole seconds); floor of the time between two deaths of one victim (Respawn100 has no wait and firing ends the spawn
  * protection, Character.pef InvincibleTime) */
-const RESPAWN_SLACK_MS = 1500, TIMER_SLACK_S = 3, MIN_LIFE_MS = 1000;
+const RESPAWN_SLACK_MS = 1500, TIMER_SLACK_S = 3;
 /** CharaDeath (Plugin.Core/Enums/CharaDeath.cs): UNK .. MEDICAL_KIT */
 const CHARA_DEATH_MAX = 10;
 
@@ -108,30 +118,6 @@ function matchWeapons(r: RoomModel): Set<number> {
     for (const id of s.itemUsages) out.add(id);
   }
   return out;
-}
-
-/** [web] modes where a dead fighter comes back in the same round (not Bomb / Destroy / Annihilation / Defense / Convoy / Ace).
- * There an honest killer reports one kill per victim life (src/net/battle.ts reportKillOnce), so a DEATH_REQ on a victim the server
- * still has dead is a kill of its next life whose RESPAWN is still on the way: the kill goes victim -> P2P -> killer -> server and the
- * RESPAWN victim -> server, and jitter can swap them. Skipping it lost spawn kills (TLA+ server/test/tla/BattleLife.tla). The
- * deaths-per-time-in-battle cap below still bounds what a client can claim. */
-const respawnsInMatch = (r: RoomModel) => !r.thisModeHaveRounds();
-
-/**why a DEATH_REQ is refused, or null. The killer is the sender's own fighting slot in every room (honest clients report only
- * their own kills: an AI kill never comes as DEATH_REQ), each victim a live fighter of the other team (or the killer itself) with no
- * more deaths than its time in battle allows. Victims already dead are left to the caller (skipped). The weapon is not a reason:
- * see handleDeath's missionKill. */
-function deathReqError(r: RoomModel, p: Account, ks: SlotModel, k: rp.FragInfo): string | null {
-  if (ks.id !== p.slotId || ks.state < SlotState.BATTLE || ks.specGM) return `DEATH_REQ for killer slot ${k.killerIdx}`;
-  for (const f of k.frags) {
-    const v = r.getSlot(f.victim);
-    if (v && v.deathState & DeadEnum.Dead && !respawnsInMatch(r)) continue;
-    if (!v || v.state !== SlotState.BATTLE || v.playerId === 0n || v.specGM || v.spectator) return `DEATH_REQ victim slot ${f.victim} not fighting`;
-    if (v.id !== ks.id && r.roomType !== RoomCondition.FreeForAll && v.team === ks.team) return `DEATH_REQ victim slot ${v.id} on the killer's team`;
-    const lives = 1 + Math.floor((v.inBattleTime() * 1000) / Math.max(MIN_LIFE_MS, respawnMs(r, v)));
-    if (v.allDeaths >= lives) return `DEATH_REQ victim slot ${v.id}: death ${v.allDeaths + 1} in ${Math.round(v.inBattleTime())} s`;
-  }
-  return null;
 }
 
 /**[RECRIADO: the reference port deploy/firebase/functions/src/resolve.ts EARN, the original pays the same with 2 or 16 players]: x0.5 with
@@ -183,6 +169,7 @@ export function handleCreateRoom(c: GameClient, rd: PacketReader): void {
   const randomMaps = rd.readB(24), cd = rd.readC() === 0 ? 5 : 3, leaderAddr = rd.readB(4), killCam = rd.readC(); rd.readH();
   const password = rd.readS(4); rd.readB(68);
   const aiCount = rd.readC(), aiLevel = rd.readC(), aiType = rd.readC();
+  const aiAllies = rd.remaining ? Math.min(7, rd.readC()) : 0;
   const p = c.player;
   if (!p || p.durationSince("createRoom") < 4.0) return;
   const ch = c.channelOf(p);
@@ -203,7 +190,7 @@ export function handleCreateRoom(c: GameClient, rd: PacketReader): void {
     r.killTime = killTime; r.limit = ch.type === 4 ? 1 : limit;
     r.watchRuleFlag = roomType === RoomCondition.Ace ? 142 : watchRuleFlag;
     r.balanceType = 0; r.randomMaps = randomMaps; r.countdownIG = cd; r.leaderAddr = leaderAddr; r.killCam = killCam; r.password = password;
-    if (bot) { r.aiCount = aiCount; r.aiLevel = aiLevel; r.aiType = aiType; }
+    if (bot) { r.aiCount = Math.max(1, Math.min(8, aiCount)); r.aiAllies = aiAllies; r.aiLevel = Math.max(1, Math.min(10, aiLevel)); r.aiType = aiType; }
     r.setSlotCount(slotCount, true, false);
     r.countPlayers = countPlayers; r.countMaxSlots = slotCount;
     if (r.addPlayer(p) >= 0) {
@@ -233,7 +220,6 @@ export function handleJoinRoom(c: GameClient, rd: PacketReader): void {
   // cannot tell an invite from a forged packet, so it is dropped [desvio do C#,]
   if (r.password.length && pwd !== r.password && p.rank !== 53 && !p.isGM()) return c.session.send(rp.joinRoomAck(0x80001005, null, null));
   if (r.limit === 1 && r.state >= RoomState.COUNTDOWN && !p.isGM()) return c.session.send(rp.joinRoomAck(0x80001013, null, null));
-  if (r.kickedPlayersVote.includes(p.playerId) && !p.isGM()) return c.session.send(rp.joinRoomAck(0x8000100c, null, null));
   const kicked = r.kickedPlayersHost.get(p.playerId);
   if (kicked !== undefined && !p.isGM() && (Date.now() - kicked) / 1000 < config.intervalEnterRoomAfterKickSeconds) {
     // C# sent only the announce, so the client waited for 3586 until its timeout; the join
@@ -253,7 +239,8 @@ export function handleJoinRoom(c: GameClient, rd: PacketReader): void {
 export function removePlayer(r: RoomModel, p: Account, warnAll: boolean, motive = 0): void {
   const slot = r.getSlot(p.slotId);
   if (!slot) return;
-  for (const hook of slotLeftHooks) hook(r, slot.id); // votes: cancel when the target / creator leaves
+  settleDepartingProgress(r, p, slot);
+  for (const hook of slotLeftHooks) hook(r, slot.id);
   if (slot.state >= SlotState.LOAD) matchRemoveSlot(r.uniqueRoomId, r.seed, slot.id);
   let flag = false, host = false;
   if (slot.state >= SlotState.LOAD) {
@@ -261,7 +248,7 @@ export function removePlayer(r: RoomModel, p: Account, warnAll: boolean, motive 
     if (r.leader === slot.id) {
       const floor = r.state === RoomState.BATTLE ? SlotState.BATTLE_READY : r.state >= RoomState.LOADING ? SlotState.READY : SlotState.CLOSE;
       if (r.getAllPlayers(undefined, undefined, slot.id).length >= 1) r.setNewLeader(-1, floor, r.leader, false);
-      if (r.getPlayingPlayers(Team.DRAW, SlotState.READY, 1) >= 2) r.sendToPlayers(rp.leaveP2PAck(r.leader), r.getAllPlayers(SlotState.RENDEZVOUS, 1, slot.id));
+      if (r.getPlayingPlayers(Team.DRAW, SlotState.READY, 1) >= 2) r.sendToPlayers(rp.leaderChangedAck(r.leader), r.getAllPlayers(SlotState.RENDEZVOUS, 1, slot.id));
       host = true;
     }
     const leaving = rp.giveUpBattleAck(p, motive), others = r.getAllPlayers(SlotState.READY, 1, ...(warnAll ? [] : [slot.id]));
@@ -557,6 +544,7 @@ export function handlePreStartBattle(c: GameClient, rd: PacketReader): void {
   const map = rd.readC(), rule = rd.readC(), stage = rd.readC(), rt = rd.readC();
   const p = c.player, r = roomOf(p);
   if (!p || !r) return;
+  if((r.getSlot(p.slotId)?.state??0)>=SlotState.PRESTART)return;
   const bot = r.isBotMode();
   if (r.stage !== stage || r.roomType !== rt || r.mapId !== map || r.rule !== rule) {
     c.session.send(rp.kickBattlePlayerAck(0x8000100a)); c.session.send(rp.preStartBattleAck(null, null, true));
@@ -574,10 +562,24 @@ export function handlePreStartBattle(c: GameClient, rd: PacketReader): void {
   s.preStartDate = Date.now();
   if (s.id === r.leader && r.state < RoomState.PRE_BATTLE) { r.state = RoomState.PRE_BATTLE; r.updateRoomInfo(); } // [web] only forward (see LOADING_START)
   r.changeSlotState(s, SlotState.PRESTART, true);
-  // [web] the /signal ticket of this account and slot, ahead of the 5130 that gives the client the room key
-  // match: "server" = connect to /match (serverMatch.ts), "p2p" = the leader hosts over WebRTC
-  matchOpen(r.uniqueRoomId, r.seed, { barefistOnly: r.stage === KNUCKLE_STAGE }, log);
-  c.session.sendText({ t: "signalTicket", ticket: mintSignalTicket(signalKey(r.uniqueRoomId, r.seed), s.id, p.playerId), match: matchMode() });
+  // [web] the battle ticket of this account and slot, ahead of the 5130 that gives the client the room key
+  // Every player connects to /match (serverMatch.ts).
+  matchOpen(r.uniqueRoomId, r.seed, {
+    barefistOnly: r.stage === KNUCKLE_STAGE,
+    onMovementError: () => endBattle(r, r.isBotMode(), Team.DRAW, true),
+    round: () => r.rounds+1,
+    swapped: () => r.swapRound&&r.isTeamSwap(),
+    movementRunning: () => r.state === RoomState.BATTLE && !r.roundTimer && !r.roundEnding && r.matchStart > 0 && Date.now() >= r.movementReadyAt,
+    tick: () => advanceBattleClock(r),
+    ...(r.isBotMode() ? {
+      bots: { count: r.aiCount, allies: r.aiAllies, level: r.aiLevel, team: r.leader % 2,
+        state: () => ({ running: r.state === RoomState.BATTLE && !r.roundTimer && !r.roundEnding && r.matchStart > 0 && Date.now() >= r.movementReadyAt,
+          round: r.rounds+1, swapped: r.swapRound, bomb: r.activeC4 ? {pos:r.bombPos,site:r.bombSite} : null, occupied: r.slots.filter(s => s.playerId > 0n).map(s => s.id) }) },
+      onBotSpawn: (slot: number) => { r.slots[slot].deathState = DeadEnum.Alive; },
+      onBotError: () => endBattle(r, true, Team.DRAW, true),
+    } : {}),
+  }, log);
+  c.session.sendText({ t: "signalTicket", ticket: mintMatchTicket(matchKey(r.uniqueRoomId, r.seed), s.id, p.playerId), match: "server" });
   c.session.send(rp.preStartBattleAck(p, r, true));
   if (s.id !== r.leader) send(L, rp.preStartBattleAck(p, r, false));
   startCounter(r, 1, p, s);
@@ -586,6 +588,7 @@ export function handlePreStartBattle(c: GameClient, rd: PacketReader): void {
 export function handleStartBattle(c: GameClient): void {
   const p = c.player, r = roomOf(p);
   if (!p || !r || !r.getLeader()) return;
+  if((r.getSlot(p.slotId)?.state??0)>=SlotState.BATTLE_READY)return;
   const ch = r.channel;
   if (!r.isPreparing()) { c.session.send(rp.kickBattlePlayerAck(0x8000100b)); r.changeSlotState(p.slotId, SlotState.NORMAL, true); return; }
   const s = r.getSlot(p.slotId), bot = r.isBotMode();
@@ -653,7 +656,7 @@ function executeSpawnReadyPlayers(r: RoomModel): void {
   }
   r.updateSlotsInfo();
   const dinos = getDinossaurs(r, false, -1);
-  if (opening) { r.battleStart = r.isDinoMode() ? now + 5 * 60000 : now; r.matchStart = now; setGameModeSpecificBars(r); matchStartTick(r.uniqueRoomId, r.seed); }
+  if (opening) { r.battleStart = r.isDinoMode() ? now + 5 * 60000 : now; r.matchStart = now;r.movementReadyAt=now+3000; setGameModeSpecificBars(r); matchStartTick(r.uniqueRoomId, r.seed); }
   const b1 = rp.roundPreStartAck(r, dinos), b2 = rp.roundStartAck(r), b3 = rp.recordAck(r);
   let dinoFlag = false;
   for (const s of r.slots) {
@@ -672,6 +675,7 @@ function executeSpawnReadyPlayers(r: RoomModel): void {
   }
   if (opening) { r.state = RoomState.BATTLE; r.updateRoomInfo(); }
   r.updateSlotsInfo();
+  if (dinoFlag) r.movementReadyAt=Date.now()+8250;
   if (dinoFlag) r.roundTimer = setTimeout(() => { r.roundTimer = null; if (r.state === RoomState.BATTLE) r.sendToPlayers(rp.roundStartAck(r), r.getAllPlayers(SlotState.BATTLE, 0)); }, 5250);
 }
 
@@ -682,7 +686,7 @@ export function handleSendPing(c: GameClient, rd: PacketReader): void {
   const s = r.getSlot(p.slotId);
   if (!s || s.state < SlotState.BATTLE_READY) return;
   if (r.state === RoomState.BATTLE) r.ping = b[r.leader];
-  r.pingReports.set(p.slotId, b.slice()); // voteLeader: best-ping candidate
+  r.pingReports.set(p.slotId, b.slice()); // /ping (playerCommands.pingOf)
   const pkt = rp.pingAck(b);
   let recipients = 0, notReady = 0;
   for (const a of r.getAllPlayers(SlotState.READY, 1)) {
@@ -709,9 +713,10 @@ export function handleRespawn(c: GameClient, rd: PacketReader): void {
 function respawnSlot(c: GameClient, p: Account, r: RoomModel | null, f: number[], wflags: number): void {
   if (!r || p.room !== r || (r.state !== RoomState.BATTLE && r.state !== RoomState.PRE_BATTLE)) return;
   const s = r.getSlot(p.slotId);
-  if (!s || s.state !== SlotState.BATTLE) return;
-  if (s.staleRespawns > 0) { s.staleRespawns--; return; } // the RESPAWN of a life a DEATH_REQ already ended (handleDeath)
-  // after a DEATH_REQ death the respawn waits RespawnTime (coupon cut, minus the slack); an early one is served when due, not
+  if (!s || s.state !== SlotState.BATTLE || matchAwaitingReconnect(r.uniqueRoomId, r.seed, s.id)) return;
+  const roundRestart=!!(s.deathState & DeadEnum.UseChat),dead=!!(s.deathState & DeadEnum.Dead);
+  if(!roundRestart && (s.spectator || (!s.firstRespawn && !dead) || (dead && SPECTATE_TYPES.includes(r.roomType))))return;
+  // After a server death the respawn waits RespawnTime (coupon cut, minus the slack); an early one is served when due, not
   // dropped, so a late kill report never leaves an honest player dead on the server. The round restart (UseChat) respawns at once.
   const wait = s.deathState & DeadEnum.Dead && !(s.deathState & DeadEnum.UseChat) ? s.deathAt + respawnMs(r, s) - RESPAWN_SLACK_MS - Date.now() : 0;
   if (wait > 0) {
@@ -740,11 +745,17 @@ function respawnSlot(c: GameClient, p: Account, r: RoomModel | null, f: number[]
       charaId: r.validateTeam(s.team, s.team) === Team.FR ? E.charaRedId : E.charaBlueId,
       weapons: { primary: E.weaponPrimary, secondary: E.weaponSecondary, melee: E.weaponMelee, explosive: E.weaponExplosive, special: E.weaponSpecial },
       accessory: E.accessoryId,
+      combatHelmet: helmetDefenseOf(E.partHead),
+      combatEffects: itemEffectsOf(p.inventory.items.map(i=>({itemId:i.id,equip:i.equip})), E.beretItem),
+      combatTitle: titleFxSum([p.title.equiped1,p.title.equiped2,p.title.equiped3]),
+      movementTeam: r.validateTeam(s.team, s.team),
+      movementTitle: (({ move, jump, accel, fall }) => ({ move, jump, accel, fall }))(titleFxSum([p.title.equiped1, p.title.equiped2, p.title.equiped3])),
+      titleFx: (({ dpd, range }) => ({ dpd, range }))(titleFxSum([p.title.equiped1, p.title.equiped2, p.title.equiped3])),
     });
   }
   if (s.specGM) { if (s.firstRespawn) c.session.send(pkt); }
   else r.sendToPlayers(pkt, r.getAllPlayers(SlotState.BATTLE, 0));
-  s.firstRespawn = false; // EquipmentSync UDP to the .NET Match (type 0 / 2) is not sent: no sync link from TS (P2P host handles it)
+  s.firstRespawn = false; // EquipmentSync UDP to the .NET Match (type 0 / 2) is not sent: no sync link from TS (match server handles it)
 }
 
 /** AllUtils.ValidateRespawnEQ. */
@@ -774,28 +785,8 @@ function killScore(flag: number): number {
   }
 }
 
-export function handleDeath(c: GameClient, rd: PacketReader): void {
-  const k: rp.FragInfo = {
-    killingType: rd.readC(), killsCount: rd.readC(), killerIdx: rd.readC(), weapon: rd.readD(), x: rd.readT(), y: rd.readT(), z: rd.readT(),
-    flag: rd.readC(), unk: rd.readC(), frags: [], score: 0,
-  };
-  for (let i = 0; i < k.killsCount; i++) {
-    k.frags.push({ victim: rd.readC(), weaponClass: rd.readC(), hitspotInfo: rd.readC(), killFlag: rd.readH(), unk: rd.readC(), x: rd.readT(), y: rd.readT(), z: rd.readT(), assist: rd.readC(), unks: rd.readB(4) });
-  }
-  const suicide = k.frags.some((f) => f.victim === k.killerIdx);
-  const p = c.player, r = roomOf(p);
-  if (!p || !r || r.roundTimer || r.state < RoomState.BATTLE) return;
-  const bot = r.isBotMode(), ks = r.getSlot(k.killerIdx), me = r.getSlot(p.slotId);
-  if (!ks || !me) return;
-  if (k.frags.length && !respawnsInMatch(r) && k.frags.every((f) => (r.slots[f.victim]?.deathState ?? 0) & DeadEnum.Dead)) return;
-  //(the C# only checked the killer slot, and not in AI rooms: `!bot && ...`)
-  const bad = deathReqError(r, p, ks, k);
-  if (bad) return strike(c, r, me, bad);
-  // server-hosted match: the core declares every hit kill (fromServerMatch); a client only reports its own death with no killer
-  // (fall, world, suicide). Not a strike: an old client in the same room still sends them.
-  if (matchMode() === "server" && !(suicide && k.killsCount === 1)) { guardLog(r, me, "DEATH_REQ ignored: the server match owns kills"); return; }
-  applyKill(r, ks, k, bot, suicide);
-}
+/** Hosted match simulation is the sole source of deaths, including falls and self damage. */
+export function handleDeath(_c: GameClient, _rd: PacketReader): void {}
 
 /** The kill accounting of a DEATH_REQ (client) or a core death (server-hosted match): score, kill flags, missions, 5136, goal. */
 function applyKill(r: RoomModel, ks: SlotModel, k: rp.FragInfo, bot: boolean, suicide: boolean): void {
@@ -819,11 +810,7 @@ function applyKill(r: RoomModel, ks: SlotModel, k: rp.FragInfo, bot: boolean, su
       f.killFlag |= [2, 5, 7, 9, 8].includes(dt) || weaponClass === 6 ? KM.MassKill : KM.Piercing;
     }
     if (!v) continue;
-    if (v.deathState & DeadEnum.Dead) {
-      if (!respawnsInMatch(r)) continue;
-      // the victim's next life (see respawnsInMatch): its RESPAWN is held here (dropped) or still on the way (dropped when it comes)
-      if (v.respawnTimer) { clearTimeout(v.respawnTimer); v.respawnTimer = null; } else v.staleRespawns++;
-    }
+    if (v.deathState & DeadEnum.Dead) continue;
     if (v.killsOnLife > 3) f.killFlag |= KM.ChainStopper;
     v.allDeaths++;
     if (f.assist !== k.killerIdx && r.getSlot(f.assist)) r.slots[f.assist].allAssists++;
@@ -842,7 +829,7 @@ function applyKill(r: RoomModel, ks: SlotModel, k: rp.FragInfo, bot: boolean, su
     if (!bot) {
       const arr = { 1: "ar", 2: "smg", 4: "sr", 6: "sg", 5: "mg", 7: "shd" }[f.weaponClass] as "ar" | undefined;
       if (arr) { ks[arr][0]++; v[arr][1]++; }
-      pg.completeMission(r, v, pg.MT.DEATH, 0);
+
     }
     if (dt === 3) ks.allHeadshots++;
   }
@@ -851,13 +838,17 @@ function applyKill(r: RoomModel, ks: SlotModel, k: rp.FragInfo, bot: boolean, su
     // a weapon no slot of the match has equipped counts the kill but earns no weapon mission. Not refused: honest clients report
     // some kills by name (src/net/battle.ts weaponIdOfName: a 9-digit id for the default loadout, the first weapons.json variant of a name)
     const missionKill = k.weapon === 0 || matchWeapons(r).has(k.weapon) ? k : { ...k, weapon: 0 };
-    pg.completeMissionKills(r, ks, missionKill, pg.MT.NA, 0);
+    pg.recordProgressEvent(r, { kind: "kill", killer: ks, kill: missionKill });
     k.score = score;
   }
   else { ks.score = Math.min(65535, ks.score + ks.killsOnLife + r.ingameAiLevel + score); k.score = ks.score; }
-  r.sendToPlayers(rp.deathAck(r, k, ks), r.getAllPlayers(SlotState.BATTLE, 0));
+  for(const receiver of r.getAllPlayers(SlotState.BATTLE,0)) {
+    const sees=(slot:number)=>receiver.slotId===slot || (r.roomType!==RoomCondition.FreeForAll && r.getSlot(receiver.slotId)?.team===r.getSlot(slot)?.team) || matchCanSee(r.uniqueRoomId,r.seed,receiver.slotId,slot);
+    const wire:rp.FragInfo={...k,...(sees(k.killerIdx)?{}:{x:0,y:0,z:0}),frags:k.frags.map(f=>sees(f.victim)?f:{...f,x:0,y:0,z:0})};
+    r.sendToPlayers(rp.deathAck(r,wire,ks),[receiver]);
+  }
   if (isWipeMode(r.roomType)) checkRoundWipe(r);
-  // AI rooms too: the P2P host reports the bots' kills as DEATH_REQ, so the kill goal ends the match here.
+  // AI rooms too: the match server reports the bots' kills as DEATH_REQ, so the kill goal ends the match here.
   // With `!bot` the goal was never checked, and the leader's TIMERSYNC 0 is refused while the round clock runs (handleTimerSync).
   else if (r.roomType === RoomCondition.DeathMatch) checkBattleEndByKills(r, bot);
   else if (r.roomType === RoomCondition.FreeForAll) checkBattleEndByKills(r, bot);
@@ -888,12 +879,16 @@ export function handleTimerSync(c: GameClient, rd: PacketReader): void {
     }
   }
   const end = (time === 0 || time > 0x80000000) && r.rounds === round && r.state === RoomState.BATTLE;
-  // the clock is the leader's (the match host's), and its 0 only once the server's own clock of the round is out too
-  // (the client starts its clock on the server's round start, so an honest one is never ahead) [desvio do C#: any slot, any time]
-  if (s.id !== r.leader) { if (end) strike(c, r, s, "TIMERSYNC 0 from a non-leader slot"); return; }
+  // Client clock values are advisory; every peer has the same checks.
   if (end && !battleGuard.devOps && r.getInBattleTimeLeft() > TIMER_SLACK_S) return strike(c, r, s, `TIMERSYNC 0 with ${r.getInBattleTimeLeft()} s left`);
-  r.timeRoom = time;
-  if (!end) return;
+  r.timeRoom = Math.max(0,r.getInBattleTimeLeft());
+  advanceBattleClock(r);
+}
+
+/** The server clock advances battles even when the leader stops sending updates. */
+export function advanceBattleClock(r: RoomModel): void {
+  if (r.state !== RoomState.BATTLE || !r.matchStart || r.roundTimer || r.roundEnding || r.getInBattleTimeLeft() > 0) return;
+  const bot = r.isBotMode();
   if (r.isDinoMode()) {
     if (r.rounds === 1) {
       r.rounds = 2;
@@ -933,7 +928,7 @@ function checkBombWipe(r: RoomModel): void {
   if (r.roundEnding || r.roundTimer) return;
   const alive = [0, 0];
   // a GM observer (seat 16 / 17) is on no team: it never spawns or dies, so counting it kept its seat's side (16 = FR) alive for good
-  for (const s of r.slots) if (s.state === SlotState.BATTLE && s.playerId > 0n && !s.spectator && !s.specGM && !(s.deathState & DeadEnum.Dead)) alive[s.team]++;
+  for (const s of r.slots) if (((s.state === SlotState.BATTLE && s.playerId > 0n) || matchIsBot(r.uniqueRoomId,r.seed,s.id)) && !s.spectator && !s.specGM && !(s.deathState & DeadEnum.Dead)) alive[s.team]++;
   const att = r.isTeamSwap() && r.swapRound ? Team.CT : Team.FR, def = att === Team.FR ? Team.CT : Team.FR;
   let w: number;
   if (alive[def] === 0) w = att;
@@ -966,6 +961,7 @@ function bombFire(r: RoomModel): void {
   r.bombTimer = null;
   if (!r.activeC4 || r.roundEnding) return;
   r.roundEnding = true;
+  matchBombBlast(r.uniqueRoomId,r.seed,r.bombSlot,r.bombPos);
   const w = r.isTeamSwap() && r.swapRound ? Team.CT : Team.FR;
   if (w === Team.CT) r.ctRounds++; else r.frRounds++;
   r.activeC4 = false;
@@ -1006,27 +1002,25 @@ export function handleDevBomb(c: GameClient, rd: PacketReader): void {
   }
 }
 
-/**
- * An AI seat (web front: the bots of an AI room live in the P2P match host, the leader's tab, and the server knows no AI slot): the room
- * leader may plant / defuse in the name of a seat nobody sits in, so a bot's C4 goes through the same 5156 / 5158 -> 5157 / 5159 path
- * (fuse clock, round end, ACK to everyone) as a human's. Only in an AI room, only the leader, never a seat a player holds.
- */
-export function isBotSeat(r: RoomModel, p: { slotId: number }, s: { playerId: bigint; state: number } | null): boolean {
-  return r.isBotMode() && p.slotId === r.leader && (!s || (s.playerId === 0n && s.state !== SlotState.BATTLE));
-}
-
 /** 5156 BATTLE_MISSION_BOMB_INSTALL_REQ: D slot, C zone, D flag, 3T pos. */
 export function handleBombInstall(c: GameClient, rd: PacketReader): void {
   const slotId = rd.readD(), zone = rd.readC(), flag = rd.readD(), x = rd.readT(), y = rd.readT(), z = rd.readT();
   const p = c.player, r = roomOf(p);
   if (!p || !r || r.roundTimer || r.state !== RoomState.BATTLE || r.activeC4) return;
   const s = r.getSlot(slotId);
-  const bot = isBotSeat(r, p, s);
-  if (!bot && (!s || s.state !== SlotState.BATTLE)) return;
+  if (slotId !== p.slotId || !s || s.state !== SlotState.BATTLE) return;
+  // [RECRIADO] the server-hosted match decides the plant (MissionData: on the site, held for the plant time on the server clock,
+  // see fromServerMatch); the client's own word is only taken for the F2 test menu
+  if (!battleGuard.devOps) { guardLog(r, s, "5156 plant request ignored (the match decides)"); return; }
+  applyBombInstall(r, slotId, zone, flag, [x,y,z], false);
+}
+
+function applyBombInstall(r: RoomModel, slotId: number, zone: number, flag: number, [x,y,z]: [number,number,number], bot: boolean): void {
+  const s = r.getSlot(slotId);
   r.sendToPlayers(rp.bombInstallAck(slotId, zone, flag === 0 ? 42 : 0, x, y, z), r.getAllPlayers(SlotState.BATTLE, 0));
   r.activeC4 = true;
   if (r.roomType === RoomCondition.Tutorial) return;
-  if (s && !bot) { s.objects++; r.actors.add(s.playerId); pg.completeMission(r, s, pg.MT.C4_PLANT, 0); }
+  if (s && !bot) { s.objects++; r.actors.add(s.playerId); pg.recordProgressEvent(r, { kind: "objective", slot: s, action: "plant" }); }
   startBomb(r, zone, [x, y, z], slotId);
 }
 
@@ -1036,11 +1030,16 @@ export function handleBombUninstall(c: GameClient, rd: PacketReader): void {
   const p = c.player, r = roomOf(p);
   if (!p || !r || r.roundTimer || r.state !== RoomState.BATTLE || !r.activeC4) return;
   const s = r.getSlot(slotId);
-  const bot = isBotSeat(r, p, s);
-  if (!bot && (!s || s.state !== SlotState.BATTLE)) return;
+  if (slotId !== p.slotId || !s || s.state !== SlotState.BATTLE) return;
+  if (!battleGuard.devOps) { guardLog(r, s, "5158 defuse request ignored (the match decides)"); return; }
+  applyBombUninstall(r,slotId,false);
+}
+
+function applyBombUninstall(r: RoomModel, slotId: number, bot: boolean): void {
+  const s = r.getSlot(slotId);
   r.sendToPlayers(rp.bombUninstallAck(slotId), r.getAllPlayers(SlotState.BATTLE, 0));
   if (r.roomType === RoomCondition.Tutorial) { r.stopBomb(); return; }
-  if (s && !bot) { s.objects++; r.actors.add(s.playerId); pg.completeMission(r, s, pg.MT.C4_DEFUSE, 0); }
+  if (s && !bot) { s.objects++; r.actors.add(s.playerId); pg.recordProgressEvent(r, { kind: "objective", slot: s, action: "defuse" }); }
   if (r.swapRound) r.frRounds++; else r.ctRounds++;
   battleEndRound(r, r.swapRound ? Team.FR : Team.CT, 3); // RoundEndType.Uninstall
 }
@@ -1048,15 +1047,8 @@ export function handleBombUninstall(c: GameClient, rd: PacketReader): void {
 /** 5166 BATTLE_MISSION_GENERATOR_INFO_REQ: H bar1, H bar2, 18 x H damage (cumulative per slot this round). Server.Game
  * PROTOCOL_BATTLE_MISSION_GENERATOR_INFO_REQ.Run: bars set, slot DamageBar1 (EarnedEXP = /600), 5167 to the battle; bar1 0 → CT,
  * bar2 0 → FR, no swap flip (RoomSabotageSync flips it; this path does not). Destroy only [desvio: C# has no room-type check]. */
-export function handleGeneratorInfo(c: GameClient, rd: PacketReader): void {
-  const bar1 = rd.readH(), bar2 = rd.readH();
-  const dmg = Array.from({ length: 18 }, () => rd.readH());
-  const p = c.player, r = roomOf(p);
-  if (!p || !r || r.roundTimer || r.state !== RoomState.BATTLE || (r.roomType !== RoomCondition.Destroy && r.roomType !== RoomCondition.Defense)) return;
-  const s = r.getSlot(p.slotId);
-  if (!s || s.state !== SlotState.BATTLE) return;
-  if (matchMode() === "server") return; // the server-hosted core reports the bars itself (fromServerMatch)
-  applyGeneratorInfo(r, bar1, bar2, dmg);
+export function handleGeneratorInfo(_c: GameClient, _rd: PacketReader): void {
+  // Objective health comes only from the server match core.
 }
 
 function applyGeneratorInfo(r: RoomModel, bar1: number, bar2: number, dmg: number[]): void {
@@ -1112,9 +1104,9 @@ function roundRestart(r: RoomModel): void {
     const list = r.getAllPlayers(SlotState.BATTLE, 0);
     r.sendToPlayers(rp.roundPreStartAck(r, getDinossaurs(r, false, -1)), list);
     if (r.isTeamSwap() && !r.swapRound && r.frRounds + r.ctRounds === SWAP_ROUNDS[r.killTime & 15]) {
-      r.swapRound = true;
+      r.swapRound = true;r.movementReadyAt=Date.now()+8250;
       setTimeout(() => r.sendToPlayers(rp.roundStartAck(r), r.getAllPlayers(SlotState.BATTLE, 0)), 5250);
-    } else r.sendToPlayers(rp.roundStartAck(r), list);
+    } else {r.movementReadyAt=Date.now()+3000;r.sendToPlayers(rp.roundStartAck(r), list);}
   }, 8000);
 }
 
@@ -1140,6 +1132,7 @@ function followLeader(r: RoomModel): void {
 
 /** A player leaves the running match for the room (GIVEUPBATTLE, or the leader's loading / prestart counter running out). */
 function quitMatch(r: RoomModel, p: Account, s: SlotModel): void {
+  settleDepartingProgress(r, p, s);
   for (const hook of slotLeftHooks) hook(r, s.id);
   matchRemoveSlot(r.uniqueRoomId, r.seed, s.id);
   const bot = r.isBotMode();
@@ -1160,11 +1153,11 @@ function quitMatch(r: RoomModel, p: Account, s: SlotModel): void {
   } else if (!bot) {
     if (ok) {
       r.setNewLeader(-1, r.state === RoomState.BATTLE ? SlotState.BATTLE_READY : SlotState.READY, r.leader, true);
-      for (const a of others()) { if (r.slots[a.slotId].state >= SlotState.PRESTART) send(a, rp.leaveP2PAck(r.leader)); send(a, rp.giveUpBattleAck(p, 0)); }
+      for (const a of others()) { if (r.slots[a.slotId].state >= SlotState.PRESTART) send(a, rp.leaderChangedAck(r.leader)); send(a, rp.giveUpBattleAck(p, 0)); }
     } else fin = leaveEndBattlePVP(r, p, tFR, tCT);
   } else {
     r.setNewLeader(-1, SlotState.BATTLE_READY, r.leader, true);
-    for (const a of others()) { if (r.slots[a.slotId].state >= SlotState.PRESTART) send(a, rp.leaveP2PAck(r.leader)); send(a, rp.giveUpBattleAck(p, 0)); }
+    for (const a of others()) { if (r.slots[a.slotId].state >= SlotState.PRESTART) send(a, rp.leaderChangedAck(r.leader)); send(a, rp.giveUpBattleAck(p, 0)); }
   }
   if (s.state >= SlotState.LOAD) r.changeSlotState(s, SlotState.NORMAL, true);
   s.resetSlot();
@@ -1192,7 +1185,11 @@ function leaveEndBattlePVP(r: RoomModel, p: Account, tFR: number, tCT: number): 
 
 /** AllUtils.BattleEndPlayersCount. */
 function battleEndPlayersCount(r: RoomModel, bot: boolean): void {
-  if (bot || !r.isPreparing()) return;
+  if (!r.isPreparing()) return;
+  if (bot) {
+    if (!r.slots.some(s => s.playerId > 0n && s.state >= SlotState.LOAD)) endBattle(r, true, Team.DRAW, true);
+    return;
+  }
   let fr = 0, ct = 0, frL = 0, ctL = 0;
   for (const s of r.slots) {
     if (s.specGM) continue;
@@ -1292,8 +1289,6 @@ function generateRandomReward(P: Account, type: string): number {
 /** RoomModel.CalculateBattleResults (clan results, competitive and playtime rewards are not ported). */
 function calculateResult(r: RoomModel, w: number, bot: boolean): void {
   const processed: SlotModel[] = [];
-  let mvpIdx = -1, best = -1;
-  for (const s of r.slots) if (s.playerId > 0n && s.allKills > best) { best = s.allKills; mvpIdx = s.id; }
   const scale = rewardScale(r, bot);
   const rankUp = running(rewardData.rankUpEvents), boost = running(rewardData.boostEvents);
   for (const s of r.slots) {
@@ -1317,8 +1312,8 @@ function calculateResult(r: RoomModel, w: number, bot: boolean): void {
       s.exp = exp > INT_MAX ? INT_MAX : exp < 0 ? Math.max(1000, Math.trunc(s.score * 0.2)) : Math.trunc(exp);
       s.gold = gold > INT_MAX ? INT_MAX : gold < 0 ? 2 : Math.trunc(gold);
       s.cash = cash > INT_MAX ? INT_MAX : cash < 0 ? 2 : Math.trunc(cash);
-      if (r.rule !== 80 && r.rule !== 32) updatePlayerStatistics(P, s, w, r, mvpIdx, bq, sq);
-      if (s.team === w || (r.roomType === RoomCondition.FreeForAll && w === mvpIdx)) { s.gold += pct(s.gold, 15); s.exp += pct(s.exp, 20); }
+      if (r.rule !== 80 && r.rule !== 32) updatePlayerStatistics(P, s, w, r, bq, sq);
+      if (pg.playerMatchOutcome(r, s, w) === "win") { s.gold += pct(s.gold, 15); s.exp += pct(s.exp, 20); }
       if (s.earnedEXP > 0) s.exp += s.earnedEXP * 5;
     } else {
       const d = r.ingameAiLevel * (150 + deaths) || 1;
@@ -1388,11 +1383,28 @@ function calculateResult(r: RoomModel, w: number, bot: boolean): void {
       }
     }
   }
+  for (const s of processed) { const p = r.svc.getAccount(s.playerId); if (p) send(p, myInfoRecordAck(p)); }
   applyClanMatchResult(r, w); // C# UpdateClanInformation (clan rooms only, not blocked)
   r.updateSlotsInfo();
 }
 
-function updatePlayerStatistics(P: Account, s: SlotModel, w: number, r: RoomModel, mvpIdx: number, bq: [string[], unknown[]], sq: [string[], unknown[]]): void {
+/** Freeze this player's earned counters before a leave/expiry frees the slot. */
+function settleDepartingProgress(r: RoomModel, p: Account, s: SlotModel): void {
+  if (s.check || s.state !== SlotState.BATTLE || s.specGM || s.spectator || r.isBotMode()) return;
+  s.check = true;
+  const bq: [string[], unknown[]] = [[], []], sq: [string[], unknown[]] = [[], []], q: [string[], unknown[]] = [[], []];
+  const exp = p.exp, gold = p.gold, cash = p.cash;
+  if (config.server.EnableMissions && s.missions) pg.finishMissions(r, p, s, Team.DRAW, q, false);
+  if (p.exp !== exp) { q[0].push("experience"); q[1].push(p.exp); }
+  if (r.rule !== 80 && r.rule !== 32) updatePlayerStatistics(p, s, Team.DRAW, r, bq, sq, true);
+  void dao.updateDB("accounts", "player_id", p.playerId, q[0], q[1]);
+  void dao.addMoney(p, p.gold - gold, p.cash - cash);
+  void dao.updateDB("player_stat_basics", "owner_id", p.playerId, bq[0], bq[1]);
+  void dao.updateDB("player_stat_seasons", "owner_id", p.playerId, sq[0], sq[1]);
+  send(p, myInfoRecordAck(p));
+}
+
+function updatePlayerStatistics(P: Account, s: SlotModel, w: number, r: RoomModel, bq: [string[], unknown[]], sq: [string[], unknown[]], abandoned = false): void {
   const k = s.allKills, d = s.allDeaths, hs = s.allHeadshots, as = s.allAssists;
   for (const [st, q] of [[P.statistic.basic, bq], [P.statistic.season, sq]] as const) {
     if (!st) continue;
@@ -1401,12 +1413,11 @@ function updatePlayerStatistics(P: Account, s: SlotModel, w: number, r: RoomMode
     if (as > 0) { q[0].push("assists_count"); q[1].push(st.assistsCount); }
     if (d > 0) { q[0].push("deaths_count"); q[1].push(st.deathsCount); }
     if (hs > 0) { q[0].push("headshots_count"); q[1].push(st.headshotsCount); }
-    if (r.roomType !== RoomCondition.FreeForAll) {
-      if (w === Team.DRAW) { q[0].push("match_draws"); q[1].push(++st.matchDraws); }
-      else if (s.team === w) { q[0].push("match_wins"); q[1].push(++st.matchWins); }
-      else { q[0].push("match_loses"); q[1].push(++st.matchLoses); }
-    } else if (s.allKills !== mvpIdx) { q[0].push("match_loses"); q[1].push(++st.matchLoses); }
-    else { q[0].push("match_wins"); q[1].push(++st.matchWins); }
+    const outcome = pg.playerMatchOutcome(r, s, w);
+    if (abandoned) { q[0].push("escapes_count"); q[1].push(++st.escapesCount); }
+    else if (outcome === "draw") { q[0].push("match_draws"); q[1].push(++st.matchDraws); }
+    else if (outcome === "win") { q[0].push("match_wins"); q[1].push(++st.matchWins); }
+    else { q[0].push("match_loses"); q[1].push(++st.matchLoses); }
     q[0].push("matches", "total_matches"); q[1].push(++st.matches, ++st.totalMatchesCount);
   }
 }
@@ -1416,6 +1427,7 @@ const le16 = (v: number) => [v & 0xff, (v >> 8) & 0xff];
 
 /** AllUtils.ResetBattleInfo. */
 function resetBattleInfo(r: RoomModel): void {
+  matchEnd(r.uniqueRoomId, r.seed);
   for (const s of r.slots) {
     if (s.playerId > 0n && s.state >= SlotState.LOAD) { s.state = SlotState.NORMAL; s.resetSlot(); }
     if (!r.isBotMode() && s.state !== SlotState.EMPTY && s.state !== SlotState.CLOSE && s.playerId === 0n) s.state = SlotState.EMPTY;
@@ -1424,8 +1436,8 @@ function resetBattleInfo(r: RoomModel): void {
   releaseClanMatch(r);
   r.frKills = r.frDeaths = r.frAssists = r.ctKills = r.ctDeaths = r.ctAssists = 0;
   r.frRounds = r.ctRounds = r.frDino = r.ctDino = 0;
-  r.battleStart = 0; r.timeRoom = 0; r.bar1 = r.bar2 = 0; r.ingameAiLevel = 0; r.matchStart = 0; r.actors.clear();
-  for (const hook of battleEndHooks) hook(r); // chat ring, votes and report dedupe live in memory only: gone with the match
+  r.battleStart = 0; r.timeRoom = 0; r.bar1 = r.bar2 = 0; r.ingameAiLevel = 0; r.matchStart = 0;r.movementReadyAt=0; r.actors.clear();
+  for (const hook of battleEndHooks) hook(r); // chat ring and report dedupe live in memory only: gone with the match
   r.state = RoomState.READY;
   r.updateRoomInfo();
   r.udpServer = null;
@@ -1454,13 +1466,15 @@ export function readChangeRoomInfo(rd: PacketReader) {
   const randomMaps = rd.readB(24), countdownIG = rd.readC(), leaderAddr = rd.readB(4), killCam = rd.readC(); rd.readH();
   const aiCount = rd.readC(), aiLevel = rd.readC();
   // web extension (the C# request ends here): C apply + S(4) password, so the leader can set / clear it from the settings window
-  const setPassword = rd.remaining >= 5 && rd.readC() === 1, password = setPassword ? rd.readS(4) : "";
-  return { name, mapId, rule, stage, roomType, reqState, countPlayers, slotCount, ping, weaponsFlag, stageFlag, newInt, leaderName, killTime, limit, watchRuleFlag, balance, randomMaps, countdownIG, leaderAddr, killCam, aiCount, aiLevel, setPassword, password };
+  const hasPassword = rd.remaining >= 5;
+  const setPassword = hasPassword && rd.readC() === 1, password = hasPassword ? rd.readS(4) : "";
+  const aiAllies = rd.remaining ? Math.min(7, rd.readC()) : undefined;
+  return { name, mapId, rule, stage, roomType, reqState, countPlayers, slotCount, ping, weaponsFlag, stageFlag, newInt, leaderName, killTime, limit, watchRuleFlag, balance, randomMaps, countdownIG, leaderAddr, killCam, aiCount, aiLevel, aiAllies, setPassword, password };
 }
 
 export function handleChangeRoomInfo(c: GameClient, rd: PacketReader): void {
   const { name, mapId, rule, stage, roomType, reqState, countPlayers, slotCount, ping, weaponsFlag, stageFlag, newInt, leaderName, killTime, limit,
-    watchRuleFlag, balance, randomMaps, countdownIG, leaderAddr, killCam, aiCount, aiLevel, setPassword, password } = readChangeRoomInfo(rd);
+    watchRuleFlag, balance, randomMaps, countdownIG, leaderAddr, killCam, aiCount, aiLevel, aiAllies, setPassword, password } = readChangeRoomInfo(rd);
   const p = c.player, r = roomOf(p);
   if (!p || !r || r.leader !== p.slotId || r.state !== RoomState.READY) return;
   const renamed = r.name !== name;
@@ -1469,7 +1483,8 @@ export function handleChangeRoomInfo(c: GameClient, rd: PacketReader): void {
   r.ping = ping; r.flag = stageFlag; r.newInt = newInt; r.killTime = killTime; r.limit = limit;
   r.watchRuleFlag = roomType === RoomCondition.Ace ? 142 : watchRuleFlag;
   r.balanceType = balance; r.randomMaps = randomMaps; r.countdownIG = countdownIG; r.leaderAddr = leaderAddr; r.killCam = killCam;
-  r.aiCount = aiCount; r.aiLevel = aiLevel;
+  r.aiCount = Math.max(1, Math.min(8, aiCount)); r.aiLevel = Math.max(1, Math.min(10, aiLevel));
+  if (aiAllies !== undefined) r.aiAllies = aiAllies;
   // PASSWORD (4) in the echoed flag is the old state: the password itself decides (GetFlag adds the bit back while it is set)
   if (setPassword) { r.password = password; r.flag &= ~StageFlag.PASSWORD; }
   r.setSlotCount(slotCount, false, true);
@@ -1557,7 +1572,7 @@ export function handleChangeLeader(c: GameClient, rd: PacketReader): void {
 /**
  * PROTOCOL_ROOM_REQUEST_MAIN_REQ (3611): a player asks for the leadership. Majority (allPlayers / 2 + 1) of the room's votes takes it;
  * a GM takes it at once and in any room state. Each vote is announced with 3612 {slot}; the change with 3616 {slot} + SLOTINFO.
- * [web] a GM taking over a room in battle also moves the P2P host (voteLeader.handoffLeader), the C# has no P2P.
+ * [web] a GM taking over a room in battle also updates room leadership (handoffLeader).
  */
 export function handleRequestMain(c: GameClient): void {
   const p = c.player, r = roomOf(p);
@@ -1588,17 +1603,26 @@ export function handleRequestMain(c: GameClient): void {
 /** Match -> Game (SendMatchInfo) of the server-hosted match (../match/serverMatch.ts). A "death" is the core's own
  * damage (MatchCore.simpleDeath on ObjectType.User hits): the same accounting as a DEATH_REQ, without a client to trust. */
 export function fromServerMatch(r: RoomModel, m: GameSyncOut): void {
+  if (m.t === 'bomb') {
+    // the match core's plant / defuse (MissionData: position and hold time checked there), humans and bots alike
+    if (r.state !== RoomState.BATTLE || r.roundTimer || r.roundEnding || r.roomType !== RoomCondition.Bomb && r.roomType !== RoomCondition.Tutorial) return;
+    const bot = matchIsBot(r.uniqueRoomId, r.seed, m.slot), s = r.getSlot(m.slot);
+    if (!bot && (!s || s.state !== SlotState.BATTLE || (s.deathState & DeadEnum.Dead))) return;
+    if (m.type === 0 && !r.activeC4) applyBombInstall(r,m.slot,m.bombArea,0,m.pos,bot);
+    if (m.type === 1 && r.activeC4) applyBombUninstall(r,m.slot,bot);
+    return;
+  }
   if (m.t === "sabotage") {
-    // Destroy / Defence: the objectives' bars, what the leader's 5166 carried over P2P
+    // Destroy / Defence: the objectives' bars from the match core
     if (!r.roundTimer && r.state === RoomState.BATTLE && (r.roomType === RoomCondition.Destroy || r.roomType === RoomCondition.Defense)) applyGeneratorInfo(r, m.bar1, m.bar2, m.slotDamage);
     return;
   }
   if (m.t !== "death" || r.roundTimer || r.state < RoomState.BATTLE) return;
   const ks = r.getSlot(m.killerSlot);
-  if (!ks || ks.state < SlotState.BATTLE) return;
+  if (!ks || (ks.state < SlotState.BATTLE && !matchIsBot(r.uniqueRoomId, r.seed, ks.id))) return;
   const frags = m.deaths.filter((d) => {
     const v = r.getSlot(d.slot);
-    return !!v && v.state === SlotState.BATTLE && v.playerId > 0n && !(v.deathState & DeadEnum.Dead);
+    return !!v && ((v.state === SlotState.BATTLE && v.playerId > 0n) || matchIsBot(r.uniqueRoomId, r.seed, v.id)) && !(v.deathState & DeadEnum.Dead);
   });
   if (!frags.length) return;
   const [kx, ky, kz] = m.killerPos;

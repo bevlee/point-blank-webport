@@ -61,6 +61,14 @@ export class PacketWriter {
     return this;
   }
 
+  /** float64 (web-only records: net/moveTrace.ts move state) */
+  writeF64(v: number): this {
+    this.ensure(8);
+    this.view.setFloat64(this.length, v, true);
+    this.length += 8;
+    return this;
+  }
+
   writeB(bytes: Uint8Array | number[]): this {
     const b = bytes instanceof Uint8Array ? bytes : Uint8Array.from(bytes);
     this.ensure(b.length);
@@ -150,6 +158,13 @@ export class PacketReader {
     this.need(4);
     const v = this.view.getFloat32(this.pos, true);
     this.pos += 4;
+    return v;
+  }
+
+  readF64(): number {
+    this.need(8);
+    const v = this.view.getFloat64(this.pos, true);
+    this.pos += 8;
     return v;
   }
 

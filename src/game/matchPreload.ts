@@ -11,7 +11,7 @@ import { loadStrings } from "../lobby/ui/i18n";
 import { loadItemNames } from "../lobby/state/itemNames";
 import { WeaponDb } from "../weapons/data";
 import { SfxCatalog } from "../weapons/audio";
-import { fxUrl, loadWeaponFx, sightInfo } from "../weapons/sights";
+import { loadWeaponFx } from "../weapons/sights";
 import { preloadFx } from "../weapons/effects";
 import { createWeaponModel } from "../weapons/worldModel";
 import { loadWeaponAnimSet } from "../weapons/weaponAnim";
@@ -46,8 +46,6 @@ export interface MatchSet {
   bomb?: boolean;
 }
 
-/** held so the scope textures stay decoded until the first zoom draws them */
-const scopeArt: HTMLImageElement[] = [];
 /** the in-battle UI that Game.create mounts without waiting (ESC menu, T menu, chat, vote), their sheets and data */
 async function preloadBattleUi(localDefs: WeaponDef[]): Promise<void> {
   // Cross weapon icon index (ui/cross/icons, 1.3 MB): the T menu's weapon icons; sheet paths are under UI_BASE
@@ -59,18 +57,6 @@ async function preloadBattleUi(localDefs: WeaponDef[]): Promise<void> {
   await Promise.all([
     loadStrings(), loadItemNames(), ClassicOptionWindow.preload(), EscMenu.preload(),
   ]);
-}
-
-/** ScopeOverlay draws the HUD texture of the weapon (an Image on the first zoom): decode the ones of the match's scoped weapons now */
-function preloadScopes(defs: WeaponDef[]): Promise<void> {
-  const urls = new Set<string>();
-  for (const d of defs) { const hud = sightInfo(d.id)?.hud; if (hud) urls.add(fxUrl(hud)); }
-  return Promise.all([...urls].map((u) => new Promise<void>((ok) => {
-    const i = new Image();
-    i.onload = i.onerror = () => ok();
-    i.src = u;
-    scopeArt.push(i);
-  }))).then(() => {});
 }
 
 /** Objects for the shader / texture warm-up (render/warmup.ts warmScene); dispose() after it. */
@@ -138,7 +124,6 @@ export async function preloadMatch(set: MatchSet): Promise<WarmSet> {
     preloadAmbient("/assets", CurrentMap),
     preloadHudArt(ids, CurrentMap),
     preloadBattleUi(localDefs),
-    preloadScopes(defs),
     ...(set.bomb ? [preloadBomb(), jsonOnce("/assets/cross/maps/bombsites.json").catch(() => null)] : []),
     preloadViewmodel(localDefs),
     // 3PV clips of each skeleton family present (female bundle only when a female character is in the match)

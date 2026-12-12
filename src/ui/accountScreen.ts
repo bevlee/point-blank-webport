@@ -1,4 +1,4 @@
-import { registerAccount, loginAccount, tokenToBytes, AccountApiError } from "../net/accountApi.js";
+import { loginAccount, saveSession, tokenToBytes, AccountApiError } from "../net/accountApi.js";
 import { Stage } from "../lobby/ui/LayoutRenderer.ts";
 
 export interface AccountSession {
@@ -45,7 +45,7 @@ function ensureStyles(): void {
   document.head.appendChild(style);
 }
 
-export function showAccountScreen(): Promise<AccountSession> {
+export function showAccountScreen(onCancel?: () => void): Promise<AccountSession | null> {
   ensureStyles();
 
   return new Promise((resolve) => {
@@ -59,26 +59,19 @@ export function showAccountScreen(): Promise<AccountSession> {
     stage.design.innerHTML = `
       <input class="pb-account-input" id="pb-acc-username" type="text" autocomplete="username" maxlength="16" style="${ID_RECT}" />
       <input class="pb-account-input" id="pb-acc-password" type="password" autocomplete="current-password" maxlength="64" style="${PW_RECT}" />
-      <button class="pb-account-btn active" id="pb-acc-submit" type="button" style="left:387px;top:552px;width:121px;height:24px">LOG IN</button>
-      <button class="pb-account-btn" id="pb-acc-mode" type="button" style="left:515px;top:552px;width:121px;height:24px">REGISTER</button>
+      <button class="pb-account-btn active" id="pb-acc-submit" type="button" style="left:387px;top:552px;width:249px;height:24px">LOG IN</button>
+      <button class="pb-account-btn" id="pb-acc-back" type="button" style="left:387px;top:584px;width:249px;height:24px">BACK TO GUEST</button>
       <div class="pb-account-error" id="pb-acc-error"></div>
     `;
 
-    let mode: "login" | "register" = "login";
-    const modeBtn = stage.design.querySelector<HTMLButtonElement>("#pb-acc-mode")!;
     const submitBtn = stage.design.querySelector<HTMLButtonElement>("#pb-acc-submit")!;
     const usernameInput = stage.design.querySelector<HTMLInputElement>("#pb-acc-username")!;
     const passwordInput = stage.design.querySelector<HTMLInputElement>("#pb-acc-password")!;
     const errorBox = stage.design.querySelector<HTMLElement>("#pb-acc-error")!;
-
-    // [RECRIADO] the original LOGIN box has no register mode: the submit button and the CADASTRAR / VOLTAR switch are ours
-    function setMode(next: "login" | "register"): void {
-      mode = next;
-      modeBtn.textContent = next === "login" ? "REGISTER" : "BACK";
-      submitBtn.textContent = next === "login" ? "LOG IN" : "CREATE ACCOUNT";
-      passwordInput.autocomplete = next === "login" ? "current-password" : "new-password";
-      hideError();
-    }
+    let closed = false;
+    stage.design.querySelector("#pb-acc-back")!.addEventListener("click", () => {
+      closed = true; stage.destroy(); overlay.remove(); onCancel?.(); resolve(null);
+    });
 
     function showError(message: string): void {
       errorBox.textContent = message;
@@ -89,9 +82,8 @@ export function showAccountScreen(): Promise<AccountSession> {
       errorBox.classList.remove("visible");
     }
 
-    modeBtn.addEventListener("click", () => setMode(mode === "login" ? "register" : "login"));
-
     async function submit(): Promise<void> {
+      if (submitBtn.disabled || closed) return;
       hideError();
       const username = usernameInput.value.trim();
       const password = passwordInput.value;
@@ -108,18 +100,19 @@ export function showAccountScreen(): Promise<AccountSession> {
       submitBtn.disabled = true;
       submitBtn.textContent = "PLEASE WAIT...";
       try {
-        const result = mode === "login"
-          ? await loginAccount(username, password)
-          : await registerAccount(username, password);
+        const result = await loginAccount(username, password);
 
+        if (closed) return;
+        saveSession(result);
         stage.destroy();
         overlay.remove();
         resolve({ token: tokenToBytes(result.token), username: result.nickname });
       } catch (err) {
+        if (closed) return;
         const message = err instanceof AccountApiError ? err.message : "Could not connect to the account server";
         showError(message);
         submitBtn.disabled = false;
-        submitBtn.textContent = mode === "login" ? "LOG IN" : "CREATE ACCOUNT";
+        submitBtn.textContent = "LOG IN";
       }
     }
 

@@ -15,8 +15,8 @@ review
 **/*.db
 **/*.db-*
 deploy/backups
-deploy/turnserver.conf
-deploy/turn-tls
+deploy/*server.conf
+deploy/*-tls
 **/*.dump
 **/*.pem
 **/*.key

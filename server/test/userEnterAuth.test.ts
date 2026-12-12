@@ -8,7 +8,7 @@ import { EventEmitter } from "node:events";
 import { PacketReader, PacketWriter } from "../../src/net/packet.ts";
 import { pool } from "../src/db.ts";
 import { handleUserEnter, kickGameSession, onlineAccounts, type GameClient } from "../src/game/gameServer.ts";
-import { mintEnterTicket, mintSignalTicket, readEnterTicket, readSignalTicket } from "../src/web/signalTicket.ts";
+import { mintEnterTicket, mintMatchTicket, readEnterTicket, readMatchTicket } from "../src/web/matchTicket.ts";
 import { WsSocket } from "../src/web/wsSocket.ts";
 import { opOf, u32 } from "./fakeRoom.ts";
 
@@ -43,8 +43,8 @@ test("enter ticket: round trip; tampered, expired, other kind or garbage read as
   const forged = Buffer.from(Buffer.from(body, "base64url").toString().replace(String(PID), "1")).toString("base64url");
   assert.equal(readEnterTicket(`${forged}.${sig}`), null, "claims changed under the old MAC");
   assert.equal(readEnterTicket(mintEnterTicket(PID, -1000)), null, "expired");
-  assert.equal(readEnterTicket(mintSignalTicket("100003-400004", 1, PID)), null, "a /signal ticket is not an enter ticket");
-  assert.equal(readSignalTicket(t), null, "an enter ticket is not a /signal ticket");
+  assert.equal(readEnterTicket(mintMatchTicket("100003-400004", 1, PID)), null, "a /match ticket is not an enter ticket");
+  assert.equal(readMatchTicket(t), null, "an enter ticket is not a /match ticket");
   assert.equal(readEnterTicket(undefined), null);
   assert.equal(readEnterTicket("x".repeat(300)), null);
 });

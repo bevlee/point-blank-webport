@@ -116,8 +116,8 @@ check("errorRing scrubs query / token / long blobs", !errs.includes("SECRET123")
 check("errorRing scrubs a bare 32-char token", scrub(`ws closed 3f9a${"0b".repeat(14)} x`) === "ws closed [x] x" && scrub("short abcdef0123456789") === "short abcdef0123456789");
 for (let i = 0; i < 40; i++) pushError(`e${i} ` + "z".repeat(400));
 check("errorRing bounded (20 x 300)", lastErrors().length === 20 && lastErrors().every((e) => e.length <= 300));
-const meta = JSON.parse(buildBugMeta({ p2p_role: "host", room_id: 4 }));
-check("bug meta fields", meta.p2p_role === "host" && meta.room_id === 4 && Array.isArray(meta.last_errors) && "client_build" in meta && "fps" in meta && "ping" in meta && "map" in meta && "mode" in meta && "user_agent" in meta);
+const meta = JSON.parse(buildBugMeta({ room_id: 4 }));
+check("bug meta fields", meta.room_id === 4 && Array.isArray(meta.last_errors) && "client_build" in meta && "fps" in meta && "ping" in meta && "map" in meta && "mode" in meta && "user_agent" in meta);
 check("bug meta <= 4000", buildBugMeta().length <= 4000);
 
 const failed = checks.filter((x) => !x.ok);

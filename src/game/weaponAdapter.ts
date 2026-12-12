@@ -406,7 +406,7 @@ export class PbWeaponsBridge implements WeaponSystem {
       reloading: h.reloading,
       reloadProgress: h.reloadProgress,
       spreadDeg: h.scoped ? 0 : h.spreadDeg,
-      zoomFov: h.scoped ? h.fov : null, // scoped: hide crosshair; FOV itself is driven by src/weapons
+      zoomFov: h.aimOverlay ? h.fov : null, // aiming overlay owns the reticle
       laserOn: !!h.laserOn,
     };
   }

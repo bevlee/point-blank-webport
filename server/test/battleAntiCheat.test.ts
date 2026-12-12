@@ -1,6 +1,7 @@
 // Battle guard: the client declares kills (DEATH_REQ 5135), respawns (5137),
 // the end of the clock (TIMERSYNC 5168) and the F2 test menu (5199). Each rule: one packet taken, one refused.
 //   node --test test/battleAntiCheat.test.ts
+import { coreDeath } from "./fakeRoom.ts";
 import { test, beforeEach, afterEach, mock } from "node:test";
 import assert from "node:assert/strict";
 import { PacketReader, PacketWriter } from "../../src/net/packet.ts";
@@ -9,11 +10,11 @@ import { PlayerEquipment, PlayerMissions } from "../src/shared/models.ts";
 import { CouponEffects, data } from "../src/shared/data.ts";
 import { MT } from "../src/game/progress.ts";
 import { RoomModel, RoomState, SlotState, DeadEnum } from "../src/game/roomModel.ts";
-import { battleGuard, handleDeath, handleDevBomb, handleRespawn, handleTimerSync } from "../src/game/roomHandlers.ts";
+import { battleGuard, handleDeath, handleDevBomb, handleRespawn, advanceBattleClock, handleTimerSync, fromServerMatch, handlePreStartBattle, handleStartBattle } from "../src/game/roomHandlers.ts";
 import type { ChannelModel } from "../src/game/channel.ts";
 import type { GameClient } from "../src/game/gameServer.ts";
-// these cover the P2P trust path (client DEATH_REQ / leader 5166); the server-hosted match is src/p2p/test/serverMatch.test.ts
-process.env.PB_MATCH_MODE = "p2p";
+import { matchCoreOf, matchEnd, matchOpen, matchHooks } from "../src/match/serverMatch.ts";
+import { buildHandshake } from "../../src/net/matchUdp.ts";
 
 const WEAPON = 105007, TDM = 4, BOMB = 8;
 const opOf = (b: Uint8Array) => b[0] | (b[1] << 8);
@@ -77,19 +78,19 @@ test("5199 ends the bomb round only with PB_DEV_OPS", () => {
 
 // -----------------------------------------------------------------------------------------------------------------
 
-test("TIMERSYNC 0 from a non-leader is refused, the leader's ends the round", () => {
+test("clock expiry uses server time equally for every player", () => {
   const w = world(2, BOMB);
   w.r.battleStart = Date.now() - 181000; // TIMES[0] = 3 min: the server's round clock is out
   handleTimerSync(w.clients[1], timerSync(0));
-  assert.equal(w.ops(5155).length, 0);
-  assert.equal(w.r.slots[1].strikes, 1);
-  handleTimerSync(w.clients[0], timerSync(0));
   assert.equal(w.ops(5155).length, 2);
+  assert.equal(w.r.slots[1].strikes, 0);
+  handleTimerSync(w.clients[0], timerSync(0));
+  assert.equal(w.ops(5155).length, 2, 'expiry is applied once');
   assert.equal(w.r.ctRounds, 1);
   done(w);
 });
 
-test("the leader's TIMERSYNC 0 before the server clock runs out is refused (taken within the slack)", () => {
+test("the server clock ends the round without a leader update", () => {
   const w = world(2, BOMB);
   w.r.battleStart = Date.now() - 60000; // 2 min left
   handleTimerSync(w.clients[0], timerSync(0));
@@ -97,15 +98,18 @@ test("the leader's TIMERSYNC 0 before the server clock runs out is refused (take
   assert.equal(w.r.slots[0].strikes, 1);
   w.r.battleStart = Date.now() - 178000; // 2 s left: inside the 3 s slack
   handleTimerSync(w.clients[0], timerSync(0));
+  assert.equal(w.ops(5155).length, 0, "two seconds remain");
+  w.r.battleStart = Date.now() - 181000;
+  advanceBattleClock(w.r);
   assert.equal(w.ops(5155).length, 2);
   done(w);
 });
 
 // -----------------------------------------------------------------------------------------------------------------
 
-test("the respawn after a DEATH_REQ death waits RespawnTime (5 s minus the 1.5 s slack), then is served", () => {
+test("the respawn after a core death waits RespawnTime (5 s minus the 1.5 s slack), then is served", () => {
   const w = world();
-  handleDeath(w.clients[0], deathReq(0, 1));
+  coreDeath(w.r, 0, 1, WEAPON);
   assert.ok(w.r.slots[1].deathState & DeadEnum.Dead);
   handleRespawn(w.clients[1], respawnReq());
   assert.equal(w.ops(5138).length, 0, "held");
@@ -117,32 +121,13 @@ test("the respawn after a DEATH_REQ death waits RespawnTime (5 s minus the 1.5 s
   done(w);
 });
 
-test("a spawn kill whose DEATH_REQ beats the victim's RESPAWN still counts; that late RESPAWN is stale (TLA+ BattleLife)", () => {
-  const w = world();
-  const v = w.r.slots[1];
-  handleDeath(w.clients[0], deathReq(0, 1));        // life 1 ends
-  mock.timers.tick(5000);                           // the victim's client respawns, its RESPAWN still on the way
-  handleDeath(w.clients[0], deathReq(0, 1));        // the killer saw life 2 and killed it: that report arrives first
-  assert.equal(w.ops(5136).length, 4, "both kills broadcast (2 fighters each)");
-  assert.equal(v.allDeaths, 2);
-  assert.equal(w.r.frKills, 2);
-  assert.equal(w.r.slots[0].strikes, 0, "honest play, no strike");
-  handleRespawn(w.clients[1], respawnReq());        // the late RESPAWN of life 2
-  mock.timers.tick(6000);
-  assert.equal(w.ops(5138).length, 0, "stale RESPAWN: nobody sees the victim come back while it is dead");
-  assert.ok(v.deathState & DeadEnum.Dead);
-  handleRespawn(w.clients[1], respawnReq());        // life 3's RESPAWN, 6 s after the 2nd death
-  assert.equal(w.ops(5138).length, 2, "served");
-  assert.equal(v.deathState, DeadEnum.Alive);
-  done(w);
-});
 
-test("round modes: a DEATH_REQ on a fighter already dead this round is still skipped", () => {
+test("round modes: a core death on a fighter already dead this round is still skipped", () => {
   const w = world(2, BOMB);
-  handleDeath(w.clients[0], deathReq(0, 1));
+  coreDeath(w.r, 0, 1, WEAPON);
   const n = w.ops(5136).length;
   mock.timers.tick(5000);
-  handleDeath(w.clients[0], deathReq(0, 1));
+  coreDeath(w.r, 0, 1, WEAPON);
   assert.equal(w.ops(5136).length, n, "no second kill");
   assert.equal(w.r.slots[1].allDeaths, 1);
   done(w);
@@ -151,26 +136,12 @@ test("round modes: a DEATH_REQ on a fighter already dead this round is still ski
 test("a Respawn100 coupon respawns at once", () => {
   const w = world();
   w.accounts[1].effects = CouponEffects.Respawn100;
-  handleDeath(w.clients[0], deathReq(0, 1));
+  coreDeath(w.r, 0, 1, WEAPON);
   handleRespawn(w.clients[1], respawnReq());
   assert.equal(w.ops(5138).length, 2);
   done(w);
 });
 
-test("deaths of one victim are capped by its time in battle / RespawnTime", () => {
-  const w = world();
-  const v = w.r.slots[1];
-  v.startTime = Date.now() - 2000; v.allDeaths = 1; // a 2nd death 2 s into the battle
-  handleDeath(w.clients[0], deathReq(0, 1));
-  assert.equal(w.ops(5136).length, 0);
-  assert.equal(v.allDeaths, 1);
-  assert.equal(w.r.slots[0].strikes, 1);
-  v.startTime = Date.now() - 6000; // 6 s: room for 2 lives
-  handleDeath(w.clients[0], deathReq(0, 1));
-  assert.equal(w.ops(5136).length, 2);
-  assert.equal(v.allDeaths, 2);
-  done(w);
-});
 
 test("a weapon no slot of the match has still kills (honest clients report some by name) but earns no weapon mission", () => {
   // 1 card, 1 task: 5 kills with a weapon of class 5 (WEAPON 105007 and 105099 are both class 5)
@@ -180,25 +151,15 @@ test("a weapon no slot of the match has still kills (honest clients report some 
   const m = new PlayerMissions();
   m.actualMission = 1; m.at(1).cardSetId = 99; m.at(1).currentCard = 0;
   w.accounts[0].mission = m; ks.missions = m.clone();
-  handleDeath(w.clients[0], deathReq(0, 1, 105099));
+  coreDeath(w.r, 0, 1, 105099);
   assert.equal(w.ops(5136).length, 2, "the kill counts");
   assert.equal(ks.missions!.current.progress[0], 0, "no weapon mission");
   v.deathState = DeadEnum.Alive;
-  handleDeath(w.clients[0], deathReq(0, 1, WEAPON));
+  coreDeath(w.r, 0, 1, WEAPON);
   assert.equal(ks.missions!.current.progress[0], 1);
   done(w);
 });
 
-test("the killer is the sender's slot, also in an AI room", () => {
-  const w = world(3);
-  w.r.stage = 2; // AI room: the C# skipped the killer check here
-  handleDeath(w.clients[0], deathReq(1, 2)); // slot 0 reports slot 1 killing slot 2
-  assert.equal(w.ops(5136).length, 0);
-  assert.equal(w.r.slots[2].deathState, DeadEnum.Alive);
-  handleDeath(w.clients[1], deathReq(1, 2));
-  assert.equal(w.ops(5136).length, 3);
-  done(w);
-});
 
 test("the victim is a live fighter of the other team (or the killer itself)", () => {
   const w = world(3);
@@ -207,23 +168,11 @@ test("the victim is a live fighter of the other team (or the killer itself)", ()
   handleDeath(w.clients[0], deathReq(0, 5)); // nobody in slot 5
   assert.equal(w.ops(5136).length, 0);
   handleDeath(w.clients[0], deathReq(0, 0)); // suicide
-  assert.equal(w.ops(5136).length, 3);
-  assert.equal(w.r.slots[0].strikes, 2);
+  assert.equal(w.ops(5136).length, 0);
+  assert.equal(w.r.slots[0].deathState, DeadEnum.Alive);
   done(w);
 });
 
-test("a death type past CharaDeath is echoed as DEFAULT, a headshot stays a headshot", () => {
-  const w = world(3);
-  const hitspotOf = (b: Uint8Array) => { const rd = new PacketReader(b); rd.readH(); rd.readC(); rd.readC(); rd.readC(); rd.readD(); rd.readT(); rd.readT(); rd.readT(); rd.readC(); rd.readC(); rd.readC(); rd.readC(); return rd.readC(); };
-  handleDeath(w.clients[0], deathReq(0, 1, WEAPON, 0xf1));
-  assert.equal(hitspotOf(w.ops(5136)[0].bytes), 0x11);
-  w.sent.length = 0;
-  w.r.slots[0].startTime = Date.now() - 60000;
-  handleDeath(w.clients[1], deathReq(1, 0, WEAPON, 0x30));
-  assert.equal(hitspotOf(w.ops(5136)[0].bytes), 0x30);
-  assert.equal(w.r.slots[1].allHeadshots, 1);
-  done(w);
-});
 
 test("strikes reach PB_BATTLE_STRIKES = the session drops once", () => {
   const w = world();
@@ -231,4 +180,84 @@ test("strikes reach PB_BATTLE_STRIKES = the session drops once", () => {
   for (let i = 0; i < 4; i++) handleTimerSync(w.clients[1], timerSync(0));
   assert.deepEqual(w.closed, [1]);
   done(w);
+});
+
+test("client-reported kills cannot change the server score, including AI rooms", () => {
+  const w = world(3);
+  w.r.stage = 2;
+  handleDeath(w.clients[0], deathReq(0, 1));
+  assert.equal(w.ops(5136).length, 0);
+  assert.equal(w.r.slots[1].deathState, DeadEnum.Alive);
+  assert.equal(w.r.slots[0].allKills, 0);
+  done(w);
+});
+
+test("a fall right after an enemy's hit is that enemy's kill; long after, a suicide", () => {
+  const w = world(2);
+  matchOpen(w.r.uniqueRoomId, w.r.seed, { barefistOnly: false }, () => {});
+  try {
+    const core = matchCoreOf(w.r.uniqueRoomId, w.r.seed)!;
+    const key = { uniqueRoomId: w.r.uniqueRoomId >>> 0, roomSeed: w.r.seed >>> 0 };
+    for (const slot of [0, 1]) core.receive(`p${slot}`, buildHandshake(65, slot, 100 + slot, key));
+    const v = core.rooms[0].players[1];
+    v.lastHitBy = 0; v.lastHitAt = Date.now() - 1000; v.lastHitWeapon = WEAPON;
+    matchHooks.game=(_key,m)=>fromServerMatch(w.r,m);
+    v.life=100;v.dead=false;
+    core.movementDamage(1,100); // server detects the fall 1 s after slot 0 shot it
+    assert.equal(w.r.slots[0].allKills, 1, "slot 0's kill");
+    assert.equal(w.r.slots[1].allDeaths, 1);
+    const ack = w.ops(5136).at(-1)!.bytes;
+    assert.equal(ack[2 + 2], 0, "the 5136 names slot 0 as the killer");
+    w.r.slots[1].deathState = DeadEnum.Alive;
+    v.lastHitAt = Date.now() - 4000;
+    v.life=100;v.dead=false;
+    core.movementDamage(1,100); // server detects the fall 4 s after the hit
+    assert.equal(w.r.slots[0].allKills, 1);
+    assert.equal(w.r.slots[1].allDeaths, 2);
+  } finally { matchHooks.game=null;matchEnd(w.r.uniqueRoomId, w.r.seed); done(w); }
+});
+
+test('Game kill notifications redact hidden enemy coordinates for each recipient', () => {
+  const w=world(3);
+  try {
+    fromServerMatch(w.r,{t:'death',room:{roomId:w.r.roomId,channelId:w.r.channelId,serverId:w.r.serverId,uniqueRoomId:w.r.uniqueRoomId,roomSeed:w.r.seed},killerSlot:0,objectId:1,weaponId:WEAPON,killerPos:[19,3,28],deaths:[{slot:1,weaponClass:5,deathType:1,pos:[22,4,29],assistSlot:0}]});
+    const killer=w.ops(5136).find(p=>p.to===100n),enemy=w.ops(5136).find(p=>p.to===101n),teammate=w.ops(5136).find(p=>p.to===102n);
+    assert.ok(killer&&enemy&&teammate);
+    const x=(bytes:Uint8Array)=>new DataView(bytes.buffer,bytes.byteOffset,bytes.byteLength).getFloat32(9,true);
+    assert.equal(x(killer.bytes),19);assert.equal(x(teammate.bytes),19);
+    assert.equal(x(enemy.bytes),0,'hidden killer location is absent from the Game channel too');
+  } finally {done(w);}
+});
+
+test('a repeated respawn request cannot refill a living player or advance its generation', () => {
+  const w=world();
+  try {
+    handleRespawn(w.clients[0],respawnReq());
+    const count=w.r.slots[0].spawnsCount,packets=w.ops(5138).length;
+    assert.equal(count,1);
+    for(let i=0;i<5;i++)handleRespawn(w.clients[0],respawnReq());
+    assert.equal(w.r.slots[0].spawnsCount,count);
+    assert.equal(w.ops(5138).length,packets);
+  } finally {done(w);}
+});
+test('a round-mode death and a late spectator wait for a server-authorized round restart', () => {
+  const w=world(2,BOMB);
+  try {
+    w.r.slots[0].firstRespawn=false;w.r.slots[0].deathState=DeadEnum.Dead;w.r.slots[0].deathAt=Date.now()-60000;
+    handleRespawn(w.clients[0],respawnReq());assert.equal(w.ops(5138).length,0);
+    w.r.slots[1].spectator=true;
+    handleRespawn(w.clients[1],respawnReq());assert.equal(w.ops(5138).length,0);
+    w.r.slots[0].deathState|=DeadEnum.UseChat;
+    handleRespawn(w.clients[0],respawnReq());assert.equal(w.ops(5138).length,2);
+  } finally {done(w);}
+});
+
+test('replaying loading transitions cannot remove a living fighter from authoritative battle state', () => {
+  const w=world();
+  try {
+    handlePreStartBattle(w.clients[0],new PacketReader(new PacketWriter().writeC(w.r.mapId).writeC(w.r.rule).writeC(w.r.stage).writeC(w.r.roomType).toBytes()));
+    assert.equal(w.r.slots[0].state,SlotState.BATTLE);
+    handleStartBattle(w.clients[0]);
+    assert.equal(w.r.slots[0].state,SlotState.BATTLE);
+  } finally {done(w);}
 });

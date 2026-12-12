@@ -54,10 +54,9 @@ export function slotPressed(inp: KeySource): number | null {
 }
 
 /**
- * In-battle chat and vote keys (not part of the 48-slot GAME_KEY_STRUCT row above).
+ * In-battle chat keys (not part of the 48-slot GAME_KEY_STRUCT row above).
  * - F2 / F3 switch the chat mode (all / team): client text STBL_IDX_CHATCOMBOBOX_TT "F2 chat geral / F3 chat do time"
  *   and STBL_IDX_CHATMESSAGE_HELP1/2. CONFIRMED by the strings.
- * - 9 / 0 vote Yes / No: client text STR_HUD_FORCIBLYREMOVE_KEY_AGREE "Aceitar (Key #9)" / KEY_REVERSE "Negar (Key #0)".
  *   CONFIRMED by the strings.
  * - Enter opens the chat field for everybody, Shift+Enter or Y for the team: [INFERIDO] (the exe's chat key handler was not
  * read; phase 0). Y is the team shortcut of many FPS games, not from the client.
@@ -74,6 +73,4 @@ export const CHAT_KEYS = {
   modeClan: ["F4"],
   /** slot 30 (hi 0x10, STBL_IDX_GAMEKEY_CHAT_HISTORY): default binding I3I_KEY 21 = L; toggles the history view (0xa53740) */
   history: ["KeyL"],
-  voteYes: ["Digit9", "Numpad9"],
-  voteNo: ["Digit0", "Numpad0"],
 } as const;

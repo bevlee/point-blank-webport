@@ -11,6 +11,37 @@ export interface AccountApiResult {
   nickname: string;
 }
 
+export interface PlayerIdentity extends AccountApiResult {
+  kind: "guest" | "bevsoft" | "local";
+  auth: { login: string; signup: string } | null;
+}
+export type PlayerSessionResult = PlayerIdentity | { kind: "choose-name"; auth: PlayerIdentity["auth"] };
+
+export async function openPlayerSession(options: { guestOnly?: boolean; name?: string } = {}): Promise<PlayerSessionResult> {
+  const { guestOnly = false, name } = options;
+  const res = await fetch(accountApiUrl(guestOnly ? "/api/guest" : "/api/session"), {
+    method: "POST", credentials: "include", headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ token: guestOnly ? undefined : loadSession()?.token, name }),
+  });
+  const body: unknown = await res.json();
+  if (!res.ok) {
+    throw new AccountApiError(res.status, body && typeof body === "object" && "error" in body && typeof body.error === "string" ? body.error : "Could not open your player profile");
+  }
+  if (!body || typeof body !== "object" || !("kind" in body) || !("auth" in body)) {
+    throw new Error("Invalid player session");
+  }
+  let auth: PlayerIdentity["auth"] = null;
+  if (body.auth !== null) {
+    if (!body.auth || typeof body.auth !== "object" || !("login" in body.auth) || typeof body.auth.login !== "string" || !("signup" in body.auth) || typeof body.auth.signup !== "string") throw new Error("Invalid account links");
+    auth = { login: body.auth.login, signup: body.auth.signup };
+  }
+  if (body.kind === "choose-name") return { kind: "choose-name", auth };
+  if (!("token" in body) || typeof body.token !== "string" || !("playerId" in body) || typeof body.playerId !== "string"
+      || !("nickname" in body) || typeof body.nickname !== "string" || (body.kind !== "guest" && body.kind !== "bevsoft" && body.kind !== "local")) throw new Error("Invalid player session");
+  if (body.kind !== "local") clearSession();
+  return { token: body.token, playerId: body.playerId, nickname: body.nickname, kind: body.kind, auth };
+}
+
 export class AccountApiError extends Error {
   constructor(
     public readonly status: number,

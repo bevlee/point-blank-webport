@@ -75,11 +75,15 @@ export class BombMode {
   speedKit = false;
   private held = 0;
   private sent = false;
+  /** the running hold for the wire (MissionData): its site area and an id that changes with every new hold; the server times
+   *  the hold itself and plants / defuses when it ran long enough [RECRIADO: the original sends its own plant start time] */
+  hold: { site: number; id: number } | null = null;
+  private holdCount = 0;
 
   readonly sites: BombSite[];
   readonly ev: BombEvents;
 
-  // no parameter properties: the P2P tests load this file with node's strip-only TypeScript
+  // no parameter properties: the match tests load this file with node's strip-only TypeScript
   constructor(sites: BombSite[], ev: BombEvents = {}) {
     this.sites = sites;
     this.ev = ev;
@@ -149,6 +153,7 @@ export class BombMode {
     this.progress = 0;
     this.held = 0;
     this.sent = false;
+    this.hold = null;
   }
 
   /** online: the server owns the fuse (5155 motive 2 explodes the bomb); the local clock only counts down for the display and waits at 0 */
@@ -165,7 +170,11 @@ export class BombMode {
       }
     }
     const want: BombAction = i.plantHeld && this.canPlant(i) ? "plant" : i.defuseHeld && this.canDefuse(i) ? "defuse" : null;
-    if (want !== this.action) { this.cancel(); this.action = want; } // released / moved away / died: the hold restarts
+    if (want !== this.action) { // released / moved away / died: the hold restarts
+      this.cancel();
+      this.action = want;
+      if (want) this.hold = { site: want === "plant" ? this.siteAt(i.pos) : this.planted!.site, id: ++this.holdCount };
+    }
     if (!want) return;
     this.held += dt;
     const total = want === "plant" ? this.plantSeconds : this.defuseSeconds;

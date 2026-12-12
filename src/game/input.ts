@@ -19,6 +19,9 @@ export class Input {
 
   private abort = new AbortController();
 
+  /** Touch play (game/touchControls.ts): true while the on-screen controls own the game, standing in for pointer lock. */
+  virtualLock: () => boolean = () => false;
+
   constructor(private lockTarget: HTMLElement = document.body) {
     const signal = this.abort.signal;
     window.addEventListener("keydown", (e) => {
@@ -75,7 +78,31 @@ export class Input {
   }
 
   get locked(): boolean {
-    return document.pointerLockElement === this.lockTarget;
+    return document.pointerLockElement === this.lockTarget || this.virtualLock();
+  }
+
+  /** On-screen controls: the same state a key / mouse button / mouse move would produce. */
+  setKey(code: string, down: boolean): void {
+    if (down && this.chatOpen) return;
+    if (down) {
+      if (!this.down.has(code)) this.pressed.add(code);
+      this.down.add(code);
+      this.activity = true;
+    } else this.down.delete(code);
+  }
+  setButton(b: number, down: boolean): void {
+    if (down) {
+      this.activity = true;
+      if (!this.locked || this.chatOpen) return;
+      if (!this.mouse.has(b)) this.mousePressed.add(b);
+      this.mouse.add(b);
+    } else this.mouse.delete(b);
+  }
+  addLook(dx: number, dy: number): void {
+    if (dx || dy) this.activity = true;
+    if (!this.locked) return;
+    this.lookDX += dx;
+    this.lookDY += dy;
   }
 
   key(code: string): boolean {

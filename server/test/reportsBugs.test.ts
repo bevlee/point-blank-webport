@@ -9,13 +9,12 @@ import { AUTO_MUTE_REPORTERS, REPORT_ERR, REPORT_TYPE, applyMute, isMuted, kinds
 import { social } from "../src/game/socialHandlers.ts";
 import { banState } from "../src/game/socialHandlers.ts";
 import { battleEndHooks } from "../src/game/roomModel.ts";
-import { battleRoom, fakeAccount, chatText, manualClock, type Sent } from "./fakeRoom.ts";
+import { battleRoom, fakeAccount, chatText, type Sent } from "./fakeRoom.ts";
 import { ringPush } from "../src/game/chatGuard.ts";
 
 const BASE = 9100000000;
 let db = false;
 before(async () => {
-  manualClock();
   try { await pool.query("SELECT 1 FROM bug_reports LIMIT 1"); db = true; } catch { db = false; }
   if (db) await clean();
 });
@@ -35,11 +34,11 @@ test("parseBugReport: limits, JSON object only, known fields to columns, the res
   assert.equal(parseBugReport("ok", "null"), null);
   assert.equal(parseBugReport("ok", "\"str\""), null);
   const r = parseBugReport("  a\u0000b\nlinha 2  ", JSON.stringify({
-    build: "abc123", userAgent: "UA", fps: 58.6, ping: "41", p2pRole: "host", mode: "tdm", map: "Hotel",
+    build: "abc123", userAgent: "UA", fps: 58.6, ping: "41", mode: "tdm", map: "Hotel",
     lastErrors: Array.from({ length: 30 }, (_, i) => `err${i}`), weapons: ["k2"], slot: 3,
   }))!;
   assert.equal(r.text, "ab\nlinha 2");
-  assert.deepEqual([r.client_build, r.user_agent, r.fps, r.ping, r.p2p_role, r.mode, r.map], ["abc123", "UA", 59, 41, "host", "tdm", "Hotel"]);
+  assert.deepEqual([r.client_build, r.user_agent, r.fps, r.ping, r.mode, r.map], ["abc123", "UA", 59, 41, "tdm", "Hotel"]);
   assert.equal(r.last_errors!.length, 20);
   assert.equal(r.last_errors!.at(-1), "err29");
   assert.deepEqual(r.extra, { weapons: ["k2"], slot: 3 });
@@ -59,7 +58,7 @@ test("bug report: saved with columns, then 3 per hour per account", async (t) =>
   if (!db) return t.skip("no Postgres");
   const sent: Sent[] = [];
   const p = fakeAccount(BASE + 1, "BugMan", sent);
-  const meta = JSON.stringify({ build: "b1", fps: 60, ping: 30, p2pRole: "guest", lastErrors: ["boom"], extraField: true });
+  const meta = JSON.stringify({ build: "b1", fps: 60, ping: 30, lastErrors: ["boom"], extraField: true });
   const a = await saveBugReport(p, "tela preta ao respawnar", meta);
   assert.equal(a.err, 0);
   assert.ok(a.id > 0);
@@ -68,7 +67,6 @@ test("bug report: saved with columns, then 3 per hour per account", async (t) =>
   assert.equal(row.nick, "BugMan");
   assert.equal(row.client_build, "b1");
   assert.equal(row.fps, 60);
-  assert.equal(row.p2p_role, "guest");
   assert.deepEqual(row.last_errors, ["boom"]);
   assert.deepEqual(row.extra, { extraField: true });
   assert.equal((await saveBugReport(p, "dois", "{}")).err, 0);
@@ -78,7 +76,7 @@ test("bug report: saved with columns, then 3 per hour per account", async (t) =>
   assert.equal((await saveBugReport(fakeAccount(BASE + 3, "Ruim", sent), "meu", "[]")).err, BUG_ERR.fail);
 });
 
-test("report: tickets (3 / 24 h), rank, self and GM ignored, one per target per match, evidence only to GMs, auto-mute at 3 chat reporters", async (t) => {
+test("report: tickets (3 / 24 h), no rank minimum, self and GM ignored, one per target per match, evidence only to GMs, auto-mute at 3 chat reporters", async (t) => {
   if (!db) return t.skip("no Postgres");
   const f = battleRoom(4);
   const [rep1, rep2, rep3, target] = f.accounts;
@@ -94,7 +92,7 @@ test("report: tickets (3 / 24 h), rank, self and GM ignored, one per target per 
 
   assert.equal((await ticketsLeft(rep1)), 3);
   const low = fakeAccount(BASE + 16, "Novato", f.sent, { rank: 1 });
-  assert.equal((await submitReport(low, target, chat, "x")).err, REPORT_ERR.rank);
+  assert.equal((await submitReport(low, target, hack, "x")).err, 0, "a new player can report (hack never punishes alone, so the mute count below is untouched)");
   assert.deepEqual(await submitReport(rep1, rep1, chat, "x"), { err: 0, ignored: true, left: 3 }, "self is ignored, no ticket used");
   assert.equal((await submitReport(rep1, gm, chat, "x")).ignored, true, "a GM is ignored");
   f.clear();

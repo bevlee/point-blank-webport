@@ -37,8 +37,6 @@ export function parseIni(text: string): Record<string, Record<string, string>> {
 
 const fileEnv = readEnvFile(path.join(SERVER_DIR, ".env.local"));
 const env = (k: string, d = ""): string => process.env[k] ?? fileEnv[k] ?? d;
-/** Shared lookup so signaling honors server/.env.local just like Auth/Game configuration. */
-export const serverEnv = env;
 // The C# servers run in Docker (TZ=UTC): DateTime.Now there is UTC. Same local clock here (PB_TZ overrides).
 process.env.TZ = env("PB_TZ", "UTC");
 const resolveServerPath = (p: string) => (path.isAbsolute(p) ? p : path.resolve(SERVER_DIR, p));
@@ -109,11 +107,13 @@ export const config = {
   /** TS Game listeners, one per system_servers game row id 1..3 (.NET uses 39191-39193). */
   gameHost: env("PB_TS_GAME_HOST", "127.0.0.1"),
   gamePortBase: Number(env("PB_TS_GAME_PORT_BASE", "39290")),
-  /** HTTP/WebSocket front for the browser (web/webServer.ts): /tcp, /signal, /api. */
+  /** HTTP/WebSocket front for the browser (web/webServer.ts): /tcp, /match, /api. */
   webHost: env("PB_WEB_HOST", "127.0.0.1"),
   webPort: Number(env("PB_WEB_PORT", env("PORT", "8090"))), // PORT: injected by Cloud Run
   /** exact origins allowed by CORS (/api) and the WS upgrade, comma list (prod front, e.g. https://<project>.web.app) */
   webOrigins: env("PB_WEB_ORIGINS", "").split(",").map((s) => s.trim()).filter(Boolean),
+  sharedAuthUrl: env("PB_SHARED_AUTH_URL", ""),
+  sharedAuthCookiePrefix: env("PB_SHARED_AUTH_COOKIE_PREFIX", "better-auth"),
   /** PB_TRUST_PROXY=1: client IP = last X-Forwarded-For entry (appended by the Cloud Run front end), not the socket peer */
   trustProxy: env("PB_TRUST_PROXY", "") === "1",
   /** PB_NO_TCP=1: no raw TCP listeners for Auth/Game (39290-39293); the browser still reaches them over WS /tcp */
@@ -155,9 +155,7 @@ export const config = {
   maxActiveClans: iniInt("Internal", "MaxActiveClans", 0),
   playtimeEvents: loadPlaytimeEvents(),
   /** chat / report / vote rules of [RECRIADO: the originals are rank 7 (report) and ConfigLoader.MinRankVote]. */
-  reportMinRank: Number(env("PB_REPORT_MIN_RANK", "3")),
   reportTickets: Number(env("PB_REPORT_TICKETS", "3")),
-  voteMinRank: Number(env("PB_VOTE_MIN_RANK", "5")),
 };
 
 /** DateTimeUtil.Now + "0000" as uint, local time like the C# server. */

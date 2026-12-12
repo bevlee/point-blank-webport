@@ -37,7 +37,7 @@ export function createRoomAck(err: number, r: RoomModel | null): Uint8Array {
 
 export function changeRoomInfoAck(r: RoomModel): Uint8Array {
   const w = W(260).writeH(3601).writeB(roomInfoBlock(r));
-  if (r.isBotMode()) w.writeC(r.aiCount).writeC(r.aiLevel);
+  if (r.isBotMode()) w.writeC(r.aiCount).writeC(r.aiLevel).writeC(r.aiAllies);
   return w.toBytes();
 }
 
@@ -130,7 +130,7 @@ export const kickBattlePlayerAck = (err: number) => errAck(3076, err);
 export const changeSlotAck = (err: number) => errAck(3605, err);
 export const readyBattleAck = (err: number) => W(10).writeH(5124).writeH(0).writeC(0).writeD(err).toBytes();
 export const countdownAck = (type: number) => W(4).writeH(5126).writeC(type).toBytes();
-export const leaveP2PAck = (leader: number) => errAck(5149, leader);
+export const leaderChangedAck = (leader: number) => errAck(5149, leader);
 export const pingAck = (b: Uint8Array) => W(24).writeH(5147).writeB(b).toBytes();
 
 export function userEquipmentAck(r: RoomModel, s: SlotModel | null): Uint8Array {

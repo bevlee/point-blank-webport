@@ -2,16 +2,27 @@
 
 Production URL: https://pb.bevsoft.com. Namespace: `pb`. Context: `context-cszouotwbgq` (Sydney OKE, ARM64).
 
-This follows the [Bev Deploy skill](/Users/bevan/.claude/skills/bev-deploy/SKILL.md): Skaffold builds/pushes Docker Hub images, Kustomize declares the namespace and workloads, Traefik routes HTTPS and cert-manager renews the single-host certificate. The application frontend and backend use the same `docker.io/bevdev1/pb` image in two containers. The infrastructure relay uses `docker.io/bevdev1/pb-turn`, derived from pinned coturn 4.6.3 with its privileged file capability removed. Both run non-root, with read-only roots and all capabilities dropped.
+This follows the [Bev Deploy skill](/Users/bevan/.claude/skills/bev-deploy/SKILL.md): Skaffold builds/pushes Docker Hub images, Kustomize declares the namespace and workloads, Traefik routes HTTPS and cert-manager renews the single-host certificate. The application frontend and backend use the same `docker.io/bevdev1/pb` image in two containers. Both containers run non-root, with read-only roots and all capabilities dropped.
 
 ## Data and ownership
 
 - Shared PostgreSQL: `postgres-client.db.svc.cluster.local:5432`; database `pb`, owner `pb_user`; namespace-local Secret `pb-db`, key `url`. The database was initialized from `db/init/001_init.sql` under its dedicated owner. The seed contains no user accounts; two private smoke-test accounts were subsequently created. Create your own game account on the site.
-- Converted assets: `pb-assets` RWO PVC, 50 GiB (OCI minimum volume allocation), mounted read-only in the frontend. Original executables and assets are excluded from application images.
-- Match simulation runs in the leader's browser. One application replica with `Recreate` is required: rooms and signaling are in process memory. Deploy between games; restarts interrupt sessions.
-- The existing database backup CronJob dumps the PostgreSQL cluster, including newly created databases. A separate first-deploy PB dump is retained outside Git. Never delete the database or PVC as a routine rollout step.
+- Converted assets: a private `pb-assets` Standard Object Storage bucket in Sydney stores a SHA-256-pinned archive. The `fetch-assets` init container downloads it into a 3Gi temporary `emptyDir`; frontend and backend mount its `files` subdirectory read-only. No asset PVC is required. The scoped, read-only archive URL is in Secret `pb-object-assets`, key `url`; keep it out of Git and logs. Original assets remain excluded from images.
+- Match simulation runs on the backend over the `/match` WebSocket. The server simulates AI seats, player movement, combat, props and dropped weapons. One application replica with `Recreate` is required: rooms and matches are in process memory. Deploy between games; restarts interrupt sessions.
+- The existing database backup CronJob dumps the PostgreSQL cluster, including newly created databases. A separate first-deploy PB dump is retained outside Git. Never delete the database, archive object or asset-access Secret as a routine rollout step.
 
 ## Release
+
+Use the Bev Deploy application profile for routine PB updates. It builds/pushes `docker.io/bevdev1/pb` and deploys only the PB application Deployment. Storage, ingress and certificates are unchanged. Use the full default configuration below for infrastructure updates.
+
+```sh
+skaffold build -p app-release --file-output=/tmp/pb-build.json
+skaffold deploy -p app-release --build-artifacts=/tmp/pb-build.json
+kubectl -n pb rollout status deployment/pb --timeout=5m
+node deploy/check.mjs https://pb.bevsoft.com
+```
+
+Normal releases retain the Bev Deploy Git tag policy. For a reviewed isolated snapshot without `.git`, supply a unique `--tag` to `skaffold build`; record the source commit and included file hashes alongside its build-artifacts JSON. Do not build an unrelated dirty working tree or push release tags to the upstream author's repository.
 
 ```sh
 kubectl config current-context
@@ -20,7 +31,6 @@ skaffold diagnose
 skaffold build --file-output=/tmp/pb-build.json
 skaffold deploy --build-artifacts=/tmp/pb-build.json
 kubectl -n pb rollout status deployment/pb --timeout=5m
-kubectl -n pb rollout status deployment/pb-turn --timeout=5m
 node deploy/check.mjs https://pb.bevsoft.com
 ```
 
@@ -28,31 +38,45 @@ Skaffold uses Git tag descriptions and resolves images to immutable digests. The
 
 Rollback the application between matches with `kubectl -n pb rollout undo deployment/pb`, or deploy a saved known-good build-artifacts file. Application schema updates must remain compatible with the rollback image.
 
-## Relay and network
+## Network
 
-TURN has a dedicated OCI network load balancer with public IP recorded in `turn-address.yaml`. Backend Secret `pb-turn` supplies authenticated UDP/TCP TURN URLs and credentials. Those values must stay out of Git and frontend builds. TURN credentials are delivered to authenticated game participants as required by WebRTC; treat them as playtest credentials and rotate if abused. The server denies private/link-local/multicast peer targets and limits allocations/bandwidth.
-
-`turn-service.yaml` exposes TCP/UDP 3478 and UDP 49160–49175. The 16 relay ports bound simultaneous allocations; this targets a small friends playtest, not a public large server. TCP transport is supported on 3478; TLS TURN on 443 is not configured, so restrictive corporate networks may still fail.
-
-The OCI UDP service requires security management `None`. A dedicated `pb-turn` NSG allows only the published TURN ports plus relay egress. The shared worker security list has rules for this Service's exact node ports (preserved client source) and a health-check rule from the LB subnet. All pre-existing rules were preserved using an ETag-conditional update. OCI setup snapshots and the configuration scripts are under `/Users/bevan/projects/pb/review/kubernetes-*` and `configure-turn-network.py` / `update-turn-source-rules.py`. Do not rerun those initial creation scripts blindly.
-
-Keep this Service instead of deleting/recreating it: doing so changes its public IP and allocated node ports. If recreation is unavoidable, update `turn-address.yaml`, the `pb-turn` Secret URLs, dedicated NSG/backend node-port rules and restart both relay and application. A new IP requires new allocations and interrupts games.
+Browsers connect to the application over HTTPS and WebSockets on port 443. The `/tcp` route carries account/lobby sessions and `/match` carries gameplay. PostgreSQL and backend port 8090 remain internal to the cluster.
 
 ## Verify and operate
 
 ```sh
 kubectl -n pb get pods,svc,pvc,certificate
 kubectl -n pb logs deployment/pb -c backend --tail=100
-kubectl -n pb logs deployment/pb-turn --tail=100
 node deploy/check.mjs https://pb.bevsoft.com
 ```
 
-The automated HTTP checker verifies real map bytes, production bundles, database readiness, WebSocket upgrades and origin rejection. It does not prove gameplay or TURN. Test two accounts from different networks, with both default routing and a relay-only frontend build, before calling internet gameplay verified. Keep the leader's tab open and use NStation Death Match for the initial session.
+The automated HTTP checker verifies real map bytes, production bundles, database readiness, WebSocket upgrades and origin rejection. It does not prove gameplay. Test two accounts from different networks in the same NStation Death Match room: movement, firing, damage, kills, respawns, leaving and a rematch.
 
-Local development (8000) and the isolated Docker preview (18800) remain separate from this new production database.
+Local development (8000) and the isolated Docker preview (18800) remain separate from the production database. Public hostname and registration are reachable without a site invitation gate. Set room passwords for friends matches.
 
-## Public relay smoke test
+## Object Storage asset bootstrap
 
-`PB_TEST_RELAY_ONLY=1` enables relay-only policy in the protocol integration tests. Set `PB_LIVE_TEST_PASSWORD` to a private random fixture password before running `node src/p2p/test/p2pbattle.live.ts --gw wss://pb.bevsoft.com --api https://pb.bevsoft.com --suffix UNIQUE`. This creates two test accounts, runs a real room/battle and changes their test progress. Use a unique suffix and retain the password privately; do not use the source test default password on production. The isolated `p2p2peers.test.ts` test can check the public TURN service with local signaling without creating production accounts.
+Each new pod fetches the archive once, streams extraction without retaining a
+compressed copy, validates SHA-256 and required map/weapon files, then starts
+the app. Failed downloads or checksums fail closed and retries clear partial
+files. The browser continues using same-origin `/assets/` and its existing
+cache headers. Warm asset requests do not call Object Storage.
 
-Public hostname and registration are reachable without a site invitation gate. Set room passwords for friends matches. The first live checks passed; detailed deployment evidence is `/Users/bevan/projects/pb/review/kubernetes-deployment-results.md`.
+The private archive URL expires on 2036-11-24. Replace the scoped read-only
+access request and update `pb-object-assets` before then, or when revoking it.
+For new asset releases, upload a new immutable archive, update the URL Secret
+and `PB_ASSETS_ARCHIVE_SHA256` together, and roll out between matches.
+
+The storage-only 2026-11-24 release uses the previously deployed image as its
+base to avoid shipping unrelated dirty game changes. Its Skaffold build and
+manifest bundle is in the parent project's `review/object-storage-cutover/`.
+Normal source builds copy the bootstrap script through the main Dockerfile.
+
+
+## Authority release (2026-11-24)
+
+`authority-20261124-v1` deploys image digest `sha256:99df128271ffe728208db992fb16f9402ba62e380c0a62d76eb2ee687445d262`. It is an isolated overlay on the previous live image, preserving the deployed login signer, native WebTransport runtime and live Deployment configuration. The unrelated workspace UI/social edits were excluded. The source hashes, exact patch, build artifacts, prior Deployment, rendered Deployment and checks are retained under `.audit/deploy/authority-20261124/`.
+
+The private asset archive now includes the required NStation prop metadata and billboard models/textures. Its pinned SHA-256 is `da5aa2a72be528d8f17b13579d847aa78016ccb233ee3fbc0f77a9677a73a3f3`; scoped read access is in Secret `pb-authority-assets-20261124`. The original `pb-object-assets` Secret and archive remain available for rollback. No database migration was required.
+
+The exact image/archive pair passed a temporary Kubernetes runtime preflight. HTTP/readiness/origin checks and authenticated production WebTransport movement, ammo, prop-state and server-bot checks passed. The temporary verification pod, QA room and QA account were removed. Future application rollouts must preserve the current live WebTransport environment and mounts as well as this asset pin; compare the rendered Deployment against the live one before applying it.

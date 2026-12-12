@@ -1,63 +1,58 @@
-// In-battle moderation popups: report a player, start a vote kick, start a leader vote, send a bug report.
-//   report   3852 condition -> 3850 report (net/chatClient.ts), optionally followed by 5190 (vote kick)
-//   vote     5190 start a vote kick (net/voteClient.ts)
-//   leader   9010 start a leader vote (web-only; no pick = the best ping, target 255)
+// In-battle popups: report a player and send a bug report (the GM panel, gmPanel.ts, shares the shell).
+//   report   3850 report (net/chatClient.ts); the match menu asks 3852 first so a used-up daily limit shows on its Report button
 //   bug      9001 (net/bugReport.ts)
-// [RECRIADO] layout: the original scenes (BattlePopup_UserReport / _UserBanVote) are a fixed 16-radio grid with Korean captions and
-// clipped texts, unusable in practice, so these are plain DOM dialogs in the game's palette (navy panels, blue buttons as the ESC menu,
-// orange section labels as the scenes). Behaviour, protocol and texts that exist in the client (STR_POPUP_FORCIBLYREMOVE_*) are kept.
+// [RECRIADO] layout: the original scenes (BattlePopup_UserReport) are a fixed 16-radio grid with Korean captions and clipped texts,
+// unusable in practice, so these are plain DOM dialogs in the match menu's palette (olive panels, gold primary action, matchMenu.css).
 // The pointer is freed while one is open (Game checks `isOpen` so the ESC menu does not open for it); closing asks for the lock back.
 import { lockPointer } from "../lockPointer.ts";
 import { loadStrings, tOr } from "../lobby/ui/i18n.ts";
-import { ERR_REPORT_NO_TICKET, ERR_REPORT_RANK, type ChatClient } from "../net/chatClient.ts";
-import { KickReason, type VoteClient } from "../net/voteClient.ts";
+import { ERR_REPORT_NO_TICKET, type ChatClient } from "../net/chatClient.ts";
 import { FONTS, UI_BASE } from "../lobby/ui/assets.ts";
+import { withKey } from "../lobby/equipment/kitView.ts";
 import type { Input } from "./input.ts";
+import "./matchMenu.css";
 
 /** `rank` = patente (the GM panel draws its icon next to the nick) */
 export interface PlayerRef { slot: number; nick: string; rank?: number }
 
 const CSS = `
-.pbm-ov{position:fixed;inset:0;z-index:56;display:none;align-items:center;justify-content:center;background:rgba(0,0,0,.55);
-  font:13px ${FONTS.popup};color:#e9edf5;user-select:none}
-.pbm{width:min(480px,94vw);max-height:92vh;display:flex;flex-direction:column;background:linear-gradient(#0d1424,#0a0f1c);
-  border:1px solid #1f6fbf;box-shadow:0 10px 40px rgba(0,0,0,.7)}
-.pbm-h{display:flex;align-items:center;justify-content:space-between;padding:0 8px 0 16px;height:38px;flex:none;
-  background:linear-gradient(#323a57,#1c2338);border-bottom:1px solid #0b0f1a;font-size:15px;font-weight:bold;text-shadow:1px 1px 0 rgba(0,0,0,.7)}
-.pbm-x{width:26px;height:26px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:#aeb7cc;font-size:18px;line-height:1}
-.pbm-x:hover{color:#fff;background:rgba(255,255,255,.1)}
-.pbm-b{padding:14px 16px 6px;overflow:auto;display:flex;flex-direction:column;gap:14px}
-.pbm-sec{display:flex;flex-direction:column;gap:7px}
-.pbm-l{display:flex;align-items:center;gap:7px;color:#f0932b;font-size:12px;font-weight:bold}
-.pbm-l:before{content:"";width:8px;height:8px;background:#1a6fd0;flex:none}
-.pbm-l small{margin-left:auto;color:#7f8aa3;font-weight:normal}
-.pbm-list{display:grid;grid-template-columns:1fr 1fr;gap:6px;max-height:210px;overflow:auto;padding:2px}
-.pbm-p{display:flex;align-items:center;gap:8px;height:32px;padding:0 10px;cursor:pointer;background:#131b2e;border:1px solid #232d47;
-  min-width:0;box-sizing:border-box}
-.pbm-p:hover{background:#1a2640;border-color:#2f4a7d}
-.pbm-p.on{background:linear-gradient(#2d8be0,#0f64b5);border-color:#6fb4f5;color:#fff}
-.pbm-p i{width:4px;height:16px;flex:none;background:var(--tc,#888)}
+.pbm-ov{position:fixed;inset:0;z-index:56;display:none;align-items:center;justify-content:center;background:#080d09b8;
+  font:13px/1.4 'Segoe UI',Tahoma,sans-serif;color:#eceee0;user-select:none;padding:14px;box-sizing:border-box}
+.pbm{width:min(480px,100%);max-height:100%;display:flex;flex-direction:column;background:#1b2317;border:1px solid #465039;border-radius:4px;
+  box-shadow:0 10px 40px rgba(0,0,0,.6)}
+.pbm-h{padding:18px 18px 4px;font-size:20px;font-weight:750;flex:none}
+.pbm-b{padding:8px 18px 4px;overflow:auto;display:flex;flex-direction:column;gap:12px}
+.pbm-sec{display:flex;flex-direction:column;gap:6px}
+.pbm-l{display:flex;align-items:center;gap:7px;color:#a6aa96;font-size:11px;font-weight:600;letter-spacing:.1em;text-transform:uppercase}
+.pbm-l small{margin-left:auto;font-weight:normal;letter-spacing:0}
+.pbm-list{display:grid;grid-template-columns:1fr 1fr;gap:8px;max-height:210px;overflow:auto;padding:2px}
+.pbm-p{display:flex;align-items:center;gap:8px;min-height:36px;padding:0 12px;cursor:pointer;background:#283020;border:1px solid #465039;border-radius:3px;
+  min-width:0;box-sizing:border-box;color:#eceee0;font:inherit;text-align:left}
+.pbm-p:hover{border-color:#6a7656}
+.pbm-p.on{border-color:#e5b841;box-shadow:inset 0 0 0 1px #e5b841}
+.pbm-p:focus-visible,.pbm-btn:focus-visible{outline:2px solid #e5b841;outline-offset:3px}
+.pbm-p i{width:4px;height:16px;flex:none;background:var(--tc,#888);border-radius:2px}
 .pbm-p span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 .pbm-p.wide{grid-column:1/-1}
-.pbm-seg{display:flex;gap:6px}
+.pbm-seg{display:flex;gap:8px}
 .pbm-seg .pbm-p{flex:1;justify-content:center}
-.pbm-in{width:100%;box-sizing:border-box;background:#070b14;border:1px solid #26314d;color:#fff;padding:7px 9px;outline:0;
-  font:13px ${FONTS.popup};user-select:text}
-.pbm-in:focus{border-color:#3d86d6}
+.pbm-in{width:100%;box-sizing:border-box;background:#14180f;border:1px solid #465039;border-radius:3px;color:#eceee0;padding:9px 10px;outline:0;
+  font:13px 'Segoe UI',Tahoma,sans-serif;user-select:text}
+.pbm-in:focus{border-color:#e5b841}
 textarea.pbm-in{resize:none;height:170px;line-height:1.4}
 .pbm-chk{display:flex;align-items:center;gap:9px;cursor:pointer}
-.pbm-chk b{width:16px;height:16px;border:1px solid #3a4a72;background:#070b14;display:flex;align-items:center;justify-content:center;color:transparent;font-size:12px}
-.pbm-chk.on b{background:#1a6fd0;border-color:#6fb4f5;color:#fff}
-.pbm-n{color:#8c97b0;font-size:11px;line-height:1.45;font-weight:normal}
-.pbm-s{min-height:16px;font-size:12px;color:#ff8f7a}
-.pbm-s.ok{color:#8be08b}
-.pbm-f{display:flex;gap:10px;justify-content:center;padding:10px 16px 16px;flex:none}
-.pbm-btn{min-width:130px;height:34px;padding:0 16px;display:flex;align-items:center;justify-content:center;cursor:pointer;color:#fff;font-weight:bold;
-  font-size:13px;text-shadow:1px 1px 0 rgba(0,0,0,.6);border:1px solid #0a0f1a;background:linear-gradient(#52b6ff,#0c66b5)}
-.pbm-btn:hover{background:linear-gradient(#6ec0ff,#1b78cc)}
-.pbm-btn.sec{background:linear-gradient(#3b4259,#232a3e)}
-.pbm-btn.sec:hover{background:linear-gradient(#4a5270,#2b334b)}
-.pbm-btn.off{opacity:.45;cursor:not-allowed;filter:grayscale(.6)}
+.pbm-chk b{width:16px;height:16px;border:1px solid #465039;border-radius:2px;background:#14180f;display:flex;align-items:center;justify-content:center;color:transparent;font-size:12px}
+.pbm-chk.on b{border-color:#e5b841;color:#e5b841}
+.pbm-n{color:#a6aa96;font-size:12px;line-height:1.45;font-weight:normal}
+.pbm-s{min-height:16px;font-size:12px;color:#efb19b}
+.pbm-s:empty{display:none}
+.pbm-s.ok{color:#b9d58a}
+.pbm-f{display:flex;gap:8px;justify-content:flex-end;padding:12px 18px 18px;flex:none}
+.pbm-btn{min-width:110px;min-height:36px;padding:0 14px;display:flex;align-items:center;justify-content:center;gap:10px;cursor:pointer;color:#eceee0;
+  font:13px 'Segoe UI',Tahoma,sans-serif;border:1px solid #465039;border-radius:3px;background:#283020}
+.pbm-btn:hover{border-color:#6a7656}
+.pbm-btn.primary{background:linear-gradient(#edc95b,#d9ae35);color:#1b2312;border-color:#9c7c27;font-weight:700}
+.pbm-btn.off,.pbm-btn:disabled{opacity:.5;cursor:default}
 `;
 
 let cssDone = false;
@@ -79,7 +74,7 @@ export function el<K extends keyof HTMLElementTagNameMap>(tag: K, cls = "", text
 /** Patente cell of the Cross client (SetRankImage 0x801aa0, screensCross/crossMap.ts LEVEL_ICON): 24 px cells, 10 per row, rank = cell index */
 const RANK_CELL = 24, RANK_PER_ROW = 10;
 
-/** a 20x20 box showing the patente icon (player chips of the moderation / GM popups): cell `rank` of Cross interface_level_icon */
+/** a 20x20 box showing the patente icon (player chips of the GM popup): cell `rank` of Cross interface_level_icon */
 export function rankIcon(rank: number): HTMLElement {
   const box = el("div");
   const x = (rank % RANK_PER_ROW) * RANK_CELL, y = Math.floor(rank / RANK_PER_ROW) * RANK_CELL;
@@ -107,9 +102,10 @@ export abstract class Modal {
     const panel = el("div", "pbm");
     const h = el("div", "pbm-h");
     this.head.textContent = title;
-    const x = el("div", "pbm-x", "✕");
-    x.addEventListener("click", () => this.close());
-    h.append(this.head, x);
+    h.append(this.head);
+    panel.setAttribute("role", "dialog");
+    panel.setAttribute("aria-modal", "true");
+    panel.setAttribute("aria-label", title);
     panel.append(h, this.body, this.foot);
     this.ov.appendChild(panel);
     host.appendChild(this.ov);
@@ -133,8 +129,11 @@ export abstract class Modal {
     return s;
   }
 
-  protected button(label: string, secondary: boolean, onClick: () => void): HTMLElement {
-    const b = el("div", `pbm-btn${secondary ? " sec" : ""}`, label);
+  /** footer button; the primary one is gold. `key` = shortcut cap (label, aria name) */
+  protected button(label: string, secondary: boolean, onClick: () => void, key?: [string, string]): HTMLButtonElement {
+    const b = el("button", `pbm-btn${secondary ? "" : " primary"}`, label);
+    b.type = "button";
+    if (key) withKey(b, key[0], key[1]);
     b.addEventListener("click", () => { if (!b.classList.contains("off")) onClick(); });
     this.foot.appendChild(b);
     return b;
@@ -159,7 +158,7 @@ export abstract class Modal {
     this.openFlag = false;
     this.ov.style.display = "none";
     this.input?.setChatOpen(false);
-    try { void lockPointer(); } catch { /* no user gesture: the blocker click re-locks */ }
+    lockPointer().catch(() => { /* no user gesture: the blocker click re-locks */ });
   }
 
   dispose(): void {
@@ -169,182 +168,122 @@ export abstract class Modal {
   }
 }
 
-export interface ModerationDeps {
+export interface ReportDeps {
   host: HTMLElement;
   input: Input;
   roster: () => PlayerRef[];
   mySlot: () => number;
   chat: ChatClient;
-  votes: () => VoteClient | null;
-  /** a vote is already running (the server refuses a second one) */
-  voteRunning: () => boolean;
-  /** slot of the room leader (the leader vote cannot target it) */
-  leaderSlot?: () => number;
 }
 
-export type ModerationMode = "report" | "vote" | "leader";
-
 const DETAIL_MAX = 50;
-/** server rules (server voteKick.ts KICK_MIN_HUMANS / voteLeader.ts LEADER_MIN_HUMANS): checked here too so the player is told before asking */
-const KICK_MIN_HUMANS = 4, LEADER_MIN_HUMANS = 4;
-const BEST_PING = -1;
 
-/** Report a player ("report"), start a vote kick ("vote") or a leader vote ("leader", no pick = the best ping) */
-export class ModerationPopup extends Modal {
-  private pick = BEST_PING;
-  private kind: 0 | 1 = 0; // 0 chat, 1 hack [INFERIDO]
-  private alsoVote = false;
+/** Report a player: who, why, optional details. The server stores it for the admin page (server reports.ts). */
+export class ReportPopup extends Modal {
+  private pick = -1;
+  private kind: 0 | 1 = 0; // 0 chat, 1 cheating (wire: server reports.ts kindsOfWire)
   private busy = false;
   private list = el("div", "pbm-list");
   private seg: HTMLElement[] = [];
-  private detail: HTMLInputElement | null = null;
+  private detail = el("input", "pbm-in");
   private count = el("small");
-  private chk: HTMLElement | null = null;
-  private submitBtn!: HTMLElement;
+  private submitBtn!: HTMLButtonElement;
 
-  private constructor(private d: ModerationDeps, readonly mode: ModerationMode) {
-    super(d.host, d.input, mode === "report" ? "Report player" : mode === "vote" ? tOr("STR_POPUP_FORCIBLYREMOVE_TITLE", "Kick vote") : "New host vote");
-    const who = mode === "leader" ? "New host" : "Player";
-    this.section(who, this.list);
-    if (mode === "leader") {
-      const n = el("div", "pbm-n", `With nobody selected, the vote targets the player with the best ping. Requires at least ${LEADER_MIN_HUMANS} players and a simple majority within 20 s.`);
-      this.body.appendChild(n);
-    } else {
-      const seg = el("div", "pbm-seg");
-      const mk = (label: string, k: 0 | 1) => {
-        const b = el("div", "pbm-p", label);
-        b.addEventListener("click", () => { this.kind = k; this.paintKind(); });
-        this.seg.push(b);
-        seg.appendChild(b);
-      };
-      mk("Chat / misconduct", 0);
-      mk(tOr("STR_POPUP_FORCIBLYREMOVE_REASON_ILLEGALPROGRAM", "Use of Illegal Program"), 1);
-      this.section(tOr("STR_POPUP_FORCIBLYREMOVE_REASON_NOMANNER", "Rude Behavior"), seg);
+  private constructor(private d: ReportDeps) {
+    super(d.host, d.input, "Report player");
+    this.section("Player", this.list);
+    const seg = el("div", "pbm-seg");
+    for (const [label, k] of [["Chat / misconduct", 0], ["Cheating", 1]] as const) {
+      const b = el("button", "pbm-p", label);
+      b.type = "button";
+      b.addEventListener("click", () => { this.kind = k; this.paintKind(); });
+      this.seg.push(b);
+      seg.appendChild(b);
     }
-    if (mode === "report") {
-      this.detail = el("input", "pbm-in");
-      this.detail.type = "text"; this.detail.maxLength = DETAIL_MAX; this.detail.autocomplete = "off"; this.detail.spellcheck = false;
-      this.detail.placeholder = "Optional: what happened?";
-      this.detail.addEventListener("input", () => { this.count.textContent = `${this.detail!.value.length}/${DETAIL_MAX}`; });
-      this.detail.addEventListener("keydown", (e) => { if (e.key === "Enter") void this.submit(); });
-      const s = this.section("Details", this.detail);
-      s.querySelector(".pbm-l")!.appendChild(this.count);
-      const chk = this.chk = el("div", "pbm-chk");
-      chk.append(el("b", "", "✓"), el("span", "", "Also start a kick vote"));
-      chk.addEventListener("click", () => { this.alsoVote = !this.alsoVote; chk.classList.toggle("on", this.alsoVote); });
-      this.body.appendChild(chk);
-      this.body.appendChild(el("div", "pbm-n", "For chat reports, online GMs receive recent match messages. False or unsupported reports may result in restrictions for the reporter."));
-    }
+    this.section("Reason", seg);
+    this.detail.type = "text"; this.detail.maxLength = DETAIL_MAX; this.detail.autocomplete = "off"; this.detail.spellcheck = false;
+    this.detail.placeholder = "Optional: what happened?";
+    this.detail.addEventListener("input", () => { this.count.textContent = `${this.detail.value.length}/${DETAIL_MAX}`; });
+    const s = this.section("Details", this.detail);
+    s.querySelector(".pbm-l")!.appendChild(this.count);
+    this.body.appendChild(el("div", "pbm-n", "False reports can restrict your account."));
     this.body.appendChild(this.status);
-    this.submitBtn = this.button(mode === "report" ? "Report" : "Start vote", false, () => void this.submit());
-    this.button(tOr("STR_TBL_BATTLEGUI_CANCEL_TEXT", "Cancel"), true, () => this.close());
+    this.button(tOr("STR_TBL_BATTLEGUI_CANCEL_TEXT", "Cancel"), true, () => this.close(), ["Esc", "Escape"]);
+    this.submitBtn = this.button("Report", false, () => void this.submit(), ["Enter", "Enter"]);
+    // Enter = Report from anywhere in the dialog (player / reason buttons included); only a focused footer button keeps its own Enter
+    this.ov.addEventListener("keydown", (e) => { if (e.key === "Enter" && !(e.target instanceof HTMLElement && e.target.closest(".pbm-f"))) { e.preventDefault(); void this.submit(); } });
   }
 
-  static async create(d: ModerationDeps, mode: ModerationMode): Promise<ModerationPopup> {
+  static async create(d: ReportDeps): Promise<ReportPopup> {
     await loadStrings().catch(() => {});
-    return new ModerationPopup(d, mode);
+    return new ReportPopup(d);
   }
 
-  /** opens the popup; `preselect` = slot to pick (a command named a nick) */
+  /** `preselect` = slot to pick (/denunciar <nick> names one) */
   open(preselect = -1): void {
     this.busy = false;
-    this.alsoVote = false;
-    this.chk?.classList.remove("on");
     this.kind = 0;
     this.paintKind();
-    if (this.detail) { this.detail.value = ""; this.count.textContent = `0/${DETAIL_MAX}`; }
+    this.detail.value = ""; this.count.textContent = `0/${DETAIL_MAX}`;
     this.say("");
-    const me = this.d.mySlot(), lead = this.mode === "leader" ? this.d.leaderSlot?.() ?? -1 : -1;
-    const roster = this.d.roster().filter((p) => p.slot !== me && p.slot !== lead && p.slot >= 0 && p.slot < 16).sort((a, b) => a.slot - b.slot);
+    const me = this.d.mySlot();
+    const roster = this.d.roster().filter((p) => p.slot !== me && p.slot >= 0 && p.slot < 16).sort((a, b) => a.slot - b.slot);
     this.list.textContent = "";
-    this.pick = this.mode === "leader" ? BEST_PING : -2;
-    if (this.mode === "leader") this.list.appendChild(this.chip(BEST_PING, "Best ping (automatic)", "#8be08b", true));
-    for (const p of roster) this.list.appendChild(this.chip(p.slot, p.nick, teamColor(p.slot), false, p.rank));
-    if (!roster.length && this.mode !== "leader") this.list.appendChild(el("div", "pbm-n wide", "No other players in the match."));
-    if (preselect >= 0 && roster.some((p) => p.slot === preselect)) this.choose(preselect);
-    else if (this.mode !== "leader" && roster.length === 1) this.choose(roster[0].slot);
-    else this.paintPick();
+    this.pick = -1;
+    for (const p of roster) this.list.appendChild(this.chip(p.slot, p.nick, teamColor(p.slot)));
+    if (!roster.length) this.list.appendChild(el("div", "pbm-n wide", "No other players in the match."));
+    if (preselect >= 0 && roster.some((p) => p.slot === preselect)) this.pick = preselect;
+    else if (roster.length === 1) this.pick = roster[0].slot;
+    this.paintPick();
     this.show();
-    if (this.mode === "report") void this.checkTickets();
+    (this.list.querySelector<HTMLElement>(".pbm-p.on") ?? this.list.querySelector<HTMLElement>(".pbm-p"))?.focus({ preventScroll: true });
   }
 
-  private chip(slot: number, label: string, color: string, wide: boolean, rank?: number): HTMLElement {
-    const c = el("div", `pbm-p${wide ? " wide" : ""}`);
+  private chip(slot: number, label: string, color: string): HTMLElement {
+    const c = el("button", "pbm-p");
+    c.type = "button";
     c.dataset.slot = String(slot);
     c.style.setProperty("--tc", color);
-    c.append(el("i"));
-    if (rank !== undefined && rank >= 0) c.appendChild(rankIcon(rank));
-    c.append(el("span", "", label));
+    c.append(el("i"), el("span", "", label));
     c.title = label;
-    c.addEventListener("click", () => this.choose(slot));
+    c.addEventListener("click", () => { this.pick = slot; this.paintPick(); });
     return c;
   }
 
-  private choose(slot: number): void { this.pick = slot; this.paintPick(); }
-
   private paintPick(): void {
-    for (const c of Array.from(this.list.children) as HTMLElement[]) c.classList.toggle("on", c.dataset.slot === String(this.pick));
-    this.submitBtn.classList.toggle("off", this.mode !== "leader" && this.pick < 0);
-    if (this.mode !== "leader" && this.pick < 0 && !this.status.textContent) this.say("Choose a player.");
-    else if (this.pick >= 0 && this.status.textContent === "Choose a player.") this.say("");
+    for (const c of Array.from(this.list.children) as HTMLElement[]) {
+      const on = c.dataset.slot === String(this.pick);
+      c.classList.toggle("on", on);
+      if (c.dataset.slot) c.setAttribute("aria-pressed", String(on));
+    }
+    this.submitBtn.disabled = this.pick < 0;
   }
 
   private paintKind(): void {
-    this.seg.forEach((b, i) => b.classList.toggle("on", i === this.kind));
-  }
-
-  /** 3852: the server says whether this account may report (tickets, rank) */
-  private async checkTickets(): Promise<void> {
-    try {
-      const c = await this.d.chat.reportCondition();
-      if (!this.isOpen) return;
-      if (!c.canReport) { this.say(errText(c.err)); this.submitBtn.classList.add("off"); }
-    } catch { this.say("No response from server."); }
+    this.seg.forEach((b, i) => { b.classList.toggle("on", i === this.kind); b.setAttribute("aria-pressed", String(i === this.kind)); });
   }
 
   private async submit(): Promise<void> {
     if (this.busy) return;
-    if (this.mode === "leader") return this.submitLeader();
     const target = this.d.roster().find((p) => p.slot === this.pick);
-    if (!target) { this.say("Choose a player."); return; }
-    if (this.mode === "vote") {
-      if (!this.enoughHumans(KICK_MIN_HUMANS)) { this.say(`Kick voting requires at least ${KICK_MIN_HUMANS} human players in the match.`); return; }
-      this.startVote(target.slot); this.close(); return;
-    }
+    if (!target) return;
     this.busy = true;
-    this.say("Sending…", true);
+    this.submitBtn.disabled = true;
     try {
-      const err = await this.d.chat.report(target.nick, this.kind, this.detail?.value ?? "");
-      if (err !== 0) { this.say(errText(err)); this.busy = false; return; }
-      if (this.alsoVote) {
-        if (this.enoughHumans(KICK_MIN_HUMANS)) this.startVote(target.slot);
-        else this.d.chat.system(`Kick vote not started: requires at least ${KICK_MIN_HUMANS} human players in the match.`);
-      }
-      this.d.chat.system(`Report submitted: ${target.nick}.`);
+      const err = await this.d.chat.report(target.nick, this.kind, this.detail.value);
+      if (err !== 0) { this.say(reportErrText(err)); this.busy = false; this.submitBtn.disabled = false; return; }
+      this.d.chat.system(`Report sent: ${target.nick}.`);
       this.busy = false;
       this.close();
-    } catch { this.say("No response from server."); this.busy = false; }
-  }
-
-  private enoughHumans(n: number): boolean { return this.d.roster().length >= n; }
-
-  private submitLeader(): void {
-    if (!this.enoughHumans(LEADER_MIN_HUMANS)) { this.say(`Host voting requires at least ${LEADER_MIN_HUMANS} human players in the match.`); return; }
-    if (this.d.voteRunning()) { this.say(tOr("STR_ACK_FORCIBLYREMOVE_START_FAIL_ALREADY", "Vote Canceled: Another vote in progress.")); return; }
-    try { this.d.votes()?.startLeader(this.pick >= 0 ? this.pick : 255); } catch (e) { console.warn("[vote] start leader", e); }
-    this.close();
-  }
-
-  private startVote(slot: number): void {
-    if (this.d.voteRunning()) { this.d.chat.system(tOr("STR_ACK_FORCIBLYREMOVE_START_FAIL_ALREADY", "Vote Canceled: Another vote in progress.")); return; }
-    try { this.d.votes()?.startKick(slot, this.kind === 1 ? KickReason.HACK : KickReason.CHAT); } catch (e) { console.warn("[vote] start", e); }
+    } catch { this.say("No response from server."); this.busy = false; this.submitBtn.disabled = false; }
   }
 }
 
-function errText(err: number): string {
-  if (err === ERR_REPORT_NO_TICKET) return "You have no reports available.";
-  if (err === ERR_REPORT_RANK) return "Your rank is too low to submit a report.";
-  return "Could not submit the report.";
+/** short state for a refused report (also the match menu's Report label when the daily limit is used up) */
+export function reportErrText(err: number): string {
+  if (err === ERR_REPORT_NO_TICKET) return "Daily report limit reached.";
+  if (err === 0x80001e6a) return "You already reported this player this match.";
+  return "Could not send the report.";
 }
 
 // ---- bug report ----------------------------------------------------------------------------------------------------------
@@ -373,10 +312,9 @@ export class BugPopup extends Modal {
     this.area.addEventListener("input", () => { this.count.textContent = `${this.area.value.length}/${BUG_MAX}`; this.sendBtn.classList.toggle("off", !this.area.value.trim()); });
     const s = this.section("Description", this.area);
     s.querySelector(".pbm-l")!.appendChild(this.count);
-    this.body.appendChild(el("div", "pbm-n", "The report automatically includes your version, browser, FPS, ping, map and recent console errors. Passwords and tokens are excluded."));
     this.body.appendChild(this.status);
+    this.button(tOr("STR_TBL_BATTLEGUI_CANCEL_TEXT", "Cancel"), true, () => this.close(), ["Esc", "Escape"]);
     this.sendBtn = this.button("Send", false, () => void this.submit());
-    this.button(tOr("STR_TBL_BATTLEGUI_CANCEL_TEXT", "Cancel"), true, () => this.close());
   }
 
   static async create(d: BugDeps): Promise<BugPopup> {

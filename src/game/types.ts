@@ -11,12 +11,10 @@ export type HitZone = "head" | "torso" | "limb";
 // Rapier interaction groups: (memberships << 16) | filter.
 // World colliders keep the default (all bits). Actors live on bit 1 only, so a
 // world-only query (filter = bit 0) passes through them.
-export const ACTOR_COLLISION_GROUPS = (0x0002 << 16) | 0xffff;
-export const WORLD_ONLY_QUERY = (0xffff << 16) | 0x0001;
+// (the movement ones live in gameplay/kcc.ts, which the server's movement simulation loads without three.js)
+export { ACTOR_COLLISION_GROUPS, KCC_QUERY, WORLD_ONLY_QUERY } from "../gameplay/kcc.ts";
 /** Hitbox sensors (bit 2) for src/weapons ray queries; invisible to KCC and world-only rays. */
 export const HITBOX_COLLISION_GROUPS = (0x0004 << 16) | 0x0001;
-/** Character-controller queries: world + other capsules, never hitboxes. */
-export const KCC_QUERY = (0xffff << 16) | 0x0003;
 /** src/weapons bullet queries: world + hitboxes, never capsules. */
 export const WEAPON_QUERY = (0xffff << 16) | 0x0005;
 

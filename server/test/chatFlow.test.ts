@@ -8,7 +8,7 @@ import { handleChat, handleWhisper, social } from "../src/game/socialHandlers.ts
 import { ringLines, setChatFilter } from "../src/game/chatGuard.ts";
 import { pool } from "../src/db.ts";
 import type { GameClient } from "../src/game/gameServer.ts";
-import { battleRoom, chatText, manualClock } from "./fakeRoom.ts";
+import { battleRoom, chatText } from "./fakeRoom.ts";
 
 after(async () => { await pool.end(); });
 
@@ -28,7 +28,6 @@ const room3606 = (b: Uint8Array) => {
 };
 
 test("room chat: cleaned, filtered, delivered to the room, kept in the ring; > 60 chars and empty are dropped", async () => {
-  manualClock();
   setChatFilter(["merda"]);
   const f = battleRoom(3);
   social.online = new Map(f.accounts.map((a) => [a.playerId, a]));
@@ -47,7 +46,6 @@ test("room chat: cleaned, filtered, delivered to the room, kept in the ring; > 6
 });
 
 test("/ commands never reach the room; /bloquear is dropped, /ajuda answers the author", async () => {
-  manualClock();
   const f = battleRoom(3);
   social.online = new Map(f.accounts.map((a) => [a.playerId, a]));
   const c = clientOf(f.accounts[1]);
@@ -62,7 +60,6 @@ test("/ commands never reach the room; /bloquear is dropped, /ajuda answers the 
 });
 
 test("flood: the 6th attempt in 5 s mutes the connection for 60 s with a Server notice; whispers share it", async () => {
-  const mc = manualClock();
   const f = battleRoom(3);
   social.online = new Map(f.accounts.map((a) => [a.playerId, a]));
   const a = f.accounts[0];
@@ -78,11 +75,9 @@ test("flood: the 6th attempt in 5 s mutes the connection for 60 s with a Server 
   const w = new PacketReader(new PacketWriter(256).writeU("P1", 66).writeH(2).writeU("oi", 4).toBytes());
   await handleWhisper(c, 1826, w);
   assert.equal(f.ops(1830).length, 0, "muted: the whisper is dropped too");
-  void mc;
 });
 
 test("whisper: 60 chars, cleaned, delivered to the nick", async () => {
-  manualClock();
   const f = battleRoom(3);
   social.online = new Map(f.accounts.map((a) => [a.playerId, a]));
   const c = clientOf(f.accounts[0]);

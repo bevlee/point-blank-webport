@@ -1,7 +1,7 @@
-// Server.Match (server/Server.Match) ported to TypeScript: the match core the room leader's tab runs in a Web Worker
-// when the battle is hosted peer to peer. It takes the same datagrams the .NET server takes
-// and answers with the
-// same bytes, so src/net/matchUdpLink.ts and battle.ts talk to it unchanged. One "peer" id stands in for the IPEndPoint.
+import { dropFlags, PB_DROP } from '../gameplay/pbDrop.ts';
+import type { PbItemEffects } from "../weapons/types.ts";
+// Server.Match ported to TypeScript, executed by the backend once per running battle.
+// It reads and writes the original match datagrams; a connection ID stands in for an IPEndPoint.
 //
 // Ported 1:1 (C# source in brackets):
 //   receive                  MatchManager.OnReceiveData + MatchClient.BeginReceive / ReadPacket
@@ -13,16 +13,19 @@
 //   events                   PROTOCOL_EVENTS_ACTION.GET_CODE (ObjectHitInfo types 1-6: hp, death, objects, weapon)
 //   objects                  RoomModel.SyncInfo / RoundResetRoomF1 / S1, ObjectModel anims (MapStructure.xml data)
 //   Game -> Match sync       RespawnSync.Load, RemovePlayerSync.Load, MatchRoundSync.Load (fed by the host tab from the
-//                            leader's Server.Game session: RESPAWN_ACK 5138 etc., src/host/bridge.ts)
+//                            Game server: RESPAWN_ACK 5138 etc.)
 //   Match -> Game sync       SendMatchInfo.* (death, bomb, hit marker, sabotage, ping, portal) -> CoreOut.game
 // Not in Server.Match: AntiScript on with the web's item table,
 // the weapon of a hit / WeaponSync held to the slot's RESPAWN loadout, a fire rate cap, strikes (MatchCore).
 // Not ported: the AI/bot paths (opcode 4 PVE, 131/132, WriteBotActionData / Method1, PROTOCOL_BOTS_ACTION): the web
-// build has no AI modes; those datagrams are dropped with a log line.
+// build uses ordinary internally generated slot records for serverBots.ts; those original AI datagrams are dropped.
 import { bitwiseDecrypt, bitwiseEncrypt } from "../net/bitwise.ts";
-import { fromHalf, toHalf } from "../net/matchUdp.ts";
+import { fromHalf, toHalf, decodeActions, encodeDropped } from "../net/matchUdp.ts";
 import { PacketWriter } from "../net/packet.ts";
 import { BAREFIST_ID } from "../game/respawnSelect.ts";
+import { weaponBase } from "../lobby/equipment/variants.ts";
+import { BODY, EYE, GROSS_MISS, MOVE_LIMITS, PositionTrack, missOnTrail, rewindWindow, type V3 } from "./lagComp.ts";
+import type { MapGeometry } from "./mapGeometry.ts";
 
 // ------------------------------------------------------------------ enums (Server.Match/Data/Enums, Plugin.Core/Enums)
 
@@ -71,7 +74,25 @@ export interface MatchConfig {
   checkLoadout: boolean;
   /** (c) hits of one weapon over its own fire rate (+ FIRE_RATE_SLACK) are dropped */
   fireRateCap: boolean;
-  /** hard rejections (a) / (b) / a record for another slot within STRIKE_WINDOW_MS before the guest is dropped; 0 = never */
+  /** (d) [RECRIADO] a server-applied hit (ObjectType.User) must start at the shooter's eye, land on the victim where the
+   * shooter could have seen it (lag compensated) and cross no wall the client's bullet could not (map collision) */
+  hitGeometry: boolean;
+  /** (e) [RECRIADO] a slot's reported position is held to the run speed (clamped before it is stored or relayed) and may not
+   * pass through the map's walls */
+  moveCheck: boolean;
+  /** (f) [RECRIADO] a plant / defuse hold (MissionData) is timed on the server clock only (the C# server also took the packet's
+   * own time) and restarts when the slot leaves the site, changes side or stops sending the hold for MISSION_GAP_MS */
+  missionServerClock: boolean;
+  /** (g) [RECRIADO] a pick-up takes one weapon that lies near the slot (DropWeapon + DroppedWeapon sync), each weapon once */
+  pickupCheck: boolean;
+  /** (h) [RECRIADO] relayed life values are the match's own; only the slot itself and a watching (dead) receiver get the
+   *  number, the others alive (full) / dead (0). A self-inflicted death goes to the last enemy who hit within SUICIDE_CREDIT_MS */
+  serverHp: boolean;
+  /** (i) [RECRIADO] a throwable is the sender's own explosive, at most THROWS_PER_LIFE a life, and a blast hit (explosive
+   *  item) is one of its thrown grenades going off: at its explode record's point, or within GRENADE_REACH of the throw,
+   *  one point and one moment per grenade */
+  grenadeCheck: boolean;
+  /** hard rejections (a) / (b) / (d) / (e) / a record for another slot within STRIKE_WINDOW_MS before the guest is dropped; 0 = never */
   strikeLimit: number;
   useMaxAmmoInDrop: boolean;
   maxDropWpnCount: number;
@@ -85,13 +106,19 @@ export interface MatchConfig {
 }
 
 /** Settings.ini [Others]/[Internal] as deployed (server/runtime/Config/Settings.ini), except the anti-cheat: the deployed
- * file has AntiScript = False (the PB client was trusted, it had its own anticheat); in the P2P core every guest's browser
+ * file has AntiScript = False (the PB client was trusted, it had its own anticheat); in the web client
  * is untrusted, so (a)-(c) are on. */
 export const DEFAULT_CONFIG: MatchConfig = {
   udpVersion: "-31247.1733",
   antiScript: true,
   checkLoadout: true,
   fireRateCap: true,
+  hitGeometry: true,
+  moveCheck: true,
+  missionServerClock: true,
+  pickupCheck: true,
+  serverHp: true,
+  grenadeCheck: true,
   strikeLimit: 30,
   useMaxAmmoInDrop: false,
   maxDropWpnCount: 25,
@@ -122,6 +149,42 @@ const FIRE_WINDOW_MS = 1000;
 /** [RECRIADO] strikes older than this are forgotten; one log line per slot and reason every WARN_EVERY_MS */
 const STRIKE_WINDOW_MS = 60000;
 const WARN_EVERY_MS = 5000;
+/** [RECRIADO] a melee hit is measured eye -> contact point, the client's sweep is a shape cast: this much past the item's Range */
+const MELEE_RANGE_SLACK = 1;
+/** [RECRIADO] a respawn lands within this of a spawn point's feet (m, horizontal / vertical): the client spawns on the point
+ *  itself (game.ts pickSpawn), a few state packets of walking later still count */
+const SPAWN_REACH = 2.5, SPAWN_REACH_Y = 2.5;
+/** [RECRIADO] off any spawn point, a respawn's position may still be this close to where the slot was (m): the packets sent
+ *  before the client's own teleport */
+const SPAWN_STEP = 3;
+/** [RECRIADO] [INFERIDO] a hit on an objective lands within this of its props.json position (m; a tank / generator is a few
+ *  metres across, the client sends the centre of its bounds) and its wall test stops this short of the hit point (m) */
+const OBJECTIVE_REACH = 8, OBJECTIVE_WALL_TRIM = 3;
+/** [RECRIADO] a pick-up's slot is within this of the weapon (m; the client takes it within pbDrop.ts pickupRadius 1 m); a
+ *  dropped weapon's sync may move it this far from where it was dropped (m: a throw forward and a fall); drops remembered */
+const PICKUP_REACH = 3, DROP_DRIFT = 15, DROPS_KEPT = 64;
+/** [RECRIADO] a self-inflicted death this soon after an enemy's hit is that enemy's kill (ms) */
+export const SUICIDE_CREDIT_MS = 3000;
+/** GrenadeState (matchUdp.ts) */
+const GRENADE_FLY = 1, GRENADE_EXPLODE = 2;
+/** [RECRIADO] [INFERIDO] a throwable goes off within this of where it was thrown (m: a throw + bounces) and this long after it
+ *  (ms: a C5 / mine waits for its trigger); one blast's hits share a point (m) and a moment (ms); throwables remembered */
+const GRENADE_REACH = 60, GRENADE_LIFE_MS = 120000, BLAST_MATCH = 1.5, BLAST_WINDOW_MS = 1000, GRENADES_KEPT = 64;
+/** [RECRIADO] metres taken off a hit's eye -> point distance before its falloff bound (rounding, the muzzle / camera offset) */
+const FALLOFF_DIST_SLACK = 0.5;
+/** [RECRIADO] a hold with no MissionData for this long is released (state packets come every ~40 ms) */
+const MISSION_GAP_MS = 500;
+/** [RECRIADO] float rounding and the eye / muzzle offset for a ranged item's Range (m and fraction) */
+const RANGE_SLACK = 0.5, RANGE_SLACK_RATE = 0.02;
+/** [RECRIADO] the shooter's own position this far back may hold the eye a shot starts at (ms): the hit rides the next 25 Hz packet */
+const SHOOTER_WINDOW_MS = 400;
+/** [RECRIADO] the body centre above the feet the wall test of a move runs at (PB_CAPSULE: radius 0.39 + half height 0.325) */
+const MOVE_PROBE_Y = 0.7;
+/** [RECRIADO] consecutive moves through a wall held back before the position is taken anyway (and struck): a false positive
+ * must not freeze an honest player for good */
+const WALL_HOLD_MAX = 8;
+/** [RECRIADO] a UseObject with a helicopter flag frees the rider's movement this long (it moves with the vehicle) */
+const VEHICLE_FREE_MS = 3000;
 
 // ------------------------------------------------------------------ static data (CharaHealth.xml, MapStructure.xml)
 
@@ -146,6 +209,8 @@ export interface ItemStat {
   mission?: boolean;
   /** Extension2: the item the extension key swaps this one for in hand */
   alt?: number;
+  /** pef DPD_Rate: distance falloff slope (_CalcDistanceRate 0x540690); absent = none */
+  dpdRate?: number;
 }
 /** pb-extract-tools match-data.mjs output (src/host/data/matchData.json). itemStats / weaponGroup / propBlast / defaultLoadout:
  * the anti-cheat. */
@@ -302,6 +367,10 @@ interface MapModel { id: number; objects: ObjectModel[]; bombs: { position: Half
 interface Equipment { wpnPrimary: number; wpnSecondary: number; wpnMelee: number; wpnExplosive: number; wpnSpecial: number; accessory: number }
 
 export class PlayerModel {
+  protectedUntil=0;
+  combatEffects:PbItemEffects={};
+  helmetDefense=0;
+
   slot: number;
   team: number;
   life = 100;
@@ -321,18 +390,30 @@ export class PlayerModel {
   position: Half3 = { ...HALF0 };
   /** the IPEndPoint: the peer id this slot registered from */
   client: string | null = null;
-  /** restore() brought this slot back from a host handoff: its next 65 (the guest re-registering on the new host) keeps
-   * the restored battle state instead of resetting it (the `!Integrity` reset of ProcessUnregister_65 is for a re-register
-   * on the same core) */
-  restoreKeep = false;
   startTime = 0;
   lastPing = 0;
   lastDie = 0;
   c4First = 0;
+  /** last MissionData of the running hold (server clock, missionServerClock) */
+  c4Last = 0;
   equip: Equipment | null = null;
   /**items the slot may use, from its last full RespawnSync + legal pick-ups; null = no RespawnSync (an AI seat) */
   loadout: Set<number> | null = null;
+  /** RespawnSyncIn.titleFx of the last full RespawnSync; null = unknown (no falloff bound) */
+  titleFx: { dpd: number; range: number } | null = null;
+  /** throwables thrown since the last full RespawnSync (grenadeCheck) */
+  throws = 0;
+  /** (h) the last enemy hit on this slot (a User hit the match applied): slot (-1 = none), when, with what */
+  lastHitBy = -1;
+  lastHitAt = 0;
+  lastHitWeapon = 0;
   weaponClass = 0;
+  /** [RECRIADO] relayed positions + movement budget (lagComp.ts): the hit checks and the speed / wall limits */
+  track = new PositionTrack();
+  /** consecutive moves held back at a wall (WALL_HOLD_MAX) */
+  wallHolds = 0;
+  /** until then the slot rides a vehicle: no movement limits */
+  vehicleUntil = 0;
   dead = true;
   neverRespawn = true;
   integrity = true;
@@ -367,7 +448,11 @@ export class PlayerModel {
     this.lastDie = 0;
     this.c4First = 0;
     this.c4Time = 0;
+    this.c4Last = 0;
     this.position = { ...HALF0 };
+    this.track = new PositionTrack();
+    this.wallHolds = 0;
+    this.vehicleUntil = 0;
     this.life = 100;
     this.maxLife = 100;
     this.ping = 5;
@@ -436,6 +521,11 @@ export class RoomModel {
   lastPlayersSync = 0;
   /**groups (weaponGroup) of the items dropped in this room, the only ones a pick-up may add to a loadout */
   dropped = new Set<number>();
+  /** [RECRIADO] the weapons lying on the floor this round: who dropped which (group), where it lies (the dropper's position
+   *  when dropped, moved by its DroppedWeapon sync within DROP_DRIFT) and whether somebody took it; a pick-up takes one */
+  drops: { idx: number; owner: number; group: number; origin: V3; pos: V3; taken: boolean; born?:number; flags?:number; ammo?: {weapon:number;ammo:number;reserve:number} }[] = [];
+  /** [RECRIADO] the throwables thrown this round (SubHead.Grenade records): a blast hit must be one of them going off, once */
+  grenades: { owner: number; netIdx: number; group: number; at: number; throwPos: V3; explodePos: V3 | null; blastAt: number; blastPos: V3 | null }[] = [];
   /**slots dropped for strikes, refused if they register again */
   kicked = new Set<number>();
   constructor(uid: number, seed: number) {
@@ -450,44 +540,6 @@ export class RoomModel {
   getObject(id: number): ObjectInfo | null { return this.objects[id] ?? null; }
   objectsIsValid(): boolean { return this.serverRound === this.objsSyncRound; }
   getPlayersCount(): number { return this.players.filter((p) => p.client !== null).length; }
-}
-
-// ------------------------------------------------------------------ host handoff snapshot (MatchCore.snapshot / restore)
-
-/** bump when a field of the snapshot changes meaning: restore() refuses another version (the new host then starts a fresh core) */
-export const SNAPSHOT_VERSION = 1;
-
-export interface PlayerSnapshot {
-  slot: number; team: number; life: number; maxLife: number; playerIdByUser: number; playerIdByServer: number;
-  respawnByUser: number; respawnByServer: number; ping: number; latency: number; weaponId: number; accessory: number;
-  extensions: number; plantDuration: number; defuseDuration: number; c4Time: number; position: Half3;
-  /** ms on the old host's clock (0 = never) */
-  startTime: number; lastPing: number; lastDie: number; c4First: number;
-  equip: Equipment | null; weaponClass: number; dead: boolean; neverRespawn: boolean; integrity: boolean; immortal: boolean;
-  /** a peer was registered on this slot (its guest registers again on the new host) */
-  connected: boolean;
-  /** PlayerModel.loadout (absent in an older snapshot: rebuilt from equip) */
-  loadout?: number[] | null;
-}
-export interface ObjectSnapshot { id: number; life: number; destroyState: number; animation: AnimModel | null; useDate: number; model: boolean }
-export interface RoomSnapshot {
-  uniqueRoomId: number; roomSeed: number; lastStartTick: number; objsSyncRound: number; serverRound: number; sourceToMap: number;
-  serverId: number; roomId: number; channelId: number; lastRound: number; bar1: number; bar2: number; default1: number; default2: number; slotDamage: number[];
-  dropCounter: number; botMode: boolean; hasC4: boolean; isTeamSwap: boolean; mapId: number; rule: number; roomType: number;
-  bombPosition: Half3; startTime: number; lastObjsSync: number; lastPlayersSync: number;
-  players: PlayerSnapshot[];
-  objects: ObjectSnapshot[];
-  /** RoomModel.dropped / kicked (absent in an older snapshot) */
-  dropped?: number[];
-  kicked?: number[];
-}
-export interface MatchSnapshot {
-  v: number;
-  /** the old host's now() when taken: every ms field above is on that clock */
-  now: number;
-  rooms: RoomSnapshot[];
-  assists: AssistServerData[];
-  pendingRespawn: [string, RespawnSyncIn][];
 }
 
 // ------------------------------------------------------------------ Match -> Game messages (SendMatchInfo)
@@ -518,8 +570,16 @@ export interface RespawnSyncIn {
   charaId?: number;
   hpBonus?: number;
   c4SpeedKit?: boolean;
+  /** [RECRIADO] web: the equipped titles' DPD_Rate (percent) and Fire_Range (m) sums (src/gameplay/titleFx.ts), for the damage
+   * bound of the slot's hits; absent = the most generous (no falloff) */
+  titleFx?: { dpd: number; range: number };
   weapons?: { primary: number; secondary: number; melee: number; explosive: number; special: number };
   accessory?: number;
+  combatHelmet?: number;
+  combatEffects?: PbItemEffects;
+  combatTitle?: {fireSpeed:number;hitRate:number;dpd:number;range:number;throwSpeed?:number;bombTime?:number;bombRange?:number};
+  movementTeam?: number;
+  movementTitle?: { move: number; jump: number; accel: number; fall: number };
 }
 
 export interface CoreOut {
@@ -529,22 +589,31 @@ export interface CoreOut {
   log?(line: string): void;
   /** anti-cheat rejections (rate limited per slot and reason); falls back to log */
   warn?(line: string): void;
-  /** strikeLimit reached: close this peer's link (never called for hostPeer) */
+  /** strikeLimit reached: close this peer's link (all network peers are subject to the same limit) */
   kick?(peer: string, reason: string): void;
 }
 
 export interface MatchCoreOptions {
+  canAct?(slot:number):boolean;
+  visible?: (receiver:number,target:number)=>boolean;
+  visiblePoint?: (receiver:number,point:V3)=>boolean;
+  serverCombat?: boolean;
+  dropAmmo?: (slot:number,weapon:number) => {weapon:number;ammo:number;reserve:number}|null;
+  pickupAmmo?: (slot:number,item:{weapon:number;ammo:number;reserve:number}) => boolean;
+  /** undefined = legacy/bot, null = authority not ready; a network client never supplies feet. */
+  movementPosition?: (player: PlayerModel) => V3 | null | undefined;
   config?: Partial<MatchConfig>;
   data?: MatchData;
   now?: () => number;
   random?: () => number;
-  /** P2P: the one room this host serves (RoomsManager.CreateOrGetRoom refuses the others) */
+  /** The one room this core serves (RoomsManager.CreateOrGetRoom refuses the others) */
   allowRoom?: (uniqueRoomId: number, roomSeed: number) => boolean;
   /** the 7 random bytes of Udp121Cipher.EncryptServerToClient (tests: replay a C# datagram) */
   cipherBytes?: () => Uint8Array;
-  /** P2P: the leader's own link (LocalPeer). Only it may send records for another slot (the AI seats it simulates) and it is
-   * never kicked. Absent = every peer may (Server.Match) */
-  hostPeer?: (peer: string) => boolean;
+  /** [RECRIADO] the static collision of a map (MapGeometry), null = not loaded (the wall tests are skipped, the rest still run) */
+  geometry?: (mapId: number) => MapGeometry | null;
+  /** [RECRIADO] the measured round trip of a peer's link (ms), undefined = unknown (the widest rewind window is used) */
+  rttOf?: (peer: string) => number | undefined;
 }
 
 /** events whose loss the receiver never recovers from: these datagrams go on the reliable channel */
@@ -553,6 +622,7 @@ const RELIABLE_EVENTS = Ev.HitData | Ev.GrenadeHit | Ev.Suicide | Ev.DropWeapon 
   | Ev.SeizeDataForClient | Ev.WeaponSync;
 
 interface PacketModel {
+  staleState: boolean;
   data: Uint8Array;
   /** the sender (MatchClient's IPEndPoint) */
   peer: string;
@@ -579,7 +649,8 @@ export class MatchCore {
   private readonly cipherBytes: () => Uint8Array;
   /** RESPAWN syncs for a slot that had not registered yet (see respawnSync) */
   private readonly pendingRespawn = new Map<string, RespawnSyncIn>();
-  private readonly hostPeer: ((peer: string) => boolean) | null;
+  private readonly geometry: ((mapId: number) => MapGeometry | null) | null;
+  private readonly rttOf: ((peer: string) => number | undefined) | null;
   /** (c): accepted hit times per slot + weapon (+ victim for a multi-target weapon) */
   private readonly fireLog = new Map<string, number[]>();
   /** hard rejection times per room + slot */
@@ -588,6 +659,11 @@ export class MatchCore {
   stats = { rx: 0, tx: 0, relayed: 0, dropped: 0, rejected: 0 };
 
   constructor(out: CoreOut, opts: MatchCoreOptions = {}) {
+    this.movementPosition = opts.movementPosition;
+    this.visible = opts.visible;this.visiblePoint=opts.visiblePoint;
+    this.serverCombat = !!opts.serverCombat;
+    this.canAct = opts.canAct??(()=>true);
+    this.dropAmmo = opts.dropAmmo; this.pickupAmmo = opts.pickupAmmo;
     this.out = out;
     this.cfg = { ...DEFAULT_CONFIG, ...opts.config };
     this.data = opts.data ?? { charaHp: {}, maps: {} };
@@ -595,7 +671,8 @@ export class MatchCore {
     this.random = opts.random ?? Math.random;
     this.allowRoom = opts.allowRoom ?? (() => true);
     this.cipherBytes = opts.cipherBytes ?? (() => crypto.getRandomValues(new Uint8Array(7)));
-    this.hostPeer = opts.hostPeer ?? null;
+    this.geometry = opts.geometry ?? null;
+    this.rttOf = opts.rttOf ?? null;
   }
 
   private log(line: string): void { this.out.log?.(line); }
@@ -639,12 +716,12 @@ export class MatchCore {
   // ---------------------------------------------------------------- BeginReceive / ReadPacket
 
   /** One datagram from `peer` (MatchManager.OnReceiveData: 22..8096 bytes). */
-  receive(peer: string, buf: Uint8Array): void {
+  receive(peer: string, buf: Uint8Array, staleState = false): void {
     if (buf.length < 22 || buf.length > 8096) return;
     this.stats.rx++;
     const r = new SyncReader(buf);
     const p: PacketModel = {
-      data: buf, peer, receiveDate: this.now(),
+      data: buf, peer, receiveDate: this.now(), staleState,
       opcode: r.c(), slot: r.c(), time: r.t(), round: r.c(), length: r.uh(), respawn: r.c(), roundNumber: r.c(),
       accountId: r.c(), unk1: r.c(), unk2: r.ud(), withEnd: null, withoutEnd: null,
     };
@@ -698,10 +775,11 @@ export class MatchCore {
     c.c(); // DedicationSlot
     const room = this.createOrGetRoom(uid, seed);
     if (!room) return;
+    const existing=room.players[p.slot];
+    const continuing=this.serverCombat && !!existing?.client && existing.playerIdByUser===p.accountId;
     const player = this.addPlayer(room, peer, p, version);
     if (!player) return;
-    if (!player.integrity && !player.restoreKeep) player.resetBattleInfos(this.cfg);
-    player.restoreKeep = false;
+    if (!continuing && !player.integrity) player.resetBattleInfos(this.cfg);
     this.send(player.client, PROTOCOL_CONNECT, true);
     this.log(`Player Connected. [${peer}] slot ${p.slot}`);
     const pend = this.pendingRespawn.get(`${room.uniqueRoomId}:${room.roomSeed}:${p.slot}`);
@@ -732,9 +810,13 @@ export class MatchCore {
     if (!player) { this.log("Index was outside the bounds of the array."); return null; }
     if (room.kicked.has(p.slot)) { this.log(`slot ${p.slot} was dropped by the anti-cheat: register refused`); return null; }
     if (!player.compareIp(peer)) {
+      const continuing=this.serverCombat && player.client!==null && player.playerIdByUser===p.accountId;
       player.client = peer;
-      player.startTime = p.receiveDate;
-      player.playerIdByUser = p.accountId;
+      if(!continuing) {
+        player.startTime = p.receiveDate;
+        player.track.reset(p.receiveDate);
+        player.playerIdByUser = p.accountId;
+      }
       return player;
     }
     return null;
@@ -750,7 +832,7 @@ export class MatchCore {
     return false;
   }
 
-  /** P2P: the peer's link is gone (a UDP client just goes quiet; here the host knows). Same as its 67. */
+  /** The player's link is gone (a UDP client just goes quiet; here the host knows). Same as its 67. */
   peerClosed(peer: string): void {
     for (const room of [...this.rooms]) {
       for (const pl of room.players) if (pl.client === peer) pl.resetAllInfos(this.cfg);
@@ -780,6 +862,21 @@ export class MatchCore {
 
   // ---------------------------------------------------------------- 3
 
+  private visibleActions(bytes:Uint8Array,receiver:number,sender:number):Uint8Array {
+    if(!this.visible)return bytes;const parts:Uint8Array[]=[];let size=0;
+    for(let at=0;at+5<=bytes.length;){const view=new DataView(bytes.buffer,bytes.byteOffset+at,bytes.length-at),n=view.getUint16(0,true),slot=view.getUint16(2,true),sub=bytes[at+4];if(n<5||at+n>bytes.length)break;
+      const own=slot===receiver;
+      let allowed=sub===Sub.User&&slot<18?(own||this.visible(receiver,slot)):this.visible(receiver,sender);
+      if(allowed&&!own&&sub===Sub.User){
+        const action=decodeActions(bytes.subarray(at,at+n))[0];
+        if(action?.hits?.some(h=>h.objectType===ObjectType.User&&!this.visible?.(receiver,h.victimSlot)))allowed=false;
+        if(action?.fire&&this.visiblePoint&&!this.visiblePoint(receiver,[action.fire.x,action.fire.y,action.fire.z]))allowed=false;
+      }
+      if(allowed){const part=bytes.subarray(at,at+n);parts.push(part);size+=n;}at+=n;
+    }
+    const out=new Uint8Array(size);let at=0;for(const p of parts){out.set(p,at);at+=p.length;}return out;
+  }
+
   private processPvp(peer: string, c: SyncReader, p: PacketModel, basicLen: number): void {
     c.advance(basicLen);
     const uid = c.ud();
@@ -792,19 +889,34 @@ export class MatchCore {
     player1.respawnByUser = p.respawn;
     if (room.startTime === 0) { this.stats.dropped++; return; }
     const res = this.writePlayerActionData(p.withoutEnd!, room, p.time, p);
-    const code = this.baseWriteCode(4, res.actions, room.botMode ? p.slot : 255, this.duration(room.startTime), p.round, p.respawn, p.roundNumber, p.accountId);
+    const encode = (actions: Uint8Array) => this.baseWriteCode(4, actions, room.botMode ? p.slot : 255, this.duration(room.startTime), p.round, p.respawn, p.roundNumber, p.accountId);
+    // (h) one datagram per set of life values the receiver may read (its own slot's, or all of them while it watches)
+    const variants = new Map<string, Uint8Array>();
+    const codeFor = (rx: PlayerModel): Uint8Array => {
+      const real = res.hp.filter((h) => h.slot === rx.slot || rx.dead);
+      const key = `${rx.slot}:`+real.map((h) => h.at).join(",");
+      let c = variants.get(key);
+      if (!c) {
+        const actions = real.length ? res.actions.slice() : res.actions;
+        if (real.length) { const dv = new DataView(actions.buffer, actions.byteOffset, actions.byteLength); for (const h of real) dv.setUint16(h.at, h.real, true); }
+        // Include the receiver in the cache key because each recipient sees a different set of records.
+        variants.set(key, (c = encode(this.visibleActions(actions,rx.slot,p.slot))));
+      }
+      return c;
+    };
     const flag1 = !room.botMode && ded !== 255;
     for (const player2 of room.players) {
       const flag2 = player2.slot !== p.slot;
       if (player2.client !== null && player1.accountIdIsValid() && ((ded === 255 && flag2) || (room.botMode && flag2) || flag1)) {
         this.stats.relayed++;
-        this.send(player2.client, code, res.reliable);
+        this.send(player2.client, codeFor(player2), res.reliable);
       }
     }
   }
 
   /** WritePlayerActionData: up to 18 records, each re-encoded by Method0; the events (Objs) appended at the end. */
-  private writePlayerActionData(data: Uint8Array, room: RoomModel, time: number, packet: PacketModel): { actions: Uint8Array; reliable: boolean } {
+  private writePlayerActionData(data: Uint8Array, room: RoomModel, time: number, packet: PacketModel): { actions: Uint8Array; reliable: boolean; hp: HpPatch[] } {
+    const hp: HpPatch[] = [];
     const C = new SyncReader(data);
     let objs: ObjectHitInfo[] = [];
     const S = new PacketWriter(data.length + 64);
@@ -818,13 +930,17 @@ export class MatchCore {
         const subHead = C.c();
         if (subHead === 255) break;
         S.writeH(length).writeH(slot).writeC(subHead);
+        // Hosted clients can report their own presentation/input only. Map object state and dropped-weapon
+        // transforms are results, never commands; consume the record without forwarding it.
+        if(this.serverCombat && packet.peer.startsWith('p') && subHead!==Sub.User && subHead!==Sub.StageInfoChara && subHead!==Sub.Grenade) {
+          C.b(length-5);S.length-=5;continue;
+        }
         switch (subHead) {
           case Sub.User:
           case Sub.StageInfoChara: {
             const a: ActionModel = { length, slot, subHead, flag: C.ud(), data: C.b(length - 9) };
-            if (slot !== packet.slot && this.hostPeer && !this.hostPeer(packet.peer)) {
-              // a guest speaks for its own slot only (runtime.ts holds it to its header slot; the records inside are
-              // checked here): only the host sends the records of the AI seats it simulates. Not relayed.
+            if (slot !== packet.slot) {
+              // Every participant speaks only for its own slot, including the room leader.
               S.length -= 5;
               this.reject(room, packet, "record", `a record for slot ${slot}`, true);
               if (a.data.length === 0 && a.length - 9 !== 0) stop = true;
@@ -836,12 +952,26 @@ export class MatchCore {
             objs.push(...m.objs);
             if (a.flag & RELIABLE_EVENTS) reliable = true;
             S.length -= 5; // GoBack(5)
-            S.writeH(m.out.length + 9).writeH(a.slot).writeC(a.subHead).writeD(a.flag).writeB(m.out);
+            S.writeH(m.out.length + 9).writeH(a.slot).writeC(a.subHead).writeD(a.flag);
+            for (const h of m.hp) hp.push({ ...h, at: h.at + S.length });
+            S.writeB(m.out);
             if (a.data.length === 0 && a.length - 9 !== 0) stop = true;
             break;
           }
-          case Sub.Grenade: S.writeB(C.b(4)).writeH(C.uh()).writeD(C.d32()).writeC(C.c()).writeC(C.c()).writeH(C.uh()).writeH(C.uh()).writeH(C.uh()).writeD(C.d32()).writeD(C.d32()).writeD(C.d32()); reliable = true; break; // web: throw / trigger / explode one-shots
-          case Sub.DroppedWeapon: writeHV(S, C.uhv()); S.writeH(C.uh()).writeH(C.uh()).writeH(C.uh()).writeH(C.uh()).writeC(C.c()).writeB(C.b(16)); reliable = true; break;
+          case Sub.Grenade: { // web: throw / trigger / explode one-shots (matchUdp.ts encodeGrenade)
+            const head = C.b(4), boom = C.uh(), weaponId = C.d32(), acc = C.c(), ext = C.c(), at = C.uhv(), vx = C.d32(), vy = C.d32(), vz = C.d32();
+            if ((this.serverCombat&&packet.peer.startsWith("p")) || (this.cfg.grenadeCheck && !this.grenadeRecord(room, packet, slot, head[0] ?? 0, head[1] ?? 0, weaponId, vec(at)))) { S.length -= 5; break; }
+            S.writeB(head).writeH(boom).writeD(weaponId).writeC(acc).writeC(ext).writeH(at.x).writeH(at.y).writeH(at.z).writeD(vx).writeD(vy).writeD(vz);
+            reliable = true; break;
+          }
+          case Sub.DroppedWeapon: {
+            const at = C.uhv();
+            S.writeH(at.x).writeH(at.y).writeH(at.z).writeH(C.uh()).writeH(C.uh()).writeH(C.uh()).writeH(C.uh());
+            const flags = C.c(), rest = C.b(16);
+            S.writeC(flags).writeB(rest);
+            this.dropMoved(room, packet.slot, flags & 0x1f, vec(at));
+            reliable = true; break;
+          }
           case Sub.ObjectStatic: S.writeH(C.uh()).writeH(C.uh()).writeC(C.c()); reliable = true; break;
           case Sub.ObjectMove: S.writeB(C.b(16)); break;
           case Sub.ObjectAnim: S.writeH(C.uh()).writeC(C.c()).writeC(C.c()).writeT(C.t()); reliable = true; break;
@@ -858,19 +988,25 @@ export class MatchCore {
       }
     }
     if (objs.length > 0) {
-      S.writeB(eventsActionCode(objs));
-      reliable = true;
+      const ev: HpPatch[] = [];
+      const code = this.cfg.serverHp ? eventsActionCode(objs, ev, (slot, life) => this.maskedLife(room, slot, life)) : eventsActionCode(objs);
+      for (const h of ev) hp.push({ ...h, at: h.at + S.length });
+      S.writeB(code);
+      // Type 6 is the held-weapon snapshot regenerated from every ActionState, not a one-shot event.
+      if (objs.some(object => object.type !== 6)) reliable = true;
     }
-    return { actions: S.toBytes(), reliable };
+    return { actions: S.toBytes(), reliable, hp };
   }
 
   /** MatchClient.Method0: one User / StageInfoChara record, events in the server's order. Throws where the C# throws. */
-  private method0(A: ActionModel, room: RoomModel, time: number, packet: PacketModel): { objs: ObjectHitInfo[]; out: Uint8Array } {
+  private method0(A: ActionModel, room: RoomModel, time: number, packet: PacketModel): { objs: ObjectHitInfo[]; out: Uint8Array; hp: HpPatch[] } {
     const objs: ObjectHitInfo[] = [];
-    if (A.data.length === 0) return { objs, out: new Uint8Array(0) };
+    if (A.data.length === 0) return { objs, out: new Uint8Array(0), hp: [] };
+    const hp: HpPatch[] = [];
     const C = new SyncReader(A.data);
     const S = new PacketWriter(A.data.length + 16);
     let num1 = 0;
+    let refusedPickup = false;
     const player = room.getPlayer(A.slot);
     const cfg = this.cfg;
 
@@ -900,6 +1036,7 @@ export class MatchCore {
           if (has(action, ActionFlag.Unk2048)) num2 = equip.wpnSecondary;
           if (has(action, ActionFlag.Unk4096)) num2 = equip.wpnSecondary;
         }
+        if(this.serverCombat && packet.peer.startsWith("p"))num2=player.weaponId;
         objs.push(new ObjectHitInfo(6, { objId: player.slot, weaponId: num2, accessory: num3, extensions: num4 }));
       }
       S.writeH(action).writeC(value).writeC(flag);
@@ -911,9 +1048,21 @@ export class MatchCore {
     if (has(A.flag, Ev.PosRotation)) {
       num1 += Ev.PosRotation;
       const camX = C.uh(), camY = C.uh(), area = C.uh(), rz = C.uh(), rx = C.uh(), ry = C.uh();
-      if (player) player.position = { x: rx, y: ry, z: rz };
-      A.flag = (A.flag | Ev.SoundPosRotation) >>> 0;
-      S.writeH(camX).writeH(camY).writeH(area).writeH(rz).writeH(rx).writeH(ry);
+      if (packet.staleState) A.flag = (A.flag & ~(Ev.PosRotation | Ev.SoundPosRotation)) >>> 0;
+      else {
+        let hx = rx, hy = ry, hz = rz;
+        if (player) {
+          // (e): the position everybody else gets (and the hit checks use) is the one the movement limits allow
+          const owned = this.movementPosition?.(player);
+          if (owned === null) { A.flag = (A.flag & ~(Ev.PosRotation | Ev.SoundPosRotation)) >>> 0; }
+          const held = owned === undefined ? this.trackMove(room, player, A.slot === packet.slot, packet, [fromHalf(rx), fromHalf(ry), fromHalf(rz)]) : owned;
+          if (held) { hx = toHalf(held[0]); hy = toHalf(held[1]); hz = toHalf(held[2]); }
+          if (owned !== null) player.position = { x: hx, y: hy, z: hz };
+        }
+        if (has(A.flag, Ev.PosRotation)) A.flag = (A.flag | Ev.SoundPosRotation) >>> 0;
+        else num1 -= Ev.PosRotation;
+        if (has(A.flag, Ev.PosRotation)) S.writeH(camX).writeH(camY).writeH(area).writeH(hz).writeH(hx).writeH(hy);
+      }
     }
     if (has(A.flag, Ev.SoundPosRotation)) {
       num1 += Ev.SoundPosRotation;
@@ -924,10 +1073,15 @@ export class MatchCore {
       const n = C.c();
       const infos: { objectId: number; use: number; spaceFlags: number }[] = [];
       for (let i = 0; i < n; i++) infos.push({ objectId: C.uh(), use: C.c(), spaceFlags: C.c() });
+      if(this.serverCombat && packet.peer.startsWith('p'))infos.length=0;
       for (let index = 0; index < infos.length; ++index) {
         const u = infos[index];
         if (!room.botMode && u.objectId !== 0xffff) {
           const oi = room.getObject(u.objectId);
+          // (e): a helicopter rider moves with the vehicle, not on foot
+          if (player && (u.spaceFlags & (CharaMoves.HeliInMove | CharaMoves.HeliUnknown | CharaMoves.HeliLeave | CharaMoves.HeliStopped))) {
+            player.vehicleUntil = packet.receiveDate + VEHICLE_FREE_MS;
+          }
           if (oi) {
             let flag = false;
             if (has(u.spaceFlags, CharaMoves.HeliInMove) && oi.useDate === 0) flag = true; // UseDate "0101010000" = never used
@@ -958,7 +1112,8 @@ export class MatchCore {
       S.writeC(C.c()).writeC(C.c());
     }
     if (has(A.flag, Ev.WeaponSync)) {
-      const weaponId = C.d32(), accessory = C.c(), extensions = C.c();
+      const claimedWeapon = C.d32(), accessory = C.c(), extensions = C.c();
+      const weaponId = this.serverCombat && packet.peer.startsWith("p") ? player?.weaponId ?? 0 : claimedWeapon;
       // a weapon the slot does not have is not relayed (the others keep the last valid one); the C4 comes from the room
       if (player && !this.statsOf(weaponId)?.mission && this.loadoutWeapon(room, player, weaponId, packet) === null) {
         A.flag = (A.flag & ~Ev.WeaponSync) >>> 0;
@@ -980,17 +1135,27 @@ export class MatchCore {
     }
     if (has(A.flag, Ev.HpSync)) {
       num1 += Ev.HpSync;
-      S.writeH(C.uh());
+      const claimed = C.uh();
+      // (h) [RECRIADO] the match keeps every slot's life (it applies the hits): that one goes out, never the sender's word, and
+      // only the slot itself and a watching receiver see the number; the others learn alive / dead
+      if (player && cfg.serverHp) {
+        const life = Math.max(0, Math.min(0xffff, player.dead ? 0 : player.life));
+        hp.push({ at: S.length, slot: player.slot, real: life });
+        S.writeH(this.maskedLife(room, player.slot, life));
+      } else S.writeH(claimed);
     }
     if (has(A.flag, Ev.Suicide)) {
       num1 += Ev.Suicide;
       const n = C.c();
       let hits: { playerPos: Half3; weaponId: number; accessory: number; extensions: number; hitInfo: number }[] = [];
       for (let i = 0; i < n; i++) hits.push({ playerPos: C.uhv(), weaponId: C.d32(), accessory: C.c(), extensions: C.c(), hitInfo: C.ud() });
+      if(this.serverCombat && packet.peer.startsWith('p'))hits=[];
       const deaths: DeathServerData[] = [];
       if (player) {
         let objectId = -1;
         let weaponId = 0;
+        // (h) the enemy who hit this slot last, if it was within SUICIDE_CREDIT_MS: the self-inflicted death is its kill
+        const credit = cfg.serverHp ? this.recentAttacker(room, player) : null;
         for (let index = 0; index < hits.length; ++index) {
           const s = hits[index];
           if (!player.dead && player.life > 0) {
@@ -1000,6 +1165,8 @@ export class MatchCore {
             const part = (s.hitInfo >>> 4) & 63;
             const death = charaDeathOf(s.hitInfo);
             if (objectType === 1 || objectType === 0) objectId = killerId;
+            // (h) [RECRIADO] the record's own killer is the client's word: the match decides (the last enemy hit, else the slot itself)
+            if (cfg.serverHp) objectId = credit ? credit.killer.slot : player.slot;
             weaponId = s.weaponId;
             this.simpleDeath(room, deaths, objs, player, player, dmg, weaponId, part, death);
             if (dmg > 0) {
@@ -1008,7 +1175,7 @@ export class MatchCore {
             }
           } else hits.splice(index--, 1);
         }
-        if (deaths.length > 0) this.deathSync(room, player, objectId, weaponId, deaths);
+        if (deaths.length > 0) this.deathSync(room, credit?.killer ?? player, objectId, credit?.weaponId ?? weaponId, deaths);
       } else hits = [];
       S.writeC(hits.length);
       for (const s of hits) { writeHV(S, s.playerPos); S.writeD(s.weaponId).writeC(s.accessory).writeC(s.extensions).writeD(s.hitInfo); }
@@ -1017,27 +1184,32 @@ export class MatchCore {
       num1 += Ev.MissionData;
       const plantTime = C.t();
       let bomb = C.c();
+      if(this.serverCombat && packet.peer.startsWith("p"))bomb &= ~2;
       const bombEnum = bomb & 15, bombId = bomb >> 4;
-      if (room.map && player && !player.dead && plantTime > 0 && !has(bombEnum, BombFlag.Stop)) {
+      if (room.map && player && !player.dead && this.canAct(player.slot) && plantTime > 0 && !has(bombEnum, BombFlag.Stop)) {
         const bp = room.map.bombs[bombId] ?? null;
         if (bp) {
           const flag = has(bombEnum, BombFlag.Defuse);
           const target = flag ? room.bombPosition : has(bombEnum, BombFlag.Start) ? bp.position : HALF0;
           const num5 = dist(vec(player.position), vec(target));
           const team = swappedTeam(player, room);
+          const strict = cfg.missionServerClock;
           if ((bp.everyWhere || num5 <= 2) && ((team === Team.CT && flag) || (team === Team.FR && !flag))) {
-            if (Math.fround(player.c4Time) !== Math.fround(plantTime)) {
-              player.c4First = this.now();
+            const now = this.now();
+            if (Math.fround(player.c4Time) !== Math.fround(plantTime) || (strict && now - player.c4Last > MISSION_GAP_MS)) {
+              player.c4First = now;
               player.c4Time = plantTime;
             }
+            player.c4Last = now;
             const duration = this.duration(player.c4First);
             const num6 = flag ? player.defuseDuration : player.plantDuration;
-            if ((time >= plantTime + num6 || duration >= num6) && ((!room.hasC4 && has(bombEnum, BombFlag.Start)) || (room.hasC4 && flag))) {
+            // (f): only the server's own clock counts; the packet time is the client's word
+            if (((!strict && time >= plantTime + num6) || duration >= num6) && ((!room.hasC4 && has(bombEnum, BombFlag.Start)) || (room.hasC4 && flag))) {
               room.hasC4 = !room.hasC4;
               bomb |= 2;
               this.bombSync(room, player, has(bombEnum, BombFlag.Defuse) ? 1 : 0, bombId);
             }
-          }
+          } else if (strict) player.c4Time = 0; // off the site / wrong side: the hold starts over
         }
       }
       S.writeT(plantTime).writeC(bomb);
@@ -1045,6 +1217,10 @@ export class MatchCore {
     if (has(A.flag, Ev.DropWeapon)) {
       num1 += Ev.DropWeapon;
       const d = readDropInfo(C);
+      const stock = player ? this.dropAmmo?.(player.slot,d.weaponId) : null;
+      if(stock===null){A.flag=(A.flag&~Ev.DropWeapon)>>>0;num1-=Ev.DropWeapon;}
+      else {
+      if(stock){d.flags=dropFlags(idStatics(weaponBase(stock.weapon),1)===2?1:0,!!player?.dead);d.ammoPrin=stock.ammo;d.ammoDual=0;d.ammoTotal=stock.reserve;}
       room.dropped.add(this.groupOf(d.weaponId)); // what a pick-up may take
       let counter = 0;
       if (!room.botMode) {
@@ -1058,42 +1234,60 @@ export class MatchCore {
           if (s === 2) equip.wpnSecondary = 0;
         }
       }
+      if (player) {
+        const at = vec(player.position);
+        if(this.serverCombat)for(const prior of room.drops)if(prior.idx===((d.flags+counter)&0x1f))prior.taken=true;
+        room.drops.push({ idx: ((d.flags + counter) & 0x1f), owner: player.slot, group: this.groupOf(d.weaponId), origin: at, pos: at, taken: false, born:this.now(), flags:(d.flags+counter)&0xff, ammo: stock ? {weapon:d.weaponId,ammo:stock.ammo,reserve:stock.reserve}:undefined });
+        if (room.drops.length > DROPS_KEPT) room.drops.shift();
+      }
       writeDropInfo(S, d, cfg, (d.flags + counter) & 0xff);
+      }
     }
     if (has(A.flag, Ev.GetWeaponForClient)) {
       num1 += Ev.GetWeaponForClient;
       const d = readDropInfo(C);
+      // (g) [RECRIADO] the pick-up takes one weapon of that kind lying within PICKUP_REACH of the slot, once: else it is cut
+      // from the relayed record (nobody sees the weapon go, the slot does not get it)
+      if (player && this.cfg.pickupCheck && !this.takeDrop(room, player, packet, d)) {
+        A.flag = (A.flag & ~Ev.GetWeaponForClient) >>> 0;
+        num1 -= Ev.GetWeaponForClient;
+        refusedPickup = true;
+      }
       // a pick-up adds to the loadout only an item somebody dropped in this room
-      if (player?.loadout && room.dropped.has(this.groupOf(d.weaponId))) this.addToLoadout(player.loadout, d.weaponId);
+      else if (player?.loadout && room.dropped.has(this.groupOf(d.weaponId))) this.addToLoadout(player.loadout, d.weaponId);
       if (!room.botMode) {
         const equip = player!.equip;
-        if (player && equip) {
+        if (player && equip && !refusedPickup) {
           const s = idStatics(d.weaponId, 1);
           if (s === 1) equip.wpnPrimary = d.weaponId;
           if (s === 2) equip.wpnSecondary = d.weaponId;
         }
       }
-      writeDropInfo(S, d, cfg, d.flags);
+      if (!refusedPickup) writeDropInfo(S, d, cfg, d.flags);
     }
     if (has(A.flag, Ev.FireData)) {
       num1 += Ev.FireData;
-      S.writeC(C.c()).writeC(C.c()).writeH(C.h()).writeD(C.d32()).writeC(C.c()).writeC(C.c()).writeH(C.uh()).writeH(C.uh()).writeH(C.uh());
+      const fire=C.b(16);
+      if(this.serverCombat&&packet.peer.startsWith("p")){A.flag=(A.flag&~Ev.FireData)>>>0;num1-=Ev.FireData;}else S.writeB(fire);
     }
     if (has(A.flag, Ev.CharaFireNHitData)) {
       num1 += Ev.CharaFireNHitData;
       const n = C.c();
       const recs: Uint8Array[] = [];
       for (let i = 0; i < n; i++) recs.push(new PacketWriter(18).writeD(C.d32()).writeC(C.c()).writeC(C.c()).writeD(C.ud()).writeH(C.h()).writeH(C.uh()).writeH(C.uh()).writeH(C.uh()).toBytes());
-      S.writeC(recs.length);
-      for (const b of recs) S.writeB(b);
+      if(this.serverCombat&&packet.peer.startsWith("p")){A.flag=(A.flag&~Ev.CharaFireNHitData)>>>0;num1-=Ev.CharaFireNHitData;}
+      else {S.writeC(recs.length);for(const b of recs)S.writeB(b);}
     }
     if (has(A.flag, Ev.HitData)) {
       num1 += Ev.HitData;
       const n = C.c();
       let hits: HitDataInfo[] = [];
       for (let i = 0; i < n; i++) {
+        // the bullet's ends at full precision for the checks (d) (the relay keeps Server.Match's Half3)
+        const start = C.remaining >= 12 ? [C.t(), C.t(), C.t()] as V3 : [0, 0, 0] as V3;
+        const end = C.remaining >= 12 ? [C.t(), C.t(), C.t()] as V3 : [0, 0, 0] as V3;
         const h: HitDataInfo = {
-          startBullet: C.tv(), endBullet: C.tv(), bulletPos: C.tv(), boomInfo: C.uh(), objectId: C.uh(), hitIndex: C.ud(),
+          startBullet: half3(...start), endBullet: half3(...end), start, end, bulletPos: C.tv(), boomInfo: C.uh(), objectId: C.uh(), hitIndex: C.ud(),
           weaponId: C.d32(), accessory: C.c(), extensions: C.c(), hitEnum: 0, boomPlayers: null, weaponClass: 0,
         };
         h.hitEnum = hitHelmet(h.hitIndex);
@@ -1105,7 +1299,7 @@ export class MatchCore {
       if (player === null) hits = [];
       else {
         let weaponId = 0;
-        const propBreak = hits.some((h) => this.noEffectObject(room, h.hitIndex, h.objectId));
+        const propBreak = false;
         for (let index = 0; index < hits.length; ++index) {
           const hit = hits[index];
           // before the helmet skip: the web victim applies every relayed hit itself, a "helmet" one too
@@ -1122,12 +1316,13 @@ export class MatchCore {
               const victim = room.getPlayer(objectId);
               // [RECRIADO] no team damage outside Free For All (the server-hosted web match trusts no client for it)
               const sameTeam = !!victim && victim !== player && room.roomType !== RoomCondition.FreeForAll && swappedTeam(victim, room) === swappedTeam(player, room);
-              if (victim && !sameTeam && player.respawnIsValid() && !player.dead && !victim.dead && !victim.immortal) {
+              if (victim && !sameTeam && player.respawnIsValid() && !player.dead && !victim.dead && !victim.immortal && (!this.serverCombat || victim.protectedUntil <= this.now())) {
                 if (part === CharaHitPart.HEAD) deathType = CharaDeath.HEADSHOT;
                 if (room.roomType === RoomCondition.DeathMatch && room.rule === MapRules.HeadHunter && deathType !== CharaDeath.HEADSHOT) damage = 1;
                 else if (room.roomType !== RoomCondition.Boss || deathType !== CharaDeath.HEADSHOT) {
                   if (room.roomType === RoomCondition.DeathMatch && room.rule === MapRules.Chaos) damage = 200;
                 } else if ((room.lastRound === 1 && victim.team === Team.FR) || (room.lastRound === 2 && victim.team === Team.CT)) damage = Math.trunc(damage / 10);
+                if (damage > 0 && victim !== player) { victim.lastHitBy = player.slot; victim.lastHitAt = this.now(); victim.lastHitWeapon = weaponId; }
                 this.simpleDeath(room, deaths, objs, player, victim, damage, weaponId, part, deathType);
                 if (damage > 0) {
                   if (cfg.useHitMarker) this.hitMarker(room, player, deathType, hit.hitEnum, damage);
@@ -1273,7 +1468,7 @@ export class MatchCore {
     if (has(A.flag, Ev.FireNHitDataOnObject)) {
       num1 += Ev.FireNHitDataOnObject;
       const portal = C.uh();
-      if (player && !player.dead) this.portalPass(room, player, portal);
+      if (player && !player.dead && !(this.serverCombat && packet.peer.startsWith('p'))) this.portalPass(room, player, portal);
       S.writeH(portal);
     }
     if (has(A.flag, Ev.SeizeDataForClient)) {
@@ -1281,7 +1476,162 @@ export class MatchCore {
       S.writeT(C.t()).writeC(C.c());
     }
     if (num1 >>> 0 !== A.flag >>> 0) this.log(`PVP - Missing Flag Events: '${A.flag >>> 0}' | '${(A.flag - num1) >>> 0}'`);
-    return { objs, out: S.toBytes() };
+    return { objs, out: S.toBytes(), hp };
+  }
+
+  // ---------------------------------------------------------------- (e) movement
+
+  /**
+   * A reported position of `player` (feet, metres). Returns the position to store and relay instead, or null to keep it.
+   * `own`: the record is the sender's own slot (the host's AI seats are tracked, not limited). A move through a wall is held
+   * at the last position (WALL_HOLD_MAX times, then taken and struck); a move past the run budget is clamped to it.
+   */
+  private visiblePoint:MatchCoreOptions["visiblePoint"];
+  private visible: MatchCoreOptions["visible"];
+  private canAct:(slot:number)=>boolean=()=>true;
+  private serverCombat = false;
+  private dropAmmo: MatchCoreOptions["dropAmmo"];
+  private pickupAmmo: MatchCoreOptions["pickupAmmo"];
+  private movementPosition: MatchCoreOptions["movementPosition"];
+
+  /** Trusted drop transforms from server physics, filtered at the point rather than the former owner's location. */
+  publishDrops(drops:RoomModel['drops'],receiver?:number):void {
+    const room=this.rooms[0];if(!room)return;
+    for(const rx of room.players) {
+      if(!rx.client || receiver!==undefined && rx.slot!==receiver)continue;
+      const visible=drops.filter(d=>d.ammo && (!this.visiblePoint || this.visiblePoint(rx.slot,d.pos)));
+      for(let i=0;i<visible.length;i+=18) {
+        const records=visible.slice(i,i+18).map(d=>encodeDropped(d.idx,{pos:d.pos,ammo:d.taken?0:d.ammo?.ammo??0,extra:0,reserve:d.taken?0:d.ammo?.reserve??0,resting:true,flags:d.flags??0,weaponId:d.ammo?.weapon??0,owner:d.owner}));
+        const size=records.reduce((n,r)=>n+r.length,0),actions=new Uint8Array(size);let at=0;for(const r of records){actions.set(r,at);at+=r.length;}
+        this.send(rx.client,this.baseWriteCode(4,actions,255,this.duration(room.startTime),room.serverRound,rx.respawnByServer,0,rx.playerIdByServer),true);
+      }
+    }
+  }
+
+  /** Losing control cancels held actions, not the character or its combat state. */
+  stopPlayerInput(slot:number):void {
+    const player=this.rooms[0]?.players[slot];
+    if(player){player.c4Time=0;player.c4First=0;player.c4Last=0;}
+  }
+
+  /** A new transport receives current life; reconnecting never runs RespawnSync. */
+  syncPlayerLife(slot:number):void {
+    const room=this.rooms[0],player=room?.players[slot];if(!room||!player?.client)return;
+    const actions=eventsActionCode([new ObjectHitInfo(2,{objId:slot,objLife:player.dead?0:player.life,killerSlot:255,position:half3(0,0,0),deathType:0,weaponId:0})]);
+    this.send(player.client,this.baseWriteCode(4,actions,255,this.duration(room.startTime),room.serverRound,player.respawnByServer,0,player.playerIdByServer),true);
+  }
+
+  /** Environmental damage comes from the authoritative movement result, including recent-enemy death credit. */
+  movementDamage(slot: number, damage: number): void {
+    const room = this.rooms[0], player = room?.players[slot];
+    if (!room || !player || player.dead || damage <= 0) return;
+    const deaths: DeathServerData[] = [], objs: ObjectHitInfo[] = [];
+    const credit = this.recentAttacker(room, player), killer = credit?.killer ?? player, weapon = credit?.weaponId ?? 0;
+    this.simpleDeath(room, deaths, objs, player, player, damage, weapon, 0, 0);
+    objs.push(new ObjectHitInfo(2, { objId: slot, objLife: player.life, hitPart: 0, killerSlot: killer.slot, position: player.position, deathType: 0, weaponId: weapon }));
+    if (deaths.length) this.deathSync(room, killer, killer.slot, weapon, deaths);
+    for (const rx of room.players) if (rx.client) {
+      const code = eventsActionCode(objs, [], (slot, life) => rx.slot === slot || rx.dead ? life : this.maskedLife(room, slot, life));
+      this.send(rx.client, this.baseWriteCode(4, code, 255, this.duration(room.startTime), room.serverRound, player.respawnByServer, 0, player.playerIdByServer), true);
+    }
+  }
+
+  serverHit(attackerSlot:number,victimSlot:number,weapon:number,damage:number,head=false,allowDead=false,friendlyFire=false):number {
+    const room=this.rooms[0],attacker=room?.players[attackerSlot],victim=room?.players[victimSlot];
+    if(!room||!attacker||!victim||victim.dead||victim.immortal||victim.protectedUntil>this.now()||(!allowDead&&attacker.dead))return 0;
+    if(!friendlyFire&&attacker!==victim&&room.roomType!==RoomCondition.FreeForAll&&swappedTeam(attacker,room)===swappedTeam(victim,room))return 0;
+    const before=victim.life;
+    damage=Math.max(0,Math.round(damage*(1-(victim.combatEffects.defense??0))));
+    let deathType:number=head?CharaDeath.HEADSHOT:CharaDeath.DEFAULT;
+    if(room.roomType===RoomCondition.DeathMatch&&room.rule===MapRules.HeadHunter&&!head)damage=1;
+    if(room.roomType===RoomCondition.DeathMatch&&room.rule===MapRules.Chaos)damage=200;
+    const deaths:DeathServerData[]=[],objs:ObjectHitInfo[]=[];
+    if(attacker!==victim){victim.lastHitBy=attacker.slot;victim.lastHitAt=this.now();victim.lastHitWeapon=weapon;}
+    this.simpleDeath(room,deaths,objs,attacker,victim,damage,weapon,head?CharaHitPart.HEAD:CharaHitPart.ALL,deathType);
+    objs.push(new ObjectHitInfo(2,{objId:victim.slot,objLife:victim.life,hitPart:head?CharaHitPart.HEAD:CharaHitPart.ALL,killerSlot:attacker.slot,position:halfSub(victim.position,attacker.position),deathType,weaponId:weapon}));
+    if(deaths.length)this.deathSync(room,attacker,255,weapon,deaths);
+    this.hitMarker(room,attacker,deathType,HitType.Normal,damage);
+    for(const rx of room.players)if(rx.client){const disclosed=(!this.visible||this.visible(rx.slot,attacker.slot))?objs:objs.map(o=>new ObjectHitInfo(o.type,{...o,position:half3(0,0,0)}));const code=eventsActionCode(disclosed,[],(slot,life)=>rx.slot===slot||rx.dead?life:this.maskedLife(room,slot,life));this.send(rx.client,this.baseWriteCode(4,code,255,this.duration(room.startTime),room.serverRound,attacker.respawnByServer,0,attacker.playerIdByServer),true);}
+    return before-victim.life;
+  }
+
+  serverHeal(slot:number,amount:number):void {
+    const room=this.rooms[0],p=room?.players[slot];if(!room||!p||p.dead)return;p.life=Math.min(p.maxLife,p.life+Math.max(0,amount));
+    const code=eventsActionCode([new ObjectHitInfo(2,{objId:slot,objLife:p.life})]);this.send(p.client,this.baseWriteCode(4,code,255,this.duration(room.startTime),room.serverRound,p.respawnByServer,0,p.playerIdByServer),true);
+  }
+
+  serverObjectHit(slot:number,index:number,damage:number):number|null {
+    const room=this.rooms[0],p=room?.players[slot],o=room?.getObject(index),model=o?.model;
+    if(!room||!p||p.dead||!o||!model?.destroyable||o.life<=0)return null;
+    const team=swappedTeam(p,room),colour=model.ultraSync===1||model.ultraSync===3?0:model.ultraSync===2||model.ultraSync===4?1:null;
+    if(colour!==null&&(room.roomType===RoomCondition.Defense?team!==0:colour===team))return null;
+    o.life=Math.max(0,o.life-damage);o.destroyState=model.checkDestroyState(o.life);this.sabotageDestroy(room,p,model,o,damage);
+    const objs=[new ObjectHitInfo(model.updateId,{objId:o.id,objLife:o.life,killerSlot:slot,objSyncId:model.needSync?1:0,specialUse:this.duration(o.useDate),animId1:model.animation,animId2:o.animation?.id??255,destroyState:o.destroyState})];
+    for(const rx of room.players)if(rx.client)this.send(rx.client,this.baseWriteCode(4,eventsActionCode(objs),255,this.duration(room.startTime),room.serverRound,p.respawnByServer,0,p.playerIdByServer),true);
+    return o.life;
+  }
+
+  setMovementPosition(slot: number, p: V3): void {
+    const player = this.rooms[0]?.players[slot];
+    if (!player) return;
+    player.position = half3(...p);
+    player.track.accept(this.now(), p, false);
+  }
+
+  private trackMove(room: RoomModel, player: PlayerModel, own: boolean, pk: PacketModel, p: V3): V3 | null {
+    const now = pk.receiveDate;
+    const track = player.track;
+    const checked = this.cfg.moveCheck && own && player.client !== null && !player.dead && now >= player.vehicleUntil;
+    const prev = track.last;
+    if (checked && prev && now >= track.freeUntil) {
+      const geo = this.geometry?.(room.mapId);
+      if (geo?.crosses([prev.p[0], prev.p[1] + MOVE_PROBE_Y, prev.p[2]], [p[0], p[1] + MOVE_PROBE_Y, p[2]])) {
+        if (++player.wallHolds < WALL_HOLD_MAX) {
+          track.hold(now);
+          this.reject(room, pk, "move", `slot ${player.slot} moving through a wall, held at its last position`, false);
+          return prev.p;
+        }
+        player.wallHolds = 0;
+        this.reject(room, pk, "noclip", `slot ${player.slot} kept moving through a wall (${WALL_HOLD_MAX} updates)`, true);
+        track.reset(now, 0, false); // the reported position becomes the anchor: never frozen for good
+      } else player.wallHolds = 0;
+    }
+    if (checked && track.spawnPending && now < track.freeUntil) {
+      const spawn = this.spawnCheck(room, player, pk, p);
+      if (spawn) { track.accept(now, spawn, false); return spawn; }
+      if (now >= track.freeUntil) { track.accept(now, p, false); return null; } // landed on a spawn point: taken as is
+    }
+    const r = track.accept(now, p, checked);
+    if (r.over > 0) {
+      this.reject(room, pk, "speed", `slot ${player.slot} moved ${r.over.toFixed(1)} m past its run budget`, r.over > MOVE_LIMITS.teleport);
+      return r.p;
+    }
+    return null;
+  }
+
+  /**
+   * (e') [RECRIADO] inside a respawn's free window: a position on one of the map's spawn points ends the check; a step within
+   * the run budget from where the slot was (the packets before the client's own teleport) passes; any other jump is refused
+   * (a strike) and the slot is put on the nearest spawn point instead. Returns that point, or null = take `p`.
+   */
+  private spawnCheck(room: RoomModel, player: PlayerModel, pk: PacketModel, p: V3): V3 | null {
+    const spawns = this.geometry?.(room.mapId)?.spawns;
+    const track = player.track;
+    if (!spawns?.length) { track.spawnPending = false; return null; }
+    let best: V3 = spawns[0], bd = Infinity;
+    for (const s of spawns) {
+      const h = Math.hypot(p[0] - s[0], p[2] - s[2]), v = Math.abs(p[1] - s[1]);
+      // on the point: the teleport the free window was for is done, the run budget holds from here
+      if (h <= SPAWN_REACH && v <= SPAWN_REACH_Y) { track.spawnPending = false; track.freeUntil = pk.receiveDate; return null; }
+      const d = Math.hypot(h, v);
+      if (d < bd) { bd = d; best = s; }
+    }
+    const ref = track.last ?? track.anchor;
+    if (ref && Math.hypot(p[0] - ref.p[0], p[2] - ref.p[2]) <= SPAWN_STEP && Math.abs(p[1] - ref.p[1]) <= SPAWN_REACH_Y) return null;
+    this.reject(room, pk, "spawn", `slot ${player.slot} respawned ${bd.toFixed(1)} m from any spawn point, put on the nearest`, true);
+    track.spawnPending = false;
+    track.freeUntil = pk.receiveDate; // and from it on, the run budget: a second forged packet gets no new window
+    return [best[0], best[1], best[2]];
   }
 
   // ---------------------------------------------------------------- anti-cheat
@@ -1291,7 +1641,8 @@ export class MatchCore {
 
   /**for one HitData: false = drop it. `propBreak`: the same record breaks a prop (its blast may ride these hits) */
   private screenHit(room: RoomModel, player: PlayerModel, pk: PacketModel, hit: HitDataInfo, propBreak: boolean): boolean {
-    if (this.noEffectObject(room, hit.hitIndex, hit.objectId)) return true; // a web prop break (battle.ts PROP_ID_BASE): cosmetic
+    if (this.noEffectObject(room, hit.hitIndex, hit.objectId)) return false;
+    if(this.serverCombat && pk.peer.startsWith("p"))return false;
     const w = this.loadoutWeapon(room, player, hit.weaponId, pk);
     if (w === null) return false;
     const st = this.statsOf(w);
@@ -1304,12 +1655,196 @@ export class MatchCore {
       if (!chaos && this.validateHitData(raw, hit, st, w, blast) === null) {
         return this.reject(room, pk, "damage", `hit ${raw} part ${hitPart(hit.hitIndex)} with ${hit.weaponId} on ${hit.objectId}`, true);
       }
+      if (!chaos && hitType(hit.hitIndex) === ObjectType.User) {
+        // (a') at the hit's distance the item does less than at point blank: more than that is cut to it (no strike: the
+        // client's range / title data may differ a little from ours)
+        const bound = this.falloffBound(hit, st, w, player);
+        if (raw > bound) {
+          this.reject(room, pk, "falloff", `hit ${raw} cut to ${bound} at ${dist(hit.start, hit.end).toFixed(1)} m with ${hit.weaponId}`, false);
+          hit.hitIndex = ((hit.hitIndex & 0x1fffff) | (bound << 21)) >>> 0;
+        }
+      }
     }
+    if (this.cfg.hitGeometry && hitType(hit.hitIndex) === ObjectType.User && !this.hitGeometryOk(room, player, pk, hit, w, st, propBreak)) return false;
+    if (this.cfg.hitGeometry && hitType(hit.hitIndex) === ObjectType.Object && !this.objectHitOk(room, player, pk, hit, w, st)) return false;
     return this.underFireRate(room, player, pk, w, st, hitType(hit.hitIndex) === ObjectType.Object ? `o${hit.objectId}` : `u${hit.objectId}`);
+  }
+
+  /**
+   * (d) where a server-applied hit happened, against what the server relayed:
+   *   - the shot starts at the shooter's eye (its own trail of the last SHOOTER_WINDOW_MS); a blast (explosive item, or a
+   *     record that breaks a prop) starts at the blast centre instead, anywhere
+   *   - the hit point is on the victim's body where it stood in the shooter's rewind window (its round trip + the client's
+   *     interpolation delay, lagComp.ts rewindWindow); a head hit high enough on it
+   *   - no wall between the two the client's bullet could not pass (map collision, mapGeometry.ts); a thrown blast is not
+   *     tested (the client's grenade reaches through walls: WeaponSystem 0x60e9c0 sphere query)
+   * A miss within GROSS_MISS of the tolerance is dropped (lag, animation); beyond it, and every wall, is a strike.
+   */
+  private hitGeometryOk(room: RoomModel, player: PlayerModel, pk: PacketModel, hit: HitDataInfo, w: number, st: ItemStat | undefined, propBreak: boolean): boolean {
+    const victim = room.getPlayer(hit.objectId);
+    if (!victim || victim === player) return true; // the User path drops / ignores it
+    const now = pk.receiveDate;
+    const cls = itemClassified(idStatics(w, 2));
+    const thrown = cls === 4;
+    const blast = thrown || propBreak;
+    const { start, end } = hit;
+    if (dist(start, end) < 1e-3) return this.reject(room, pk, "origin", `hit on slot ${victim.slot} carries no bullet origin`, true);
+    if (!blast) {
+      const own = player.track.trail(now - SHOOTER_WINDOW_MS, now);
+      if (own.length === 0) return this.reject(room, pk, "eye", `shot before any position of its own`, false);
+      const miss = missOnTrail(own, start, EYE);
+      if (miss > 0) return this.reject(room, pk, "eye", `shot starts ${miss.toFixed(1)} m off its own position`, miss > GROSS_MISS);
+    }
+    // a prop's own blast (the record breaks it) rides the breaker's weapon but is centred on the prop: not a grenade's
+    if (thrown && !propBreak && this.cfg.grenadeCheck && !this.blastOf(room, player, pk, w, start)) return false;
+    const win = rewindWindow(this.rttOf?.(pk.peer));
+    const trail = victim.track.trail(now - win, now);
+    if (trail.length === 0) return this.reject(room, pk, "victim", `slot ${victim.slot} had no position in the last ${win} ms`, false);
+    const head = webHitPart(hit.hitIndex) === CharaHitPart.HEAD && !blast;
+    const vmiss = missOnTrail(trail, end, head ? { ...BODY, low: BODY.headLow } : BODY);
+    if (vmiss > 0) {
+      return this.reject(room, pk, "victim", `${head ? "head " : ""}hit lands ${vmiss.toFixed(1)} m off slot ${victim.slot} (rewound ${win} ms)`, vmiss > GROSS_MISS);
+    }
+    if (!thrown) {
+      const geo = this.geometry?.(room.mapId);
+      const v = geo?.wallsBetween(start, end, st?.range ?? 200, cls === 3);
+      if (v?.blocked) return this.reject(room, pk, "wall", `hit on slot ${victim.slot} through ${v.why}`, true);
+    }
+    return true;
+  }
+
+  /**
+   * (d) [RECRIADO] a hit on a map object the match keeps (a Destroy / Defence objective): the shot starts at the shooter's eye,
+   * lands near the objective (props.json position, when the map has it) and no wall the bullet could not pass stands in the way
+   * up to OBJECTIVE_WALL_TRIM before the hit point (the line ends at the prop's centre, inside its own shape). The position and
+   * wall misses only drop the hit [INFERIDO: no Destroy map was at hand to measure the honest spread].
+   */
+  private objectHitOk(room: RoomModel, player: PlayerModel, pk: PacketModel, hit: HitDataInfo, w: number, st: ItemStat | undefined): boolean {
+    const now = pk.receiveDate;
+    const cls = itemClassified(idStatics(w, 2));
+    const { start, end } = hit;
+    if (dist(start, end) < 1e-3) return this.reject(room, pk, "origin", `hit on object ${hit.objectId} carries no bullet origin`, true);
+    if (cls === 4) return true; // a blast: its centre is anywhere (as on a player)
+    const own = player.track.trail(now - SHOOTER_WINDOW_MS, now);
+    if (own.length === 0) return this.reject(room, pk, "eye", `shot before any position of its own`, false);
+    const miss = missOnTrail(own, start, EYE);
+    if (miss > 0) return this.reject(room, pk, "eye", `shot on object ${hit.objectId} starts ${miss.toFixed(1)} m off its own position`, miss > GROSS_MISS);
+    const geo = this.geometry?.(room.mapId);
+    const at = geo?.objectives.get(hit.objectId);
+    if (at && dist(end, at) > OBJECTIVE_REACH) return this.reject(room, pk, "object", `hit lands ${dist(end, at).toFixed(1)} m from object ${hit.objectId}`, false);
+    const len = dist(start, end);
+    if (geo && len > OBJECTIVE_WALL_TRIM) {
+      const k = (len - OBJECTIVE_WALL_TRIM) / len;
+      const short: V3 = [start[0] + (end[0] - start[0]) * k, start[1] + (end[1] - start[1]) * k, start[2] + (end[2] - start[2]) * k];
+      const v = geo.wallsBetween(start, short, st?.range ?? 200, cls === 3);
+      if (v.blocked) return this.reject(room, pk, "wall", `hit on object ${hit.objectId} through ${v.why}`, false);
+    }
+    return true;
+  }
+
+  /**
+   * (h) [RECRIADO] who gets the kill when `victim` dies by its own hand (a fall, its own grenade, the world): the last enemy that
+   * damaged it, if that was within SUICIDE_CREDIT_MS and the enemy is still in the match; null = a plain suicide.
+   */
+  recentAttacker(room: RoomModel, victim: PlayerModel, now = this.now()): { killer: PlayerModel; weaponId: number } | null {
+    if (victim.lastHitBy < 0 || now - victim.lastHitAt > SUICIDE_CREDIT_MS) return null;
+    const killer = room.getPlayer(victim.lastHitBy);
+    if (!killer || killer === victim) return null; // dead since or not, it hit last; Game checks the slot is still in the battle
+    return { killer, weaponId: victim.lastHitWeapon };
+  }
+
+  /** (h) what a receiver that is not `slot` and not watching sees of its life: full while alive, 0 once dead */
+  private maskedLife(room: RoomModel, slot: number, life: number): number {
+    if (life <= 0) return 0;
+    return Math.max(1, Math.min(0xffff, room.getPlayer(slot)?.maxLife ?? 100));
+  }
+
+  /** (i) a SubHead.Grenade record of the sender: false = not relayed */
+  private grenadeRecord(room: RoomModel, pk: PacketModel, netIdx: number, state: number, owner: number, weaponId: number, p: V3): boolean {
+    if (owner !== pk.slot) return this.reject(room, pk, "grenade", `grenade record for slot ${owner}`, true);
+    const player = room.getPlayer(pk.slot);
+    if (!player) return false;
+    const now = pk.receiveDate, st = state & 0x7f;
+    const live = room.grenades.find((g) => g.owner === owner && g.netIdx === netIdx);
+    if (st === GRENADE_FLY && !live) {
+      const w = this.loadoutWeapon(room, player, weaponId, pk);
+      if (w === null) return false;
+      if (itemClassified(idStatics(w, 2)) !== 4) return this.reject(room, pk, "grenade", `throw of ${weaponId}, not a throwable`, true);
+      const max = Math.max(2, Math.ceil((this.statsOf(w)?.hits ?? 2) / 2)) + 1;
+      if (++player.throws > max) return this.reject(room, pk, "grenade", `throw ${player.throws} this life (most ${max})`, true);
+      room.grenades.push({ owner, netIdx, group: this.groupOf(w), at: now, throwPos: p, explodePos: null, blastAt: 0, blastPos: null });
+      if (room.grenades.length > GRENADES_KEPT) room.grenades.shift();
+      return true;
+    }
+    if (!live) return this.reject(room, pk, "grenade", `grenade ${netIdx} state ${st} that was never thrown`, false);
+    if (st === GRENADE_FLY) {
+      // the index came round again (seq % 16): a new throw
+      room.grenades.splice(room.grenades.indexOf(live), 1);
+      return this.grenadeRecord(room, pk, netIdx, state, owner, weaponId, p);
+    }
+    if (st === GRENADE_EXPLODE) {
+      if (dist(live.throwPos, p) > GRENADE_REACH) return this.reject(room, pk, "grenade", `grenade ${netIdx} goes off ${dist(live.throwPos, p).toFixed(0)} m from its throw`, false);
+      if (live.blastPos && dist(live.blastPos, p) > BLAST_MATCH) this.reject(room, pk, "blast", `grenade ${netIdx} goes off ${dist(live.blastPos, p).toFixed(1)} m from its blast hits`, false);
+      live.explodePos ??= p;
+    }
+    return true;
+  }
+  /** (i) the grenade of `player` this blast hit (centre `c`) belongs to; null = refused */
+  private blastOf(room: RoomModel, player: PlayerModel, pk: PacketModel, w: number, c: V3): RoomModel["grenades"][number] | null {
+    const now = pk.receiveDate, group = this.groupOf(w);
+    let near = Infinity;
+    for (let i = room.grenades.length - 1; i >= 0; i--) {
+      const g = room.grenades[i];
+      if (g.owner !== player.slot || g.group !== group) continue;
+      if (g.blastPos) {
+        // the same blast, a moment later (its other victims / head line, the next packet)
+        if (now - g.blastAt <= BLAST_WINDOW_MS && dist(g.blastPos, c) <= BLAST_MATCH) return g;
+        continue;
+      }
+      if (now - g.at > GRENADE_LIFE_MS) continue;
+      const d = g.explodePos ? dist(g.explodePos, c) : dist(g.throwPos, c);
+      if (d <= (g.explodePos ? BLAST_MATCH : GRENADE_REACH)) { g.blastAt = now; g.blastPos = c; return g; }
+      near = Math.min(near, d);
+    }
+    this.reject(room, pk, "blast", Number.isFinite(near) ? `blast ${near.toFixed(1)} m from its grenade` : `blast of ${w} with no grenade of it going off`, !Number.isFinite(near));
+    return null;
+  }
+
+  /** (g) the weapon a pick-up takes: the one with the pick-up's index if it lies near the slot, else the nearest of the same
+   *  kind; none untaken within PICKUP_REACH = refused (logged, no strike: two players reaching for one gun is honest) */
+  private takeDrop(room: RoomModel, player: PlayerModel, pk: PacketModel, d: DropInfo): boolean {
+    if(player.dead || !this.canAct(player.slot))return false;
+    const group = this.groupOf(d.weaponId), at = vec(player.position), idx = d.flags & 0x1f;
+    let best: RoomModel["drops"][number] | null = null, bd = Infinity;
+    for (const e of room.drops) {
+      if (e.taken || e.group !== group) continue;
+      const k = dist(e.pos, at) - (e.idx === idx ? 0.01 : 0); // the named one wins a tie
+      if (k < bd) { bd = k; best = e; }
+    }
+    if (!best || bd > (this.serverCombat?PB_DROP.pickupRadius:PICKUP_REACH)) {
+      return this.reject(room, pk, "pickup", best ? `pick-up of ${d.weaponId} ${bd.toFixed(1)} m from the nearest one` : `pick-up of ${d.weaponId}: none lies on the floor`, false);
+    }
+    if(this.serverCombat && best.born!==undefined && (this.now()-best.born>PB_DROP.life*1000 && PB_DROP.timedStageModes.includes(room.roomType>>2) || !best.ammo || best.ammo.ammo+best.ammo.reserve<=0))return false;
+    if(this.pickupAmmo){
+      if(!best.ammo||!this.pickupAmmo(player.slot,best.ammo))return false;
+      d.weaponId=best.ammo.weapon;d.ammoPrin=best.ammo.ammo;d.ammoDual=0;d.ammoTotal=best.ammo.reserve;
+    }
+    best.taken = true;
+    return true;
+  }
+  /** a DroppedWeapon sync: the weapon rolled / fell to `p` (its owner's client simulates it), within DROP_DRIFT of where it was dropped */
+  private dropMoved(room: RoomModel, owner: number, idx: number, p: V3): void {
+    for (let i = room.drops.length - 1; i >= 0; i--) {
+      const e = room.drops[i];
+      if (e.owner !== owner || e.idx !== idx || e.taken) continue;
+      if (dist(e.origin, p) <= DROP_DRIFT) e.pos = p;
+      return;
+    }
   }
 
   /**for one GrenadeHit (the web client never sends one): the damage to apply, null = drop it */
   private screenGrenadeHit(room: RoomModel, player: PlayerModel, pk: PacketModel, hit: GrenadeHitInfo): number | null {
+    if(this.serverCombat && pk.peer.startsWith("p"))return null;
     const w = this.loadoutWeapon(room, player, hit.weaponId, pk);
     if (w === null) return null;
     const v = this.validateGrenadeHit(hitDamageNormal(hit.hitInfo), hit, w);
@@ -1324,9 +1859,11 @@ export class MatchCore {
    * not on a map object, which takes the damage as is); a record that breaks a prop may carry its blast (`blast`). */
   private validateHitData(raw: number, hit: HitDataInfo, st: ItemStat, w: number, blast: number): number | null {
     const cls = itemClassified(idStatics(w, 2));
-    const num1 = dist(vec(hit.startBullet), vec(hit.endBullet));
-    if (cls === 3 || num1 <= st.range) {
-      if (cls === 3 && num1 > st.range) return null;
+    const num1 = dist(hit.start, hit.end);
+    // [RECRIADO] slack: the web hit is measured eye (or blast centre) -> hit point (Server.Match compared the exact Range)
+    const range = cls === 3 ? st.range + MELEE_RANGE_SLACK : st.range * (1 + RANGE_SLACK_RATE) + RANGE_SLACK;
+    if (cls === 3 || num1 <= range) {
+      if (cls === 3 && num1 > range) return null;
       if (hitType(hit.hitIndex) === ObjectType.User) {
         // server-applied: the damage already carries the zone rate (head 1.5 / torso 1 / limb 0.8) and at most the +10 % coupon;
         // +1 for the client's rounding (pbCalcDamage: trunc(x + 0.5))
@@ -1341,6 +1878,26 @@ export class MatchCore {
       return raw;
     }
     return null;
+  }
+
+  /**
+   * [RECRIADO] the most a server-applied hit of `w` can honestly do at its distance (eye -> hit point, checked by (d)):
+   * WeaponSystem pbHitDamage = pbCalcDamage(base x zone rate, distanceRate) with the shooter's titles (DPD_Rate percent on the
+   * slope, Fire_Range on the range), the best base the item has, the +10 % coupon and the client's rounding (+1).
+   */
+  private falloffBound(hit: HitDataInfo, st: ItemStat, w: number, player: PlayerModel): number {
+    const part = webHitPart(hit.hitIndex);
+    const rate = part === CharaHitPart.HEAD ? ZONE_MULTIPLIER.head : part === 2 ? ZONE_MULTIPLIER.limb : ZONE_MULTIPLIER.torso;
+    const base = (st.damageMax ?? st.damage) * rate * (1 + DAMAGE_UP_MAX);
+    const fx = player.titleFx;
+    const cls = itemClassified(idStatics(w, 2));
+    let dr = 1;
+    if (fx && st.dpdRate && cls !== 3 && cls !== 4 && st.range > 0) {
+      const range = st.range + Math.max(0, fx.range);
+      const k = Math.min(Math.max(0, dist(hit.start, hit.end) - FALLOFF_DIST_SLACK) / range, 1);
+      dr = 1 - k * Math.min(1, Math.max(0, st.dpdRate * (1 + 0.01 * fx.dpd)));
+    }
+    return Math.trunc(Math.max(1, base * dr + 0.5)) + 1;
   }
 
   /** AllUtils.ValidateGrenadeHit, for the resolved item `w` */
@@ -1360,10 +1917,11 @@ export class MatchCore {
   }
 
   private groupOf(id: number): number { return this.data.weaponGroup?.[id] ?? id; }
-  /** itemStats of an item, or of its name group's first id (a legacy WEAPON_IDS id, battle.ts) */
+  /** itemStats of an item, or of its name group's first id (a legacy WEAPON_IDS id, battle.ts); a variant (skin) has
+   * its base gun's stats (src/lobby/equipment/variants.ts) */
   private statsOf(id: number): ItemStat | undefined {
-    const s = this.data.itemStats;
-    return s?.[id] ?? s?.[this.groupOf(id)];
+    const s = this.data.itemStats, g = this.groupOf(id);
+    return s?.[weaponBase(id)] ?? s?.[weaponBase(g)] ?? s?.[id] ?? s?.[g];
   }
   private addToLoadout(lo: Set<number>, id: number): void {
     if (id <= 0) return;
@@ -1418,7 +1976,7 @@ export class MatchCore {
       const line = `[anti-cheat] slot ${pk.slot}: ${detail}${w?.n ? ` (+${w.n} more since the last line)` : ""}`;
       if (this.out.warn) this.out.warn(line); else this.log(line);
     } else w.n++;
-    if (!hard || this.cfg.strikeLimit <= 0 || this.hostPeer?.(pk.peer) || room.kicked.has(pk.slot)) return false;
+    if (!hard || this.cfg.strikeLimit <= 0 || room.kicked.has(pk.slot)) return false;
     const sk = `${room.uniqueRoomId}:${pk.slot}`;
     const list = (this.strikes.get(sk) ?? []).filter((t) => now - t < STRIKE_WINDOW_MS);
     list.push(now);
@@ -1557,8 +2115,8 @@ export class MatchCore {
     const player = room.getActive(s.slot);
     const accountId = s.accountId ?? player?.playerIdByUser;
     if (!player || player.playerIdByUser !== accountId) {
-      // Server.Match drops it (the slot registers before its first RESPAWN there). Over P2P the respawn comes from the
-      // leader's TCP session and may beat the slot's WebRTC link: keep the last one and apply it on register.
+      // Server.Match drops it (the slot registers before its first RESPAWN there). A respawn from Game may beat
+      // the player's match link: keep the last one and apply it on register.
       if (!player) this.pendingRespawn.set(`${room.uniqueRoomId}:${room.roomSeed}:${s.slot}`, s);
       return;
     }
@@ -1566,6 +2124,10 @@ export class MatchCore {
     player.respawnByServer = s.respawnCount;
     player.integrity = false;
     player.dead = false;
+    player.combatEffects=s.combatEffects??{};player.helmetDefense=s.combatHelmet??0;player.protectedUntil=this.now()+4000+(s.combatEffects?.invincibleExtra??0)*1000;
+    // (e): the respawn teleports the slot; its old trail is not where it is now
+    player.track.reset(this.now());
+    player.wallHolds = 0;
     if (s.round > room.serverRound) room.serverRound = s.round;
     const full = s.type === 0 || s.type === 2;
     if (full) {
@@ -1578,6 +2140,9 @@ export class MatchCore {
       player.defuseDuration = this.cfg.defuseDuration;
       player.equip = { wpnPrimary: w.primary, wpnSecondary: w.secondary, wpnMelee: w.melee, wpnExplosive: w.explosive, wpnSpecial: w.special, accessory: s.accessory ?? 0 };
       player.loadout = this.loadoutOf(player.equip);
+      player.titleFx = s.titleFx ?? null;
+      player.throws = 0;
+      player.lastHitBy = -1;
       if (s.c4SpeedKit) {
         // Cross exe 0x5845d0 / 0x584600: the kit takes 2 s off both (plant 5 -> 3, defuse 7 -> 5; C# server: -50 % / -25 %)
         player.plantDuration -= 2;
@@ -1591,7 +2156,7 @@ export class MatchCore {
       if (charaId === -1) player.immortal = true;
       else {
         player.immortal = false;
-        player.maxLife = 100;
+        player.maxLife = Math.round((this.data.charaHp?.[s.charaId??0]??100)*(1+(s.combatEffects?.hpUp??0)));
         player.resetLife();
       }
     }
@@ -1645,95 +2210,7 @@ export class MatchCore {
     if (!room) return;
     room.serverRound = round;
     room.isTeamSwap = teamSwap;
-  }
-
-  // ---------------------------------------------------------------- host handoff
-
-  /** Everything the match needs to go on in another tab: every field of RoomModel / PlayerModel / ObjectInfo that the
-   * code above reads or writes, the assists, and the RESPAWN syncs parked for a slot that had not registered. JSON /
-   * structured-clone safe. Clocks (`ms`) are the old host's `now()`; restore() moves them onto its own. Not part of it:
-   * `stats`, the map models (rebuilt from the static data), the peers (a guest re-registers on the new host). */
-  snapshot(): MatchSnapshot {
-    const clone = <T>(v: T): T => JSON.parse(JSON.stringify(v)) as T;
-    return {
-      v: SNAPSHOT_VERSION,
-      now: this.now(),
-      rooms: this.rooms.map((r): RoomSnapshot => ({
-        uniqueRoomId: r.uniqueRoomId, roomSeed: r.roomSeed, lastStartTick: r.lastStartTick, objsSyncRound: r.objsSyncRound,
-        serverRound: r.serverRound, sourceToMap: r.sourceToMap, serverId: r.serverId, roomId: r.roomId, channelId: r.channelId,
-        lastRound: r.lastRound, bar1: r.bar1, bar2: r.bar2, default1: r.default1, default2: r.default2, slotDamage: [...r.slotDamage], dropCounter: r.dropCounter,
-        botMode: r.botMode, hasC4: r.hasC4, isTeamSwap: r.isTeamSwap, mapId: r.mapId, rule: r.rule, roomType: r.roomType,
-        bombPosition: { ...r.bombPosition }, startTime: r.startTime, lastObjsSync: r.lastObjsSync, lastPlayersSync: r.lastPlayersSync,
-        players: r.players.map((p): PlayerSnapshot => ({
-          slot: p.slot, team: p.team, life: p.life, maxLife: p.maxLife, playerIdByUser: p.playerIdByUser, playerIdByServer: p.playerIdByServer,
-          respawnByUser: p.respawnByUser, respawnByServer: p.respawnByServer, ping: p.ping, latency: p.latency, weaponId: p.weaponId,
-          accessory: p.accessory, extensions: p.extensions, plantDuration: p.plantDuration, defuseDuration: p.defuseDuration, c4Time: p.c4Time,
-          position: { ...p.position }, startTime: p.startTime, lastPing: p.lastPing, lastDie: p.lastDie, c4First: p.c4First,
-          equip: p.equip ? { ...p.equip } : null, weaponClass: p.weaponClass, dead: p.dead, neverRespawn: p.neverRespawn,
-          integrity: p.integrity, immortal: p.immortal, connected: p.client !== null || p.restoreKeep,
-          loadout: p.loadout ? [...p.loadout] : null,
-        })),
-        dropped: [...r.dropped],
-        kicked: [...r.kicked],
-        // only objects the match touched: a map object (model) or anything off the ObjectInfo defaults
-        objects: r.objects.filter((o) => o.model !== null || o.life !== 100 || o.destroyState !== 0 || o.animation !== null || o.useDate !== 0).map((o): ObjectSnapshot => ({
-          id: o.id, life: o.life, destroyState: o.destroyState, animation: o.animation ? { ...o.animation } : null, useDate: o.useDate, model: o.model !== null,
-        })),
-      })),
-      assists: clone(this.assists),
-      pendingRespawn: [...this.pendingRespawn.entries()].map(([k, s]) => [k, clone(s)] as [string, RespawnSyncIn]),
-    };
-  }
-
-  /** Rebuilds the match from snapshot() on a fresh core (before any peer opens). Returns what the host tab needs to line
-   * its bridge up: the restored room's StartTick (on this clock; src/host/bridge.ts must not hand the core a later one,
-   * resyncTick would reset the room) and the slots that were connected (their guests will register again and are NOT
-   * re-armed from RESPAWN_ACKs: that would give them full life). Throws on another snapshot version. */
-  restore(s: MatchSnapshot): { startTick: number; slots: number[] } {
-    if (s.v !== SNAPSHOT_VERSION) throw new Error(`match snapshot version ${s.v} (this build reads ${SNAPSHOT_VERSION})`);
-    if (this.rooms.length > 0) throw new Error("restore needs a fresh core");
-    const delta = this.now() - s.now; // the old host's ages kept on this clock (clocks of two machines are not comparable)
-    const at = (t: number) => (t === 0 ? 0 : t + delta);
-    let startTick = 0;
-    const slots: number[] = [];
-    for (const rs of s.rooms) {
-      const room = new RoomModel(rs.uniqueRoomId, rs.roomSeed);
-      room.lastStartTick = at(rs.lastStartTick); room.objsSyncRound = rs.objsSyncRound; room.serverRound = rs.serverRound;
-      room.sourceToMap = rs.sourceToMap; room.serverId = rs.serverId; room.roomId = rs.roomId; room.channelId = rs.channelId;
-      room.lastRound = rs.lastRound; room.bar1 = rs.bar1; room.bar2 = rs.bar2; room.default1 = rs.default1; room.default2 = rs.default2; room.slotDamage = [...rs.slotDamage];
-      room.dropCounter = rs.dropCounter; room.botMode = rs.botMode; room.hasC4 = rs.hasC4; room.isTeamSwap = rs.isTeamSwap;
-      room.mapId = rs.mapId; room.rule = rs.rule; room.roomType = rs.roomType; room.bombPosition = { ...rs.bombPosition };
-      room.startTime = at(rs.startTime); room.lastObjsSync = at(rs.lastObjsSync); room.lastPlayersSync = at(rs.lastPlayersSync);
-      room.dropped = new Set(rs.dropped ?? []); room.kicked = new Set(rs.kicked ?? []);
-      for (const ps of rs.players) {
-        const p = room.players[ps.slot];
-        if (!p) continue;
-        p.team = ps.team; p.life = ps.life; p.maxLife = ps.maxLife; p.playerIdByUser = ps.playerIdByUser; p.playerIdByServer = ps.playerIdByServer;
-        p.respawnByUser = ps.respawnByUser; p.respawnByServer = ps.respawnByServer; p.ping = ps.ping; p.latency = ps.latency;
-        p.weaponId = ps.weaponId; p.accessory = ps.accessory; p.extensions = ps.extensions; p.plantDuration = ps.plantDuration;
-        p.defuseDuration = ps.defuseDuration; p.c4Time = ps.c4Time; p.position = { ...ps.position }; p.startTime = at(ps.startTime);
-        p.lastPing = at(ps.lastPing); p.lastDie = at(ps.lastDie); p.c4First = at(ps.c4First); p.equip = ps.equip ? { ...ps.equip } : null;
-        p.weaponClass = ps.weaponClass; p.dead = ps.dead; p.neverRespawn = ps.neverRespawn; p.integrity = ps.integrity; p.immortal = ps.immortal;
-        p.loadout = ps.loadout !== undefined ? (ps.loadout ? new Set(ps.loadout) : null) : p.equip ? this.loadoutOf(p.equip) : null;
-        p.restoreKeep = ps.connected; // client stays null until that slot registers on this host
-        if (ps.connected) slots.push(ps.slot);
-      }
-      // the models: RoundResetRoomF1 ties room.objects[om.id] to MapStructure's om (S1 reuses them)
-      room.map = rs.sourceToMap !== -1 ? this.getMap(rs.mapId) : null;
-      for (const os of rs.objects) {
-        const oi = room.objects[os.id];
-        if (!oi) continue;
-        oi.life = os.life; oi.destroyState = os.destroyState; oi.animation = os.animation ? { ...os.animation } : null; oi.useDate = at(os.useDate);
-        if (os.model) oi.model = room.map?.objects.find((m) => m.id === os.id) ?? null;
-      }
-      this.rooms.push(room);
-      startTick = Math.max(startTick, room.lastStartTick);
-    }
-    this.assists.length = 0;
-    this.assists.push(...s.assists.map((a) => ({ ...a })));
-    this.pendingRespawn.clear();
-    for (const [k, r] of s.pendingRespawn) this.pendingRespawn.set(k, { ...r, startTick: at(r.startTick) });
-    return { startTick, slots };
+    for (const p of room.players) p.track.reset(this.now());
   }
 
   private resyncTick(room: RoomModel, startTick: number, seed: number): void {
@@ -1752,6 +2229,8 @@ export class MatchCore {
     room.map = null;
     room.lastRound = 0;
     room.dropCounter = 0;
+    room.drops = [];
+    room.grenades = [];
     room.botMode = false;
     room.hasC4 = false;
     room.isTeamSwap = false;
@@ -1770,6 +2249,8 @@ export class MatchCore {
     room.hasC4 = false;
     room.bombPosition = { ...HALF0 };
     room.dropCounter = 0;
+    room.drops = [];
+    room.grenades = [];
     room.objsSyncRound = 0;
     room.sourceToMap = room.mapId;
     if (!room.botMode) {
@@ -1802,6 +2283,8 @@ export class MatchCore {
     room.slotDamage.fill(0); // RoundRestart: SlotModel.DamageBar1/2 = 0
     room.hasC4 = false;
     room.dropCounter = 0;
+    room.drops = [];
+    room.grenades = [];
     room.bombPosition = { ...HALF0 };
     if (!room.botMode) {
       for (const p of room.players) p.life = p.maxLife;
@@ -1877,7 +2360,10 @@ export class MatchCore {
 }
 
 interface HitDataInfo {
-  startBullet: Half3; endBullet: Half3; bulletPos: Half3; boomInfo: number; objectId: number; hitIndex: number;
+  startBullet: Half3; endBullet: Half3;
+  /** startBullet / endBullet as sent (floats): the web client's shot origin (eye or blast centre) and hit point */
+  start: V3; end: V3;
+  bulletPos: Half3; boomInfo: number; objectId: number; hitIndex: number;
   weaponId: number; accessory: number; extensions: number; hitEnum: number; boomPlayers: number[] | null; weaponClass: number;
 }
 interface GrenadeHitInfo {
@@ -1900,8 +2386,12 @@ function swappedTeam(p: PlayerModel, room: RoomModel): number {
   return room.isTeamSwap ? (p.team === Team.FR ? Team.CT : Team.FR) : p.team;
 }
 
+/** (h) a life value in a relayed datagram: `at` = byte offset of its H, written masked (alive / dead only); the slot itself
+ *  and a receiver that watches (dead, spectating) get `real` patched in (MatchCore.relayFor) */
+interface HpPatch { at: number; slot: number; real: number }
+
 /** PROTOCOL_EVENTS_ACTION.GET_CODE */
-function eventsActionCode(objs: ObjectHitInfo[]): Uint8Array {
+function eventsActionCode(objs: ObjectHitInfo[], hp?: HpPatch[], masked?: (slot: number, life: number) => number): Uint8Array {
   const w = new PacketWriter(objs.length * 16);
   for (const o of objs) {
     if (o.type !== 1) {
@@ -1909,7 +2399,9 @@ function eventsActionCode(objs: ObjectHitInfo[]): Uint8Array {
         let len = 11;
         let ev = Ev.HpSync as number;
         if (o.objLife === 0) { len += 13; ev |= Ev.GetWeaponForHost; }
-        w.writeH(len).writeH(o.objId).writeC(0).writeD(ev).writeH(o.objLife);
+        w.writeH(len).writeH(o.objId).writeC(0).writeD(ev);
+        if (hp && masked) hp.push({ at: w.length, slot: o.objId, real: o.objLife });
+        w.writeH(hp && masked ? masked(o.objId, o.objLife) : o.objLife);
         if (has(ev, Ev.GetWeaponForHost)) {
           w.writeC(o.deathType).writeC(o.killerSlot);
           writeHV(w, o.position);

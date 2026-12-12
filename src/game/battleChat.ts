@@ -37,6 +37,7 @@ import {
 import { lockPointer } from "../lockPointer.ts";
 import type { Input } from "./input.ts";
 import { CHAT_KEYS } from "./keymap.ts";
+import { viewH, viewW } from "../ui/viewport.ts";
 
 /** window size in design px (exe 0x8c26e0 table) */
 const WIN_W = 403, WIN_H = 157;
@@ -133,7 +134,7 @@ export class BattleChat {
     this.stage.el.style.cssText = "background:transparent;pointer-events:none;z-index:31;";
     // same scale / left anchor as the HUD box (battleChatModel.chatLayout), not the centred letterbox fit
     this.stage.fit = () => {
-      const l = chatLayout(this.stage.el.clientWidth || window.innerWidth, this.stage.el.clientHeight || window.innerHeight);
+      const l = chatLayout(this.stage.el.clientWidth || viewW(), this.stage.el.clientHeight || viewH());
       this.stage.scale = l.scale;
       this.stage.design.style.transformOrigin = "0 0";
       this.stage.design.style.transform = `translate(${l.x}px,${l.y}px) scale(${l.scale})`;

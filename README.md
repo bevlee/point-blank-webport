@@ -220,6 +220,13 @@ npm run test:match             # server match integration and core tests
 
 The smoke scripts in `scripts/dev/` and `src/**/dev/` import client code. Some of them need the generated assets.
 
+### Keeping local checks small
+
+- During edits, run the affected suite first. For example, use `npm run test:movement` for movement logic. When several agents share a checkout, have one run the final build after the edits land. Concurrent builds write to the same `dist/`.
+- Both `npm run build` and `npm run build:prod` already check client types. A separate client typecheck immediately before either build repeats work. Keep the server typecheck for server changes.
+- For a production bundle check, use `npm run build:prod`. It leaves the bulk of `public/assets/` out of `dist/`. Use `npm run build` when testing a self-contained local preview with generated assets.
+- Before a full export, inspect the cache decisions with `npm run pbx -- export all --client cross --dry-run`. Substitute your client key. On a busy machine, try `PB_JOBS=2 npm run pbx -- export all --client cross --jobs 1` in a POSIX shell. This runs one pipeline step at a time and requests two workers from tools that honor `PB_JOBS`. Lower concurrency can increase elapsed time.
+
 ## Repository layout
 
 | Path | What it is |

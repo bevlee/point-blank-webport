@@ -39,7 +39,7 @@ npm run test:net                     # client protocol tests
 npm run test:match                     # server match integration and core tests
 ```
 
-Smoke scripts in `scripts/dev/` and `src/**/dev/` import client code. Some need the generated assets. `npm run build` runs the typecheck first.
+Smoke scripts in `scripts/dev/` and `src/**/dev/` import client code. Some need the generated assets. Both builds check client types. Coordinate one final build across agents sharing a checkout. See [Keeping local checks small](README.md#keeping-local-checks-small) for build selection and export worker limits.
 
 ## Assets come from pb-extract-tools
 

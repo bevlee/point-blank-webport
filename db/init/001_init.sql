@@ -3390,6 +3390,13 @@ CREATE INDEX idx_launcher_access_hwid ON public.launcher_access USING btree (hwi
 
 
 --
+-- Name: idx_player_items_owner_object; Type: INDEX; Schema: public; Owner: -
+--
+
+CREATE INDEX idx_player_items_owner_object ON public.player_items USING btree (owner_id, object_id);
+
+
+--
 -- Name: idx_system_item_statistics_item; Type: INDEX; Schema: public; Owner: -
 --
 

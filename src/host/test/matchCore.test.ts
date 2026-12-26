@@ -294,3 +294,40 @@ test('late reliable hits retain events without rolling the actor position backwa
   const action=decodeActions(decoded.actions).find(a=>a.slot===3);assert.ok(action);
   assert.equal(action.posRot,undefined);assert.equal(action.hits?.[0].damage,33);
 });
+
+test("virtual peers still deal and take damage without receiving PvP packets", () => {
+  const now = 1_000_000;
+  const sent: string[] = [];
+  const receivers = new Set<number>();
+  let encoded = 0;
+  const packets: Uint8Array[] = [];
+  const core = new MatchCore({
+    receivesPvp: peer => !peer.startsWith("bot:"),
+    send: (peer, data) => { sent.push(peer); if (data[0] === 4) packets.push(data); },
+  }, {
+    now: () => now, config: SERVER_MATCH,
+    visible: (rx) => { receivers.add(rx); return true; },
+    cipherBytes: () => { encoded++; return new Uint8Array(7); },
+  });
+  for (const [peer, slot, accountId] of [["bot:3", 3, 42], ["bot:2", 2, 7], ["p1", 1, 8]] as const) {
+    core.receive(peer, buildHandshake(65, slot, accountId, KEY));
+    core.respawnSync({ ...KEY, startTick: now - 5000, type: 0, round: 1, slot, respawnCount: 1, accountId, charaId: 602002 });
+  }
+  assert.deepEqual(sent, ["bot:3", "bot:2", "p1"]);
+  sent.length = 0;
+  encoded = 0;
+  const tx = core.stats.tx;
+  core.receive("bot:3", bytes(v.c2sDatagram));
+  assert.deepEqual(sent, ["p1"]);
+  assert.deepEqual([...receivers], [1]);
+  const actions = decodeActions(decodeServerGameData(packets[0])!.actions);
+  assert.equal(actions.find(a => a.slot === 3)?.hits?.[0].damage, 33);
+  assert.equal(core.rooms[0].players[2].life, 67);
+
+  core.peerClosed("p1");
+  core.receive("bot:3", bytes(v.c2sDatagram));
+  assert.equal(core.rooms[0].players[2].life, 34);
+  assert.equal(encoded, 1);
+  assert.equal(core.stats.tx - tx, 1);
+  assert.equal(core.stats.relayed, 1);
+});

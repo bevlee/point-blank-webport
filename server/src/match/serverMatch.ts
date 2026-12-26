@@ -104,6 +104,7 @@ class HostedMatch {
       ? new MoveShadow(preloadMapGeometry((seed >>> 20) & 0xfff, (l) => log(`match ${key}: ${l}`)), (l) => log(`match ${key}: ${l}`))
       : null;
     this.core = new MatchCore({
+      receivesPvp: peer => !peer.startsWith("bot:"),
       send: (peer, d, reliable) => {
         const p = this.peers.get(Number(peer.slice(1)));
         p?.connection.send(d, reliable);

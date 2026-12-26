@@ -583,6 +583,8 @@ export interface RespawnSyncIn {
 }
 
 export interface CoreOut {
+  /** Skip recipient-specific PvP encoding for virtual peers that consume room state directly. */
+  receivesPvp?(peer: string): boolean;
   /** a datagram for a peer; reliable = carries events a loss would drop for good (hits, deaths, drops, radio, ...) */
   send(peer: string, data: Uint8Array, reliable: boolean): void;
   game?(m: GameSyncOut): void;
@@ -908,6 +910,7 @@ export class MatchCore {
     for (const player2 of room.players) {
       const flag2 = player2.slot !== p.slot;
       if (player2.client !== null && player1.accountIdIsValid() && ((ded === 255 && flag2) || (room.botMode && flag2) || flag1)) {
+        if (this.out.receivesPvp?.(player2.client) === false) continue;
         this.stats.relayed++;
         this.send(player2.client, codeFor(player2), res.reliable);
       }

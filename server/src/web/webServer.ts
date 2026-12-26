@@ -29,6 +29,8 @@ const live = { tcp: 0 };
 // accounts.password stays a throwaway value since the game server only authenticates by token.
 export async function ensureAccountSchema(): Promise<void> {
   await ensureGuestSchema();
+  await pool.query(`CREATE INDEX IF NOT EXISTS idx_player_items_owner_object
+    ON player_items (owner_id, object_id)`);
   await pool.query(`CREATE TABLE IF NOT EXISTS player_loadouts (
     owner_id bigint PRIMARY KEY REFERENCES accounts(player_id) ON DELETE CASCADE,
     data jsonb NOT NULL

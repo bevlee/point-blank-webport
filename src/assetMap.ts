@@ -21,7 +21,7 @@ const TREE = /^assets\//;
 export function assetResolver(base: string, map: AssetMap, page: string): ((url: string) => string) & { has: (url: string) => boolean } {
   const root = base.replace(/\/+$/, "");
   const origin = new URL(page).origin;
-  let folded: Map<string, string> | null = null;
+  let folded: Map<string, { dirs: string[]; files?: Map<string, string> }> | undefined;
   const published = (dir: string, name: string, v: string): string => {
     if (v.includes(".")) return `${dir}/${v}`;
     const e = name.lastIndexOf(".");
@@ -30,13 +30,32 @@ export function assetResolver(base: string, map: AssetMap, page: string): ((url:
   const lookup = (p: string): string | null => {
     const i = p.lastIndexOf("/");
     const dir = p.slice(0, i), name = p.slice(i + 1);
-    const v = map.dirs[dir]?.[name];
+    const names = map.dirs[dir];
+    const v = names && Object.prototype.hasOwnProperty.call(names, name) && names[name];
     if (v) return published(dir, name, v);
+
+    // Index only manifest directories. Unknown probes never add cache entries.
     if (!folded) {
       folded = new Map();
-      for (const [d, names] of Object.entries(map.dirs)) for (const [n, h] of Object.entries(names)) folded.set(`${d}/${n}`.toLowerCase(), published(d, n, h));
+      for (const d of Object.keys(map.dirs)) {
+        const key = d.toLowerCase();
+        const group = folded.get(key);
+        if (group) group.dirs.push(d);
+        else folded.set(key, { dirs: [d] });
+      }
     }
-    return folded.get(p.toLowerCase()) ?? null;
+    const group = folded.get(dir.toLowerCase());
+    if (!group) return null;
+    if (!group.files) {
+      // Preserve manifest order across case variants so the last folded match wins.
+      group.files = new Map();
+      for (const d of group.dirs) {
+        for (const [n, h] of Object.entries(map.dirs[d])) {
+          group.files.set(n.toLowerCase(), published(d, n, h));
+        }
+      }
+    }
+    return group.files.get(name.toLowerCase()) ?? null;
   };
   const resolve = (url: string): string => {
     if (!url || url.startsWith("data:") || url.startsWith("blob:")) return url;

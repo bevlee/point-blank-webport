@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { assetResolver, type AssetMap } from "../assetMap.ts";
+import { directAssetResolver, assetResolver, type AssetMap } from "../assetMap.ts";
 
 const resolver = (dirs: AssetMap["dirs"]) =>
   assetResolver("https://cdn.test/", { v: 1, dirs }, "https://game.test/");
@@ -33,4 +33,13 @@ test("only a fallback in a listed directory enumerates its files, once", () => {
   assert.equal(resolve.has("/assets/map/constructor"), false);
   assert.equal(resolve("/assets/MAP/a.png"), "https://cdn.test/assets/map/A.12345678.png");
   assert.equal(scans, 1);
+});
+
+test("direct CDN preserves URL components and leaves non-game requests alone", () => {
+  const resolve = directAssetResolver("https://cdn.test/", "https://game.test/");
+  assert.equal(resolve("/assets/a b.dds?v=4#x"), "https://cdn.test/assets/a%20b.dds?v=4#x");
+  assert.equal(resolve("https://game.test/assets/maps/index.json"), "https://cdn.test/assets/maps/index.json");
+  assert.equal(resolve.has("/assets/optional.wav"), true);
+  for (const url of ["/api/session", "/bundle/main.js", "/assets/../health", "https://other.test/assets/x", "blob:https://game.test/abc", "data:,test"])
+    assert.equal(resolve(url), url);
 });

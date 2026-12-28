@@ -13,6 +13,7 @@ COPY server/src ./server/src
 COPY admin ./admin
 COPY public ./public
 FROM dependencies AS frontend-build
+ARG VITE_ASSET_CDN="https://assets.bevsoft.com"
 ARG VITE_MATCH_WEBTRANSPORT_URL=""
 RUN VITE_MATCH_WEBTRANSPORT_URL="$VITE_MATCH_WEBTRANSPORT_URL" npm run build:prod
 

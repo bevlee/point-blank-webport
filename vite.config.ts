@@ -2,7 +2,7 @@ import { defineConfig, type Plugin, type PreviewServer, type ViteDevServer } fro
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join, relative } from "node:path";
-import { assetResolver, cssUrls, type AssetMap } from "./src/assetMap.ts";
+import { directAssetResolver, assetResolver, cssUrls, type AssetMap } from "./src/assetMap.ts";
 
 // PB_VITE_HMR=0 kills the dev-reload path completely: hmr:false stops the client from connecting to the HMR
 // websocket, watch:null stops chokidar from invalidating the module graph. Set by scripts/dev-all.mjs --no-watch,
@@ -42,6 +42,15 @@ function publicWithoutAssets(): Plugin {
  *  code builds at run time goes through the runtime hooks (src/assetBoot.ts). */
 function hashedAssets(): Plugin {
   const base = process.env.VITE_ASSET_BASE, file = process.env.PB_ASSET_MAP_FILE;
+  if (!base && process.env.VITE_ASSET_CDN) {
+    const resolve = directAssetResolver(process.env.VITE_ASSET_CDN, "http://page.invalid/");
+    return {
+      name: "pb-direct-assets",
+      apply: "build",
+      transformIndexHtml: html => cssUrls(html, resolve)
+        .replace(/\b(src|href)="(\/assets\/[^"]+)"/g, (_, attr, url) => `${attr}="${resolve(url)}"`),
+    };
+  }
   if (!base) return { name: "pb-hashed-assets" };
   const resolve = file ? assetResolver(base, JSON.parse(readFileSync(file, "utf8")) as AssetMap, "http://page.invalid/") : (u: string) => u;
   const local = (u: string) => (u.startsWith("/") ? resolve(u) : u);

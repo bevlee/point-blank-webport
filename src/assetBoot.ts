@@ -1,6 +1,4 @@
-// First import of the entry point (boot.ts). With VITE_ASSET_BASE (a production build whose /assets/ tree lives on
-// Cloudflare R2,: load the asset map and hook every URL sink before any other module
-// asks for a file, so no call site has to know (port of the reference port
+// First import of boot.ts. Use original CDN paths or a content-hashed manifest.
 //  - fetch() / XMLHttpRequest: JSON, glb, wav for WebAudio, three's FileLoader / ImageBitmapLoader (GLTFLoader,
 //    AudioLoader). GLTFLoader resolves a glb's external files against the logical URL, so they get remapped too;
 //  - <img>.src: three's ImageLoader / TextureLoader, new Image(), DOM icons. No crossOrigin is added: three's loaders
@@ -9,9 +7,7 @@
 //  - src= / href= / url() in markup (innerHTML, outerHTML, insertAdjacentHTML);
 //  - url(...) in CSS text: el.style.<prop> = / el.style.cssText = (through a Proxy of the declaration),
 //    style.setProperty, el.style = '...', and <style>.textContent (the lobby's @font-face).
-// index.html is rewritten at build time instead (vite.config.ts hashedAssets). Without VITE_ASSET_BASE (dev, the
-// Node tests never load this file): nothing is installed.
-import { assetUrl, cssUrls, installFetchHooks, loadAssetMap } from "./assetMap.ts";
+import { configureDirectAssets, assetUrl, cssUrls, installFetchHooks, loadAssetMap } from "./assetMap.ts";
 
 const assetCss = (css: string): string => cssUrls(css, assetUrl);
 
@@ -83,7 +79,12 @@ function installDomHooks(): void {
 }
 
 const base = import.meta.env.VITE_ASSET_BASE;
-if (base) {
+const cdn = import.meta.env.VITE_ASSET_CDN;
+if (cdn && !base) {
+  configureDirectAssets(cdn);
+  installFetchHooks();
+  installDomHooks();
+} else if (base) {
   const ready = loadAssetMap(base, import.meta.env.VITE_ASSET_MAP ?? "", fetch.bind(globalThis));
   installFetchHooks(ready);
   installDomHooks();

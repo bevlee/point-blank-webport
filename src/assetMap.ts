@@ -90,6 +90,26 @@ export const cssUrls = (css: string, resolve: (url: string) => string): string =
   })
   : css);
 
+/** CloudFront mirrors the origin paths. No asset manifest or negative lookups. */
+export function directAssetResolver(base: string, page: string): ReturnType<typeof assetResolver> {
+  const origin = new URL(page).origin;
+  const cdn = new URL(base).origin;
+  const resolve = (url: string): string => {
+    if (!url || url.startsWith("data:") || url.startsWith("blob:")) return url;
+    try {
+      const u = new URL(url, page);
+      if (u.origin === origin && u.pathname.startsWith("/assets/"))
+        return cdn + u.pathname + u.search + u.hash;
+    } catch { /* Let the original caller handle malformed URLs. */ }
+    return url;
+  };
+  return Object.assign(resolve, { has: () => true });
+}
+
+export function configureDirectAssets(base: string): void {
+  resolver = directAssetResolver(base, self.location.href);
+}
+
 let resolver: ReturnType<typeof assetResolver> | null = null;
 
 /** logical URL -> asset store URL (unchanged when no asset base is configured) */

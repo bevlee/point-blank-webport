@@ -15,7 +15,7 @@ This follows the [Bev Deploy skill](/Users/bevan/.claude/skills/bev-deploy/SKILL
 
 CloudFront distribution `EA9R3M68IH531` serves `https://assets.bevsoft.com/assets/` on the Free plan. The HTTPS origin is `origin-assets.bevsoft.com`, which must continue resolving directly to Traefik. Keep the ACM DNS validation CNAME for certificate renewal. The distribution and Route 53 aliases are managed separately from Kustomize.
 
-The asset route in `assets.yaml` exposes only static paths. Its CORS response is fixed to the game origin because cached GETs share a cache key across request origins. Preserve the original one-hour cache lifetime for unversioned objects. Changing the game client to request CDN URLs is a separate release.
+The asset route in `assets.yaml` exposes only static paths. Its CORS response is fixed to the game origin because cached GETs share a cache key across request origins. Preserve the original one-hour cache lifetime for unversioned objects. The Docker build sets `VITE_ASSET_CDN=https://assets.bevsoft.com` to mirror original paths. Pass an empty build argument to revert to same-origin assets. Leave `VITE_ASSET_BASE` unset unless publishing a hashed manifest, which takes precedence.
 
 To verify a warm cache, fetch `/assets/maps/index.json` twice on the CDN hostname and check for `X-Cache: Hit from cloudfront` and the game origin in `Access-Control-Allow-Origin`. Compare bytes with the same path on `pb.bevsoft.com`. To bypass CloudFront, remove only the A and AAAA aliases for `assets.bevsoft.com` targeting `dm8xrk7kl6gwl.cloudfront.net` after confirming the wildcard DNS and Traefik route still work. Keep the origin and ACM records intact.
 

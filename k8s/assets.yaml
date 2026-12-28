@@ -1,0 +1,39 @@
+# Same public files as pb.bevsoft.com/assets/. Traefik supplies the existing
+# wildcard certificate. Keep game sessions and API traffic off this host.
+apiVersion: traefik.io/v1alpha1
+kind: Middleware
+metadata:
+  name: pb-assets
+  namespace: pb
+spec:
+  headers:
+    accessControlAllowOriginList:
+      - https://pb.bevsoft.com
+    accessControlAllowMethods: [GET, HEAD, OPTIONS]
+    accessControlAllowHeaders: [Range, If-None-Match, If-Modified-Since]
+    accessControlExposeHeaders: [ETag, Content-Range, Accept-Ranges]
+    accessControlMaxAge: 3600
+    addVaryHeader: true
+    customRequestHeaders:
+      Cookie: ""
+      Authorization: ""
+    customResponseHeaders:
+      Set-Cookie: ""
+      X-Robots-Tag: noindex
+---
+apiVersion: traefik.io/v1alpha1
+kind: IngressRoute
+metadata:
+  name: pb-assets
+  namespace: pb
+spec:
+  entryPoints: [websecure]
+  tls: {}
+  routes:
+    - kind: Rule
+      match: Host(`assets.bevsoft.com`) && PathPrefix(`/assets/`) && (Method(`GET`) || Method(`HEAD`) || Method(`OPTIONS`))
+      middlewares:
+        - name: pb-assets
+      services:
+        - name: pb
+          port: 80

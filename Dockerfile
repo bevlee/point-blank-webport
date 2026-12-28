@@ -1,10 +1,17 @@
-FROM node:22-bookworm-slim AS dependencies
+# Only static browser files leave this stage. Run Node and Vite natively on cross-builds.
+FROM --platform=$BUILDPLATFORM node:22-bookworm-slim AS dependencies
 WORKDIR /app
 COPY package.json package-lock.json ./
-RUN npm ci
+# Typechecking and bundling need neither FFmpeg nor the native WebTransport binary.
+RUN npm ci --ignore-scripts
 COPY server/package.json server/package-lock.json ./server/
-RUN npm --prefix server ci
-COPY . .
+RUN npm --prefix server ci --ignore-scripts
+# Client smoke tests import server modules during typechecking.
+COPY tsconfig.json vite.config.ts index.html ./
+COPY src ./src
+COPY server/src ./server/src
+COPY admin ./admin
+COPY public ./public
 FROM dependencies AS frontend-build
 ARG VITE_MATCH_WEBTRANSPORT_URL=""
 RUN VITE_MATCH_WEBTRANSPORT_URL="$VITE_MATCH_WEBTRANSPORT_URL" npm run build:prod

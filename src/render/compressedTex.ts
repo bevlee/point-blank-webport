@@ -1,7 +1,7 @@
 import * as THREE from "three";
 import type { GLTFLoader, GLTFParser } from "three/examples/jsm/loaders/GLTFLoader.js";
-import { getSettings, onSettings } from "../gameplay/settings";
-import { cubeFaceAverages } from "./cubeAvg";
+import { getSettings, onSettings } from "../gameplay/settings.ts";
+import { cubeFaceAverages } from "./cubeAvg.ts";
 
 // Map textures: the original i3i blocks (DXT1/3/5 + their mips) exported by pb-extract-tools export-map-dds.mjs as tex/<name>.dds,
 // next to the PNG. Uploaded as-is (4-8x less VRAM than RGBA8, same pixels as the original). No S3TC (mobile), a missing
@@ -199,7 +199,7 @@ class DetailMapsExt {
 
 const detailCache = new Map<string, Promise<THREE.Texture | null>>();
 
-/** One fetch per url: the .dds twin when S3TC exists, else the PNG. Raw sampling (no colour space), glTF orientation. */
+/** Share each URL until disposal or failure: the .dds twin when S3TC exists, else the PNG. Raw sampling (no colour space), glTF orientation. */
 export function loadDetailTexture(pngUrl: string): Promise<THREE.Texture | null> {
   let p = detailCache.get(pngUrl);
   if (!p) {
@@ -216,7 +216,15 @@ export function loadDetailTexture(pngUrl: string): Promise<THREE.Texture | null>
           return x;
         }),
     ).catch(() => null);
+    const evict = () => {
+      // A second dispose on an old texture must leave its replacement alone.
+      if (detailCache.get(pngUrl) === p) detailCache.delete(pngUrl);
+    };
     detailCache.set(pngUrl, p);
+    void p.then((texture) => {
+      if (texture) texture.addEventListener("dispose", evict);
+      else evict();
+    });
   }
   return p;
 }

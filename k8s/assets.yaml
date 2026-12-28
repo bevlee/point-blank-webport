@@ -18,6 +18,9 @@ spec:
       Cookie: ""
       Authorization: ""
     customResponseHeaders:
+      # CachingOptimized does not vary by Origin. Keep the allowlist fixed even on a cold non-CORS fetch.
+      Access-Control-Allow-Origin: https://pb.bevsoft.com
+      Access-Control-Expose-Headers: ETag,Content-Range,Accept-Ranges
       Set-Cookie: ""
       X-Robots-Tag: noindex
 ---
@@ -31,7 +34,7 @@ spec:
   tls: {}
   routes:
     - kind: Rule
-      match: Host(`assets.bevsoft.com`) && PathPrefix(`/assets/`) && (Method(`GET`) || Method(`HEAD`) || Method(`OPTIONS`))
+      match: (Host(`assets.bevsoft.com`) || Host(`origin-assets.bevsoft.com`)) && PathPrefix(`/assets/`) && (Method(`GET`) || Method(`HEAD`) || Method(`OPTIONS`))
       middlewares:
         - name: pb-assets
       services:

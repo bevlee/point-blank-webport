@@ -11,6 +11,14 @@ This follows the [Bev Deploy skill](/Users/bevan/.claude/skills/bev-deploy/SKILL
 - Match simulation runs on the backend over the `/match` WebSocket. The server simulates AI seats, player movement, combat, props and dropped weapons. One application replica with `Recreate` is required: rooms and matches are in process memory. Deploy between games; restarts interrupt sessions.
 - The existing database backup CronJob dumps the PostgreSQL cluster, including newly created databases. A separate first-deploy PB dump is retained outside Git. Never delete the database, archive object or asset-access Secret as a routine rollout step.
 
+## Public asset CDN
+
+CloudFront distribution `EA9R3M68IH531` serves `https://assets.bevsoft.com/assets/` on the Free plan. The HTTPS origin is `origin-assets.bevsoft.com`, which must continue resolving directly to Traefik. Keep the ACM DNS validation CNAME for certificate renewal. The distribution and Route 53 aliases are managed separately from Kustomize.
+
+The asset route in `assets.yaml` exposes only static paths. Its CORS response is fixed to the game origin because cached GETs share a cache key across request origins. Preserve the original one-hour cache lifetime for unversioned objects. Changing the game client to request CDN URLs is a separate release.
+
+To verify a warm cache, fetch `/assets/maps/index.json` twice on the CDN hostname and check for `X-Cache: Hit from cloudfront` and the game origin in `Access-Control-Allow-Origin`. Compare bytes with the same path on `pb.bevsoft.com`. To bypass CloudFront, remove only the A and AAAA aliases for `assets.bevsoft.com` targeting `dm8xrk7kl6gwl.cloudfront.net` after confirming the wildcard DNS and Traefik route still work. Keep the origin and ACM records intact.
+
 ## Release
 
 Use the Bev Deploy application profile for routine PB updates. It builds/pushes `docker.io/bevdev1/pb` and deploys only the PB application Deployment. Storage, ingress and certificates are unchanged. Use the full default configuration below for infrastructure updates.

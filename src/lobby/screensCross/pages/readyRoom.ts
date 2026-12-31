@@ -1,3 +1,4 @@
+import { botDifficultyName } from "../../../ui/fieldControls.ts";
 import { mapFromRoomMapId } from '../../../config.ts';
 import { WIRE_READY, slotStateName } from '../../../net/roomClient.ts';
 import { MAIN_BUTTONS, stageName } from '../../core/model.ts';
@@ -62,7 +63,7 @@ export class ReadyRoomPage {
     const byName = crossIcons()?.byName.map ?? {}, key = mapFromRoomMapId(info.mapId);
     const rect = Object.entries(byName).find(([name]) => name.toLowerCase() === key.toLowerCase())?.[1];
     if (rect) paintRect(sprite, rect, 300, 150);
-    overview.append(map, node('b', 'ready-map-name', stageName(info.mapId)), node('div', 'ready-mode', modeLabel(info.rule, info.stage)));
+    overview.append(map, node('b', 'ready-map-name', stageName(info.mapId)), node('div', 'ready-mode', room.ai ? `Bots · ${room.ai.count} enemies · ${room.ai.allies ?? 0} allies · ${botDifficultyName(room.ai.level)}` : modeLabel(info.rule, info.stage)));
     const roomTools = node('div', 'ready-tools');
     const settings = control('Room settings', () => c.click('mapinfo', 'i3UIButtonRoomSet')); settings.disabled = !room.isLeader || !!c.roomScreen?.countdown.running;
     const invite = control('Invite', this.tools.invite); invite.disabled = room.isBotRoom;

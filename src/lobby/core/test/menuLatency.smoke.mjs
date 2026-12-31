@@ -112,3 +112,17 @@ await retry;
 assert.equal(keepImage(image), retry);
 assert.equal(decodes, 2);
 console.log("PASS shared image decode and retry");
+
+ctl.page = "lobby";
+ctl.busy = false;
+ctl.loadingRooms = true;
+ctl.specialWar("modeBots", "Training");
+assert.ok(ctl.create, "Bot match opens settings while room list is loading");
+assert.deepEqual([ctl.create.botCount, ctl.create.botAllies, ctl.create.aiLevel], [3, 2, 1]);
+let sent;
+ctl.roomScreen = { room: { room: { name: "Training" }, ai: { count: 3, allies: 2, level: 1 },
+  changeRoomInfo(options) { sent = options.ai; } } };
+Object.assign(ctl.create, { edit: true, botCount: 6, botAllies: 4, aiLevel: 9 });
+ctl.applyRoomSettings(ctl.create);
+assert.deepEqual(sent, { count: 6, allies: 4, level: 9 });
+console.log("PASS bot room defaults and settings update");

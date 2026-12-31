@@ -125,7 +125,7 @@ export async function loadLobbyData(): Promise<void> {
 
 /** `ai`: the 2017 AI mode was picked (CreatRoom SetAIModeWindow): botCount = AiCount, aiLevel = AiLevel 1..10.
  * botAllies [RECRIADO]: bots added to the player's own team (PB IA room style, Matches.xml Limit=16: up to 8v8,
- * player counted in their team), leader-local only (never sent to the server, see roomClient.ts CreateRoomOptions.ai). */
+ * player counted in their team), sent in CreateRoomOptions.ai. */
 /** `mode` = index in; `modeList` = the indices offered; `modePick` = the index marked
  * in the ModeSelect window (becomes `mode` on its OK);
  * `edit` = the ready room's "Configurar sala" (OK sends ROOM_CHANGE_ROOMINFO_REQ instead of creating a room). */
@@ -765,16 +765,15 @@ export class Lobby2017 {
     if (this.create?.map) await this.openRoom("create");
   }
 
-  /** Cross lbSpecialWarWin row: the create window on `mode` (a text); with `name` the room is created at once
-   * (AI room: 8 enemies, level 1 = openCreate's defaults, like 0x8315a0). Map = the mode's first map [INFERIDO]. */
+  /** Bot rooms always open settings before creation so the host can choose teams and difficulty. */
   specialWar(mode: string, name?: string): void {
     const i = ROOM_MODES.findIndex((m) => m.text === mode);
     if (this.busy || i < 0) return;
     this.openCreate();
     const cr = this.create!;
     this.setMode(cr, i);
-    if (!name) return this.draw();
-    cr.name = name;
+    if (name) cr.name = name;
+    if (!name || ROOM_MODES[i].ai) return this.draw();
     if (cr.map) void this.openRoom("create");
   }
 
@@ -783,7 +782,7 @@ export class Lobby2017 {
     const modeList = ROOM_MODES.map((_, i) => i);
     this.create = {
       name: `room of ${this.nick()}`, map: maps[0] ?? null, maps, pick: 0, top: 0, busy: false, dd: null,
-      mode: 0, modeList, killTime: DEFAULT_KILLTIME, edit: false, botCount: AI_COUNT_MAX, aiLevel: 1, botAllies: 0, balance: 0,
+      mode: 0, modeList, killTime: DEFAULT_KILLTIME, edit: false, botCount: 3, aiLevel: 1, botAllies: 2, balance: 0,
       password: "", passwordOn: false, limitEnter: false, people: DEFAULT_PEOPLE, weapons: { ...ALL_WEAPONS }, watch: DEFAULT_WATCH,
       randomMap: false, randomIds: [], rm: null,
     };
@@ -1028,6 +1027,7 @@ export class Lobby2017 {
     if (now === undefined) return;
     const was = ROOM_MODES[cr.mode], md = ROOM_MODES[now];
     cr.mode = now;
+    if (md.ai) { cr.randomMap = false; cr.rm = null; }
     // special-weapon modes show their preset (locked); leaving one restores every weapon
     if (md.special) cr.weapons = weaponChecksOf(md.weaponsFlag);
     else if (was.special) cr.weapons = { ...ALL_WEAPONS };

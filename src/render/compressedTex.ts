@@ -7,7 +7,11 @@ import { cubeFaceAverages } from "./cubeAvg.ts";
 // next to the PNG. Uploaded as-is (4-8x less VRAM than RGBA8, same pixels as the original). No S3TC (mobile), a missing
 // .dds (partial mip chain / NPOT / raw texture) or any error: GLTFLoader keeps the PNG.
 
-let supported = false;
+let supported: boolean | undefined;
+
+/** The lobby preview usually probes this before a room is opened. Avoid caching a PNG-only
+ * map for the entire session when no renderer has reported its capabilities yet. */
+export const textureSupportKnown = (): boolean => supported !== undefined;
 
 /** Call once per renderer. sRGB maps need the s3tc_srgb extension too (PB shader materials sample raw, the rest decode sRGB). */
 export function setCompressedTextureSupport(renderer: THREE.WebGLRenderer): void {

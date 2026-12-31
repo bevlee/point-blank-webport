@@ -20,18 +20,32 @@ interface Entry {
 }
 
 let scope = "";
-const entries = new Map<string, Entry>();
+let entries = new Map<string, Entry>();
+let upcoming: { key: string; entries: Map<string, Entry> } | null = null;
+
+/** Keep the room selection separate so a change cannot evict a live match's GPU resources. */
+export function roomLevelCache(key: string): Map<string, Entry> {
+  if (upcoming && upcoming.key !== key) {
+    disposeEntries(upcoming.entries);
+    upcoming = null;
+  }
+  if (key === scope) return entries;
+  return (upcoming ??= { key, entries: new Map() }).entries;
+}
 
 /** Call before loading a map: a different key frees the cached previous one. */
 export function levelCacheScope(key: string): void {
   if (key === scope) return;
+  const next = roomLevelCache(key);
+  upcoming = null;
   releaseLevelCache();
+  entries = next;
   scope = key;
 }
 
 /** One load per key and scope; a failed load is retried next call. */
-export function cachedOnce<T>(key: string, make: () => Promise<T>, dispose?: (v: T) => void): Promise<T> {
-  const e = entries.get(key);
+export function cachedOnce<T>(key: string, make: () => Promise<T>, dispose?: (v: T) => void, cache = entries): Promise<T> {
+  const e = cache.get(key);
   if (e) {
     levelCacheStats.hits++;
     return e.p as Promise<T>;
@@ -39,14 +53,14 @@ export function cachedOnce<T>(key: string, make: () => Promise<T>, dispose?: (v:
   levelCacheStats.loads++;
   const p = make();
   const entry: Entry = { p, dispose: dispose as Entry["dispose"] };
-  p.then((v) => { entry.v = v; }, () => { if (entries.get(key) === entry) entries.delete(key); });
-  entries.set(key, entry);
+  p.then((v) => { entry.v = v; }, () => { if (cache.get(key) === entry) cache.delete(key); });
+  cache.set(key, entry);
   return p;
 }
 
 /** The shared (never put in a scene) GLTF of `url`. */
-export function loadGltfShared(loader: GLTFLoader, url: string): Promise<GLTF> {
-  return cachedOnce(`gltf:${url}`, () => loader.loadAsync(url), disposeGltf);
+export function loadGltfShared(loader: GLTFLoader, url: string, cache = entries): Promise<GLTF> {
+  return cachedOnce(`gltf:${url}`, () => loader.loadAsync(url), disposeGltf, cache);
 }
 
 /** An independent node tree over the shared geometry / materials / textures (animations are immutable clips). */
@@ -104,11 +118,17 @@ export function levelCacheOwned(): { has(o: object): boolean } {
   return owned;
 }
 
-export function releaseLevelCache(): void {
-  for (const e of entries.values()) {
+function disposeEntries(cache: Map<string, Entry>): void {
+  for (const e of cache.values()) {
     void e.p.then((v) => e.dispose?.(v as never), () => {});
   }
+  cache.clear();
+}
+
+export function releaseLevelCache(): void {
   if (entries.size) levelCacheStats.releases++;
-  entries.clear();
+  disposeEntries(entries);
+  if (upcoming) disposeEntries(upcoming.entries);
+  upcoming = null;
   scope = "";
 }

@@ -1,6 +1,7 @@
 import * as THREE from "three";
 import type { GLTF, GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import type RAPIER from "@dimforge/rapier3d-compat";
+import { jsonOnce } from "../jsonOnce";
 import { cloneGltf, loadGltfShared } from "../levelCache";
 import type { ObjectiveSide } from "./objectives.ts";
 import { createPbMtl, pbCharaMaterial, pbWorldMaterial, queryLightVolume, type PbMtl } from "../render/pbLighting";
@@ -251,23 +252,11 @@ function staticMtl(instances: PropInstanceJson[]): PbMtl {
   return mtl;
 }
 
-export async function loadMapProps(
-  url: string,
-  loader: GLTFLoader,
-  world: RAPIER.World,
-  RAPIER_MOD: typeof RAPIER
-): Promise<LoadedMapProps | null> {
-  let json: MapPropsJson;
-  try {
-    const r = await fetch(url);
-    if (!r.ok || (r.headers.get("content-type") ?? "").includes("text/html")) return (current = null);
-    json = (await r.json()) as MapPropsJson;
-  } catch {
-    return (current = null);
-  }
+/** Fetch and clone the models without touching the current world, lighting or live prop state. */
+export async function prepareMapProps(url: string, loader: GLTFLoader) {
+  const json = await jsonOnce<MapPropsJson>(url).catch(() => null);
+  if (!json) return null;
 
-  const group = new THREE.Group();
-  group.name = "mapProps";
   const order = new Map(json.props.map((p, i) => [p, i]));
   const byDef = new Map<string, PropInstanceJson[]>();
   for (const p of json.props) {
@@ -276,7 +265,7 @@ export async function loadMapProps(
     else byDef.set(p.object, [p]);
   }
   const gltfs = new Map<string, GLTF>();
-  await Promise.all(
+  const intact = Promise.all(
     [...byDef.keys()].map(async (id) => {
       const def = json.objects[id];
       if (!def?.glb || isMarker(def)) return;
@@ -290,7 +279,7 @@ export async function loadMapProps(
 
   const brokenGltfs = new Map<string, GLTF>();
   const brokenSnaps = new Map<string, MeshSnap[]>();
-  await Promise.all(
+  const broken = Promise.all(
     [...byDef.keys()].map(async (id) => {
       const b = json.objects[id]?.brokenStates?.[0];
       if (!b?.glb) return;
@@ -307,6 +296,23 @@ export async function loadMapProps(
     })
   );
 
+  await Promise.all([intact, broken]);
+  return { json, order, byDef, gltfs, brokenGltfs, brokenSnaps };
+}
+
+export async function loadMapProps(url: string, loader: GLTFLoader, world: RAPIER.World, RAPIER_MOD: typeof RAPIER) {
+  return buildMapProps(await prepareMapProps(url, loader), world, RAPIER_MOD);
+}
+
+export function buildMapProps(
+  assets: Awaited<ReturnType<typeof prepareMapProps>>,
+  world: RAPIER.World,
+  RAPIER_MOD: typeof RAPIER
+): LoadedMapProps | null {
+  if (!assets) return (current = null);
+  const { json, order, byDef, gltfs, brokenGltfs, brokenSnaps } = assets;
+  const group = new THREE.Group();
+  group.name = "mapProps";
   const body = world.createRigidBody(RAPIER_MOD.RigidBodyDesc.fixed());
   const byHandle = new Map<number, MapProp>();
   const defCtx = new Map<string, { mtl: PbMtl; done: Map<THREE.Material, THREE.Material>; meshes: MeshSnap[] }>();

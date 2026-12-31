@@ -1,14 +1,14 @@
 import * as THREE from "three";
 import { GLASS_SHAPE } from "./mapColliderGroups";
-import { registerCompressedTextures } from "./render/compressedTex";
+import { registerCompressedTextures, textureSupportKnown } from "./render/compressedTex";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { toCreasedNormals } from "three/examples/jsm/utils/BufferGeometryUtils.js";
 import type RAPIER from "@dimforge/rapier3d-compat";
 import { AssetPaths, CurrentMap, MovementConfig } from "./config";
-import { cachedOnce, cloneGltf, levelCacheScope, loadGltfShared } from "./levelCache";
+import { cachedOnce, cloneGltf, levelCacheScope, loadGltfShared, roomLevelCache } from "./levelCache";
 import { mapMergeEnabled, mergeWorldMeshes } from "./render/mapMerge";
 import { createPbFallbackLights, loadPbLighting, pbWorldMaterial } from "./render/pbLighting";
-import { loadMapProps } from "./game/mapProps";
+import { prepareMapProps, buildMapProps } from "./game/mapProps";
 import { clearColliderShapes, loadSurfaceTable, registerColliderShape, registerColliderTriangles } from "./weapons/effects";
 import type { LevelBuildResult } from "./testLevel";
 import { buildStaticColliders, type StaticShape } from "./mapCollision";
@@ -166,6 +166,24 @@ async function loadCollisionSet(loader: GLTFLoader, url: string): Promise<Collis
   return set;
 }
 
+function cachedCollision(loader: GLTFLoader, url: string, cache?: ReturnType<typeof roomLevelCache>) {
+  return cachedOnce(`collision:${url}`, () => loadCollisionSet(loader, url),
+    (c) => c.meshes.forEach((m) => m.geom.dispose()), cache);
+}
+
+/** Only warm immutable assets here. Renderer lighting, surface tables and physics belong to the match. */
+export async function prefetchRoomLevel(map: string, loader = new GLTFLoader(), warm?: (root: THREE.Object3D) => Promise<void>): Promise<void> {
+  const base = `/assets/maps/${map}/`;
+  const cache = roomLevelCache(map);
+  registerCompressedTextures(loader, base);
+  await Promise.allSettled([
+    textureSupportKnown() ? loadGltfShared(loader, base + "visual.glb", cache).then(g => warm?.(g.scene)) : null,
+    cachedCollision(loader, base + "collision.glb", cache),
+    jsonOnce(base + "collision.json"),
+    jsonOnce(base + "props.json"),
+  ]);
+}
+
 /** one material for every F4 wireframe mesh (was one per shape: 328 in provence) */
 const DEBUG_WIRE = new THREE.MeshBasicMaterial({ color: 0xff0000, wireframe: true });
 
@@ -178,11 +196,14 @@ export async function buildRealLevel(
   registerCompressedTextures(loader, AssetPaths.visualGlb.replace(/[^/]*$/, "")); // tex/<name>.dds next to visual.glb
   levelCacheScope(CurrentMap); // another map frees the previous one's geometry / textures
 
-  const [, visualShared, collision, collisionJsonRes] = await Promise.all([
+  const base = AssetPaths.collisionJson.replace(/\/collision\.json$/, "");
+  const [, visualShared, collision, collisionJsonRes, propAssets] = await Promise.all([
     loadPbLighting(AssetPaths.lightingJson), // per-map engine lighting (pb-extract-tools export-lighting.mjs)
     hasVisual ? loadGltfShared(loader, AssetPaths.visualGlb) : Promise.resolve(null),
-    cachedOnce(`collision:${AssetPaths.collisionGlb}`, () => loadCollisionSet(loader, AssetPaths.collisionGlb), (c) => c.meshes.forEach((m) => m.geom.dispose())),
+    cachedCollision(loader, AssetPaths.collisionGlb),
     jsonOnce<CollisionJson>(AssetPaths.collisionJson).catch(() => ({})), // shared with spawns.ts loadMapMeta (one parse)
+    prepareMapProps(`${base}/props.json`, loader),
+    loadSurfaceTable(base),
   ]);
 
   const visualGroup = new THREE.Group();
@@ -210,8 +231,6 @@ export async function buildRealLevel(
   const colliderMeshes: THREE.Mesh[] = [];
   // bullet impact surface per shape (Hit_/Hmk_<cat>_<surface>): mesh order = collision.json shapes[] order
   clearColliderShapes();
-  const surfaceBase = AssetPaths.collisionJson.replace(/\/collision\.json$/, "");
-  const surfacesLoaded = loadSurfaceTable(surfaceBase);
   const staticShapes = collision.shapes;
   const glassShapes = collision.glass;
 
@@ -245,12 +264,11 @@ export async function buildRealLevel(
   }
 
   // shapes sharing a surface + terrain become one trimesh each (mapCollision.ts); the grouping needs the surface table
-  await surfacesLoaded;
   buildStaticColliders(world, RAPIER_MOD, staticShapes);
 
   // GINS object instances (vending machines, billboards, glass...) + their own colliders (pb-extract-tools export-props.mjs).
   // After loadPbLighting: the props sample the light volume at load.
-  const mapProps = await loadMapProps(AssetPaths.collisionJson.replace(/collision\.json$/,"props.json"), loader, world, RAPIER_MOD);
+  const mapProps = buildMapProps(propAssets, world, RAPIER_MOD);
   if (mapProps) {
     visualGroup.add(mapProps.group);
     colliderMeshes.push(...mapProps.debugMeshes);

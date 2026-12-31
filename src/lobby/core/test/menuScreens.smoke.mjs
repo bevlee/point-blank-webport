@@ -143,6 +143,47 @@ ready.paint();
 assert.equal(input.value, "");
 console.log("PASS equipment selection, session changes, lobby updates, room chat and focus");
 
+const savedFetch = globalThis.fetch;
+ctl.deps = { token: new Uint8Array([1, 2, 3]) };
+let reads = 0;
+globalThis.fetch = async (url, options) => {
+  if (!url.endsWith("/api/missions/read")) return savedFetch(url, options);
+  assert.deepEqual(JSON.parse(options.body), { token: "AQID" });
+  return ++reads === 1 ? new Response("", { status: 503 })
+    : Response.json({ progress: { "assault-1": 24, "smg-1": 25, "sniper-1": 9, "shotgun-1": 4 } });
+};
+const missions = [...document.querySelectorAll(".eq-ready-room button")].find(b => b.textContent === "Missions");
+missions.click();
+await new Promise(resolve => setImmediate(resolve));
+const dialog = document.querySelector(".pb-gun-missions");
+assert(dialog.open);
+const retry = dialog.querySelector("footer button");
+assert.equal(retry.hidden, false);
+retry.click();
+await new Promise(resolve => setImmediate(resolve));
+assert.equal(reads, 2);
+assert.equal(dialog.querySelectorAll("article").length, 8);
+assert.equal(dialog.querySelector(".gm-complete h3").textContent, "SMG");
+assert.equal(dialog.querySelector("header span").textContent, "1 / 8 complete");
+assert.equal(dialog.querySelector("progress").value, 24);
+assert.equal(dialog.querySelectorAll(".gm-art>div").length, 8);
+dialog.querySelector("header button").click();
+assert(!dialog.open);
+for (const page of ["shop", "inventory"]) {
+  ctl.page = page;
+  shop.paint();
+  const entry = [...document.querySelectorAll(".eq-nav button")].find(b => b.textContent === "Missions");
+  entry.click();
+  await new Promise(resolve => setImmediate(resolve));
+  const active = document.querySelector("dialog.pb-gun-missions[open]");
+  assert.equal(active.querySelectorAll("article").length, 8);
+  active.close();
+  assert.equal(ctl.page, page);
+}
+assert.equal(reads, 4);
+globalThis.fetch = savedFetch;
+console.log("PASS mission progress, retry, reward status and close");
+
 // Delay optional layouts and mock the expensive window constructors independently.
 const { CrossPages } = await import("../../screensCross/pages/index.ts");
 const { CommunityPage } = await import("../../screensCross/pages/community.ts");

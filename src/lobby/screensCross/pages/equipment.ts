@@ -1,4 +1,5 @@
 import './equipment.css';
+import { openGunMissions } from './gunMissions.ts';
 import { KIT_SLOTS, parseSavedLoadouts, type EquipmentKit, type KitSlot } from '../../equipment/loadouts.ts';
 import { MAIN_BUTTONS } from '../../core/model.ts';
 import { isEquipment, playerLevel, requiredLevel, weaponType, WEAPON_TYPES, type WeaponType } from '../../equipment/rules.ts';
@@ -66,7 +67,7 @@ export class EquipmentPage {
     header.append(element('div', 'eq-brand', 'BLACKOUT'));
     const nav = element('nav', 'eq-nav'); nav.setAttribute('aria-label', 'Equipment navigation');
     this.nav = [button('Loadouts', () => { this.tab = 'weapon'; c.click('main', MAIN_BUTTONS.inventory); }), button('Shop', () => c.click('main', MAIN_BUTTONS.shop)), button('Characters', () => { this.tab = 'chara'; c.click('main', MAIN_BUTTONS.inventory); })];
-    nav.append(...this.nav);
+    nav.append(...this.nav, button('Missions', () => openGunMissions(c)));
     header.append(nav, this.wallet, this.identity, button('Back', () => c.click('main', MAIN_BUTTONS.back)));
     this.root.append(header, this.presetBar, this.views.inventory.body, this.views.shop.body);
     this.lobbyCharacter.hidden = true;

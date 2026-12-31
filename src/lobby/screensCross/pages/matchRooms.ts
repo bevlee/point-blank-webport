@@ -1,3 +1,4 @@
+import { openGunMissions } from "./gunMissions.ts";
 import { mapFromRoomMapId } from "../../../config.ts";
 import { KNUCKLE_STAGE, WEAPONS_FLAG, slotAllowed } from "../../../game/respawnSelect.ts";
 import type { RoomInfo } from "../../../net/gameClient.ts";
@@ -109,7 +110,7 @@ export class MatchRooms {
     const loadouts = control("Loadouts", () => ctl.click("main", MAIN_BUTTONS.inventory));
     const create = control("Create room", () => ctl.click("roomlist", "btn04"));
     this.join = control("Join room", () => this.activate());
-    header.append(node("h2", "", "Match rooms"), loadouts, control("Bot match", () => ctl.specialWar("modeBots")), create);
+    header.append(node("h2", "", "Match rooms"), control("Missions", () => openGunMissions(ctl)), loadouts, control("Bot match", () => ctl.specialWar("modeBots")), create);
     const filter = node("label", "match-full-filter");
     this.showFull.type = "checkbox";
     this.showFull.addEventListener("change", () => this.paint());

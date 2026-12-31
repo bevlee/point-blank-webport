@@ -1,3 +1,4 @@
+import { openGunMissions } from "./gunMissions.ts";
 import { botDifficultyName } from "../../../ui/fieldControls.ts";
 import { mapFromRoomMapId } from '../../../config.ts';
 import { WIRE_READY, slotStateName } from '../../../net/roomClient.ts';
@@ -25,7 +26,7 @@ export class ReadyRoomPage {
   constructor(private ctx: PageCtx, private tools: { invite(): void; advanced(): void }) {
     this.root.hidden = true; this.root.setAttribute('aria-label', 'Ready room');
     const c = ctx.ctl;
-    this.header.replaceChildren(node('div', 'eq-brand', 'BLACKOUT'), control('Loadouts', () => c.click('main', MAIN_BUTTONS.inventory)), control('Shop', () => c.click('main', MAIN_BUTTONS.shop)), control('Options', () => c.click('main', MAIN_BUTTONS.options)), control('Leave room', () => c.click('main', MAIN_BUTTONS.back)));
+    this.header.replaceChildren(node('div', 'eq-brand', 'BLACKOUT'), control('Loadouts', () => c.click('main', MAIN_BUTTONS.inventory)), control("Missions", () => openGunMissions(c)), control('Shop', () => c.click('main', MAIN_BUTTONS.shop)), control('Options', () => c.click('main', MAIN_BUTTONS.options)), control('Leave room', () => c.click('main', MAIN_BUTTONS.back)));
     const chat = node('form', 'ready-chat'), input = this.input;
     for (const [label, key] of [['All','all'],['Team','team'],['Whisper','whisper']] satisfies [string, typeof c.chatTab][]) {
       const tab = control(label, () => { c.chatTab = key; c.draw(); });

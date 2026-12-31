@@ -1868,7 +1868,8 @@ export class Game implements BotHost {
       }
       if (!r) {
         r = new RemoteActor(s.id, s, this.scene);
-        r.protectTime = this.match.cfg.spawnProtect;
+        if (this.net.remoteProtected) r.serverProtected = () => this.net.remoteProtected!(s.id);
+        else r.protectTime = this.match.cfg.spawnProtect;
         const ra = r;
         // scratch for the remote fire/silencer events: every consumer (audio.start, effects, shoot) copies what it keeps
         const tMuzzle = new THREE.Vector3(), tEye = new THREE.Vector3(), tDir = new THREE.Vector3();

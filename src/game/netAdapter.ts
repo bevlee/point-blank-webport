@@ -178,6 +178,7 @@ export interface NetAdapter {
   sendPickup?(e: WeaponDropEvent): void;
   sendRadio?(e: RadioEvent): void;
   /** a breakable map prop (mapProps index) broke here: tell the other players */
+  remoteProtected?(id: string): boolean;
   onRemoteVisibility?(cb:(id:string,visible:boolean)=>void):()=>void;
   onCombat?(cb:(s:CombatState)=>void):()=>void;
   onCombatEvent?(cb:(e:CombatEvent)=>void):()=>void;

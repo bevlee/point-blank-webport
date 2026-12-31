@@ -146,7 +146,7 @@ export function relayout(imgs0: Img[], w: number, h: number): Img[] {
 }
 
 /** shapes: every sprite of the control in file order (the pieces of one picture, or the state sprites) */
-export interface Built { el: HTMLElement; node: GNode; states: HTMLElement[]; shapes: HTMLElement[]; tick?: HTMLElement }
+export interface Built { label?: HTMLElement; el: HTMLElement; node: GNode; states: HTMLElement[]; shapes: HTMLElement[]; tick?: HTMLElement }
 
 export interface I3GuiOptions {
   /** folder holding atlas/<tex>.png */
@@ -286,7 +286,7 @@ export class I3Gui {
     const artworkCaption = englishArtworkCaption(n);
     const text = artworkCaption ?? this.o.text?.(n);
     if (text !== undefined) {
-      const caption = this.text(el, n, text);
+      const caption = built.label = this.text(el, n, text);
       if (artworkCaption !== undefined) { caption.dataset.artworkCaption = "en"; styleArtworkCaption(caption, n); }
     }
     parent.appendChild(el);
@@ -327,32 +327,42 @@ export class I3Gui {
     t.textContent = laid;
   }
 
+  private label(b?: Built): HTMLElement | undefined {
+    if (!b) return;
+    if (b.label?.parentElement !== b.el) b.label = b.el.querySelector<HTMLElement>(":scope > .op-text") ?? undefined;
+    return b.label;
+  }
+
   /** the control's text (created on first use) */
   setText(name: string, s: string): void {
     const b = this.byName.get(name);
     if (!b) return;
-    const t = b.el.querySelector<HTMLElement>(":scope > .op-text");
-    if (!t) { this.text(b.el, b.node, s); return; }
+    const t = this.label(b);
+    if (!t) { b.label = this.text(b.el, b.node, s); return; }
     // a caller may have added to the node (shop amount span): laid out again whenever it is not ours any more
     if (t.dataset.raw !== s || t.textContent !== t.dataset.laid) this.layoutText(t, b.node, s);
   }
 
   setColor(name: string, color: string): void {
-    const t = this.byName.get(name)?.el.querySelector<HTMLElement>(":scope > .op-text");
+    const t = this.label(this.byName.get(name));
     if (t) t.style.color = color;
   }
 
   /** 1 px outline of a text in `color` (name-card outline 1600205); null = no outline */
   setOutline(name: string, color: string | null): void {
-    const t = this.byName.get(name)?.el.querySelector<HTMLElement>(":scope > .op-text");
+    const t = this.label(this.byName.get(name));
     if (t) t.style.textShadow = color ? `-1px 0 ${color}, 1px 0 ${color}, 0 -1px ${color}, 0 1px ${color}` : "";
   }
 
   setState(name: string, i: number): void {
     const b = this.byName.get(name);
     if (!b) return;
-    b.states.forEach((s, k) => (s.style.display = k === Math.min(i, b.states.length - 1) ? "" : "none"));
-    const caption = b.el.querySelector<HTMLElement>(":scope > [data-artwork-caption]");
+    const active = Math.min(i, b.states.length - 1);
+    b.states.forEach((s, k) => {
+      const display = k === active ? "" : "none";
+      if (s.style.display !== display) s.style.display = display;
+    });
+    const caption = b.label?.dataset.artworkCaption ? b.label : undefined;
     if (caption) styleArtworkCaption(caption, b.node, i, b.el.getAttribute("aria-disabled") === "true");
   }
 
@@ -429,7 +439,7 @@ export class I3Gui {
     b.el.addEventListener("click", (e) => { e.stopPropagation(); if (enabled()) fn(); });
     const repaint = () => {
       const on = enabled();
-      b.el.setAttribute("aria-disabled", String(!on));
+      if (b.el.getAttribute("aria-disabled") !== String(!on)) b.el.setAttribute("aria-disabled", String(!on));
       this.setState(name, on ? 0 : off);
       b.el.style.cursor = on ? "pointer" : "default";
     };

@@ -22,3 +22,20 @@ test('returning from equipment keeps ordinary phase navigation working', () => {
   assert.equal(stage.input('room'), true);
   assert.equal(stage.input('lobby'), false);
 });
+
+test('snapped profile returns to the lobby and stops scheduling frames while idle', () => {
+  const stage = new CrossStage(() => {});
+  stage.snap({ phase: 'lobby', step: 'profile' });
+  assert.equal(stage.animating, false);
+  stage.want({ phase: 'lobby', step: null });
+  assert.equal(stage.animating, true);
+  for (let i = 0; i < 30 && stage.animating; i++) stage.frame(1 / 60, 1024, 768);
+  assert.equal(stage.animating, false);
+  assert.equal(stage.input('lobby'), true);
+  assert.equal(stage.input('profile'), false);
+  stage.want({ phase: 'room', step: null });
+  assert.equal(stage.animating, true);
+  for (let i = 0; i < 60 && stage.animating; i++) stage.frame(1 / 60, 1024, 768);
+  assert.equal(stage.animating, false);
+  assert.equal(stage.input('room'), true);
+});

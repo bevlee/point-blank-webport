@@ -372,9 +372,19 @@ export class ItemPreview {
     }
   }
 
+  private paused = false;
+
+  /** Keep the last model and drag angle while its menu is hidden, without drawing offscreen. */
+  setPaused(paused: boolean): void {
+    if (this.paused === paused) return;
+    this.paused = paused;
+    cancelAnimationFrame(this.raf);
+    if (!paused) this.raf = requestAnimationFrame(this.loop);
+  }
+
   private loop = () => {
     cancelAnimationFrame(this.raf);
-    if (!this.renderer || this.el.hidden || !this.el.isConnected) return;
+    if (this.paused || !this.renderer || this.el.hidden || !this.el.isConnected) return;
     const dt = Math.min(0.1, this.clock.getDelta());
     this.mixer?.update(dt);
     if (this.current?.chara) this.mtl.update(_feet, dt); // light-volume colour (stage DefaultDiffuse in the lobby)

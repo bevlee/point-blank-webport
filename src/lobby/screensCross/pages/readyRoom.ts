@@ -14,21 +14,51 @@ export class ReadyRoomPage {
   private content = node('div', 'ready-layout');
   private header = node('header', 'eq-header');
   private signature = '';
-  private message = '';
+  private room?: object;
+  private overview = node('aside', 'ready-overview');
+  private summary = node('div');
+  private lines = node('div', 'ready-chat-lines');
+  private tabs = node('div', 'ready-chat-tabs');
+  private input = node('input');
+  private chatSignature = '';
   constructor(private ctx: PageCtx, private tools: { invite(): void; advanced(): void }) {
     this.root.hidden = true; this.root.setAttribute('aria-label', 'Ready room');
+    const c = ctx.ctl;
+    this.header.replaceChildren(node('div', 'eq-brand', 'BLACKOUT'), control('Loadouts', () => c.click('main', MAIN_BUTTONS.inventory)), control('Shop', () => c.click('main', MAIN_BUTTONS.shop)), control('Options', () => c.click('main', MAIN_BUTTONS.options)), control('Leave room', () => c.click('main', MAIN_BUTTONS.back)));
+    const chat = node('form', 'ready-chat'), input = this.input;
+    for (const [label, key] of [['All','all'],['Team','team'],['Whisper','whisper']] satisfies [string, typeof c.chatTab][]) {
+      const tab = control(label, () => { c.chatTab = key; c.draw(); });
+      tab.dataset.tab = key;
+      this.tabs.append(tab);
+    }
+    input.placeholder = 'Message'; input.setAttribute('aria-label', 'Room chat'); input.maxLength = 200;
+    chat.onsubmit = e => { e.preventDefault(); if (c.submit('chat', input.value)) input.value = ''; };
+    chat.append(this.tabs, this.lines, input);
+    this.overview.append(this.summary, chat);
+    this.content.append(this.overview);
     this.root.append(this.header, this.content); ctx.layer.append(this.root);
   }
   paint(): void {
     const c = this.ctx.ctl, room = c.roomScreen?.room, info = room?.room, store = c.loadouts;
-    this.root.hidden = c.page !== 'room' || !room;
-    if (this.root.hidden || !room || !info) { this.signature = ''; return; }
+    this.root.hidden = c.page !== 'room' || !room || !info;
+    if (this.room !== room) {
+      this.room = room;
+      this.input.value = '';
+      this.signature = '';
+      this.overview.scrollTop = 0;
+    }
+    if (this.root.hidden || !room || !info) return;
+    const messages = c.chatRows().slice(-5).map(line => line.text);
+    const chatSignature = JSON.stringify([c.chatTab, messages]);
+    if (chatSignature !== this.chatSignature) {
+      this.chatSignature = chatSignature;
+      for (const tab of this.tabs.children) tab.setAttribute('aria-pressed', String((tab as HTMLElement).dataset.tab === c.chatTab));
+      this.lines.replaceChildren(...messages.map(text => node('div', '', text)));
+    }
     this.root.inert = !!(c.busy || c.selectingLoadout || c.msg || c.create || store?.busy);
-    const signature = JSON.stringify([info, room.slots, room.mySlot, store?.data, store?.status, store?.busy, c.busy, c.selectingLoadout, c.roomScreen?.countdown.running, c.chatTab, c.chatRows().slice(-8)]);
+    const signature = JSON.stringify([info, room.ai, room.slots.map(slot => [slot?.nick, slot?.state]), room.mySlot, room.leaderSlot, room.isLeader, room.isBotRoom, !!crossIcons(), store?.data, store?.status, store?.busy, c.busy, c.selectingLoadout, c.roomScreen?.countdown.running]);
     if (signature === this.signature) return; this.signature = signature;
-    const hadFocus = document.activeElement instanceof HTMLInputElement && this.root.contains(document.activeElement);
-    this.header.replaceChildren(node('div', 'eq-brand', 'BLACKOUT'), control('Loadouts', () => c.click('main', MAIN_BUTTONS.inventory)), control('Shop', () => c.click('main', MAIN_BUTTONS.shop)), control('Options', () => c.click('main', MAIN_BUTTONS.options)), control('Leave room', () => c.click('main', MAIN_BUTTONS.back)));
-    const overview = node('aside', 'ready-overview'), map = node('div', 'ready-map'), sprite = node('div'); map.append(sprite);
+    const overview = document.createDocumentFragment(), map = node('div', 'ready-map'), sprite = node('div'); map.append(sprite);
     const byName = crossIcons()?.byName.map ?? {}, key = mapFromRoomMapId(info.mapId);
     const rect = Object.entries(byName).find(([name]) => name.toLowerCase() === key.toLowerCase())?.[1];
     if (rect) paintRect(sprite, rect, 300, 150);
@@ -51,11 +81,7 @@ export class ReadyRoomPage {
       teams.append(list);
     }
     overview.append(teams);
-    const chat = node('form', 'ready-chat'), tabs = node('div', 'ready-chat-tabs');
-    for (const [label, key] of [['All','all'],['Team','team'],['Whisper','whisper']] satisfies [string, typeof c.chatTab][]) { const b = control(label, () => { c.chatTab = key; c.draw(); }); b.setAttribute('aria-pressed', String(c.chatTab === key)); tabs.append(b); }
-    const lines = node('div', 'ready-chat-lines'); c.chatRows().slice(-5).forEach(line => lines.append(node('div', '', line.text)));
-    const input = node('input'); input.value = this.message; input.placeholder = 'Message'; input.setAttribute('aria-label', 'Room chat'); input.maxLength = 200; input.oninput = () => { this.message = input.value; };
-    chat.onsubmit = e => { e.preventDefault(); if (c.submit('chat', input.value)) { this.message = ''; input.value = ''; } }; chat.append(tabs, lines, input); overview.append(chat);
+    this.summary.replaceChildren(overview);
     const equipment = node('section', 'ready-equipment'); equipment.append(node('div', 'ready-room-name', info.name));
     if (store?.status === 'ready') {
       const choose = async (index: number): Promise<void> => { try { await c.selectLoadout(index); } catch (e) { c.say(e instanceof Error ? e.message : String(e), true); } };
@@ -70,7 +96,7 @@ export class ReadyRoomPage {
       go.disabled = c.busy || store.busy; actions.append(state, go); equipment.append(actions);
       if (info.weaponsFlag !== 0x1ff) equipment.append(node('div', 'ready-limit', 'Room weapon restrictions apply.'));
     } else equipment.append(node('div', 'ready-limit', store?.status === 'error' ? 'Loadouts could not be loaded.' : 'Loading loadouts…'), control('Open loadouts', () => c.click('main', MAIN_BUTTONS.inventory)));
-    this.content.replaceChildren(overview, equipment); paintKit(equipment);
-    if (hadFocus) input.focus();
+    this.content.querySelector('.ready-equipment')?.remove();
+    this.content.append(equipment); paintKit(equipment);
   }
 }

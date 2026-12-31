@@ -169,17 +169,21 @@ function percent(d: WeaponDef, k: GaugeKey): number {
   return Math.max(0, Math.min(100, Math.trunc(v)));
 }
 
+/** Share the first shop visit's weapon data with the lobby warm-up and the match. */
+export function preloadWeaponStats(): Promise<void> {
+  return weaponDbLoad ??= (async () => {
+    const { WeaponDb } = await import("../../../weapons/data.ts");
+    const db = new WeaponDb();
+    await db.load(`${UI_BASE.replace(/\/ui$/, "")}/cross/weapons/weapons.json`);
+    weaponDb = db;
+  })().catch((e) => { weaponDbLoad = null; console.warn("[cross] weapons.json", e); });
+}
+
 /** a weapon's stat rows (null: not a weapon / table still loading: `redraw` runs once it is in). The gauge rows print
  * their number ("%d", the exe's 0xc1393c) or "-" (0xc13940); Bullet / Range keep the weapon's own figures. */
 export function weaponStats(itemId: number, redraw: () => void): WeaponStats | null {
   if (!weaponDb) {
-    weaponDbLoad ??= (async () => {
-      const { WeaponDb } = await import("../../../weapons/data.ts");
-      const db = new WeaponDb();
-      await db.load(`${UI_BASE.replace(/\/ui$/, "")}/cross/weapons/weapons.json`);
-      weaponDb = db;
-    })().catch((e) => { weaponDbLoad = null; console.warn("[cross] weapons.json", e); });
-    void weaponDbLoad.then(redraw);
+    void preloadWeaponStats().then(() => { if (weaponDb) redraw(); });
     return null;
   }
   const d = itemId ? weaponDb.def(itemId) : undefined;

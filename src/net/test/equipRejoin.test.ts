@@ -94,3 +94,30 @@ test("a human replacing a bot seat requests human equipment again", () => {
   assert.equal(net.botSlots.has(7),false);
   net.dispose();
 });
+
+test("death bypasses interpolation, rejects stale life and allows a fresh respawn", (t) => {
+  t.mock.timers.enable({ apis: ["Date"], now: 10000 });
+  const { net, seen, record } = setup();
+  for (let i = 0; i < 6; i++) { record(1); t.mock.timers.tick(20); }
+  let kills = 0;
+  net.onRemoteKill(() => kills++);
+  net.confirmDeath(1); // lethal hit confirmation precedes the kill feed
+  net.tick();
+  assert.equal(seen.at(-1)?.alive, false);
+  assert.equal(kills, 0);
+  const event = { victimId: "slot1", killerId: "slot0", weapon: "", headshot: false, t: Date.now() };
+  net.emitKill(event);
+  net.emitKill(event);
+  assert.equal(kills, 1);
+  t.mock.timers.tick(150);
+  record(1);
+  net.tick();
+  assert.equal(seen.at(-1)?.hp, 0);
+  t.mock.timers.tick(1000);
+  record(1);
+  net.tick();
+  assert.equal(seen.at(-1)?.alive, true);
+  net.onActions([{ slot: 1, flags: 0, posRot: { x: 2, y: 0, z: 1, yaw: 0, pitch: 0, area: 0 }, hp: 0 }]);
+  net.tick();
+  assert.equal(seen.at(-1)?.alive, false);
+});

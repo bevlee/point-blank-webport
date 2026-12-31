@@ -182,7 +182,9 @@ export interface NetAdapter {
   onRemoteVisibility?(cb:(id:string,visible:boolean)=>void):()=>void;
   onCombat?(cb:(s:CombatState)=>void):()=>void;
   onCombatEvent?(cb:(e:CombatEvent)=>void):()=>void;
-  sendCombat?(a:CombatAction):void;
+  combatTiming?(): string;
+  deathFrame?(id: string): void;
+  sendCombat?(a:CombatAction):number | void;
   onProps?(cb: (state:PropState)=>void):()=>void;
   /** Destroy: our bullet hit an enemy objective (server object id); the host applies it and the 5167 bars come back to everyone */
   /** movement trace batches (src/net/moveTrace.ts): the server runs the same steps and measures the disagreement */

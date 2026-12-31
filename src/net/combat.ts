@@ -2,6 +2,7 @@ import { PacketReader, PacketWriter } from './packet.ts';
 export const COMBAT_INPUT = 204, COMBAT_STATE = 205, COMBAT_EVENT = 206;
 export type CombatAction = {
     kind: 'fire';
+    bufferMs?: number;
     yaw: number;
     pitch: number;
     heavy: boolean;
@@ -38,6 +39,7 @@ export interface CombatState {
 }
 export type CombatEvent = {
     kind: 'hit';
+    shotSeq?: number;
     slot: number;
     victim: number;
     damage: number;
@@ -86,6 +88,7 @@ export function encodeCombatRequest(s: CombatRequest): Uint8Array {
         w.writeC(2).writeD(a.weapon);
     else
         w.writeC(a.kind === 'reload' ? 3 : 5);
+    if (a.kind === 'fire' && a.bufferMs !== undefined) w.writeC(a.bufferMs);
     return w.toBytes();
 }
 export function decodeCombatRequest(bytes: Uint8Array): CombatRequest | null {
@@ -115,6 +118,11 @@ export function decodeCombatRequest(bytes: Uint8Array): CombatRequest | null {
             action = { kind: 'trigger' };
         else
             return null;
+        if (action.kind === 'fire' && r.remaining === 1) {
+            const delay = r.readC();
+            if (delay < 20 || delay > 120) return null;
+            action.bufferMs = delay;
+        }
         return r.remaining === 0 ? {
             slot, generation, seq, action
         } : null;
@@ -149,7 +157,7 @@ export function decodeCombatState(bytes: Uint8Array): CombatState | null {
     }
 }
 export function encodeCombatEvent(e: CombatEvent): Uint8Array {
-    const w = new PacketWriter().writeC(COMBAT_EVENT).writeC(e.slot).writeC(e.kind === 'shot' ? 1 : e.kind === 'projectile' ? 2 : e.kind === 'hit' ? 3 : 4).writeD('weapon' in e ? e.weapon : 0);
+    const w = new PacketWriter().writeC(COMBAT_EVENT).writeC(e.slot).writeC(e.kind === 'shot' ? 1 : e.kind === 'projectile' ? 2 : e.kind === 'hit' ? 3 : 4).writeD('weapon' in e ? e.weapon : e.kind === 'hit' ? e.shotSeq ?? 0 : 0);
     if (e.kind === 'hit')
         return w.writeC(e.victim).writeH(e.damage).writeC((e.head ? 1 : 0) | (e.killed ? 2 : 0)).toBytes();
     if (e.kind === 'flash')
@@ -191,7 +199,7 @@ export function decodeCombatEvent(bytes: Uint8Array): CombatEvent | null {
             if (victim > 17 || flags > 3)
                 return null;
             e = {
-                kind: 'hit', slot, victim, damage, head: !!(flags & 1), killed: !!(flags & 2)
+                kind: 'hit', slot, victim, damage, ...(weapon ? { shotSeq: weapon } : {}), head: !!(flags & 1), killed: !!(flags & 2)
             };
         }
         else if (kind === 4)

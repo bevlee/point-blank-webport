@@ -61,3 +61,17 @@ test("interpolation between snapshots", () => {
   const buf = [{ at: 0, s: { ...base, pos: [0, 0, 0] as [number, number, number] } }, { at: 100, s: { ...base, pos: [10, 0, 0] as [number, number, number] } }];
   assert.equal(interpolate(buf, 50).pos[0], 5);
 });
+
+test("a delayed burst does not amplify remote motion during the next gap", () => {
+  const snapshot = (at: number, x: number, vx: number, alive = true) => ({ at, s: {
+    id: "slot1", name: "a", team: 0 as const, yaw: 0, pitch: 0, crouch: false, alive,
+    hp: alive ? 100 : 0, weapon: "", firing: false, t: at,
+    pos: [x, 0, 0] as [number, number, number], vel: [vx, 0, 0] as [number, number, number],
+  } });
+  const burst = [snapshot(0, 0, 0), snapshot(99, 0.25, 2.5), snapshot(100, 0.5, 250)];
+  assert.equal(interpolate(burst, 200).pos[0], 1);
+  assert.equal(interpolate(burst, 500).pos[0], 1.25);
+  assert.equal(interpolate(burst.slice(1), 200).pos[0], 0.5);
+  assert.equal(interpolate([...burst, snapshot(101, 0.6, 100, false)], 200).pos[0], 0.6);
+  assert.equal(interpolate([snapshot(0, 0, 0), snapshot(50, 0.25, 5)], 150).pos[0], 0.75);
+});

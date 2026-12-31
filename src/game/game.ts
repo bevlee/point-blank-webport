@@ -1179,6 +1179,7 @@ export class Game implements BotHost {
       this.me.hp = this.me.maxHp;
       this.me.armor = 100;
       this.me.helmetLost = false; // the equipped helmet (if any) is back
+      this.hud.newLife();
       this.me.alive = true;
       this.me.invulnUntil = protect;
       this.applyRespawnLoadout();
@@ -1649,7 +1650,6 @@ export class Game implements BotHost {
       // PreStartRound 0x66fa00 (thrown items) + i3EffectManager::Reset at RoundStart 0x7690c9 (the last round's C4 smoke, holes...)
       this.pbWeapons()?.resetRound();
       this.remoteThrows.clear();
-      this.hud.newRound(); // kill stars / streak: the new round is a new life
       this.spawnEveryone();
     } else if (ph === "live") {
       if (!this.spectating) this.hud.killMark([KILL_MARKS.missionStart]); // a spectator is not in the round: no banner / voice
@@ -1673,6 +1673,7 @@ export class Game implements BotHost {
       return;
     }
     if (ph === "countdown") {
+      this.hud.newMatch();
       this.hud.clearFeed();
       this.drops?.clear();
       this.spawnEveryone();

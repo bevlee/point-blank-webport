@@ -37,7 +37,7 @@ const HIDDEN = [
   "opPlaySeparate2", "opPlayHit", "opPlayHandType", "opPlayBlood2Key", "opPlayBloodRadio1",
   // Vídeo: only brightness and window mode
   "opVideoSmoothDistance", "opVideoScreenSync", "opVideoCapture", "opVideoAntiAliasing", "opVideoColor", "opVideoScanRate",
-  // Interface: only "Efeito de texto" (the radar combo row is reused for the lobby interface)
+  // Interface retains text effects and the two layout selectors.
   "opInterfaceSeparate1", "opInterfaceNickname", "opInterfaceMark", "opInterfaceChallenge", "opInterface1VS1",
   // Áudio: output device, voice combo
   "opSoundSpeaker", "opSoundVoiceCombo",
@@ -74,6 +74,7 @@ const TEXT: Record<string, [key: string, fallback: string]> = {
   opGfxIblKey: ["", "Image Based Light"], opGfxAnisoKey: ["", "Anisotropic filtering (Tri-Linear)"],
   opGfxPhysicsKey: ["STR_POPUP_PHYSICS_EFFECT", "Physics Effect"], // the exe's own row (opCapacityPhysX), moved to Gráficos
   opInterfaceEffectKey: ["STR_POPUP_DISPLAY_EFFECT", "Display Text Effect"],
+  opInterfaceMedalsKey: ["", "Medal tracker"],
   opInterfaceRadarKey: ["", "Lobby interface"], // [RECRIADO] the hidden radar combo row, repurposed (settings.lobbyUi)
   opInterfaceReload: ["STBL_IDX_GAMEKEY_RELOAD", "Reload"], // [RECRIADO] copy of the Padrão button: reloads the page so the lobby choice applies
   opSoundBgmKey: ["STR_POPUP_SETTING_BGM", "Set BGM"], opSoundEffectKey: ["STR_POPUP_SET_SFX_VOLUME", "Set SFX Volume"],
@@ -146,7 +147,7 @@ const POPUP_ROW_H = 17;
 /** Interface > lobby combo labels [RECRIADO] */
 const LOBBY_LABEL: Record<LobbyUi, string> = { cross: "Cross" };
 /** [RECRIADO] restart note + Recarregar button under the lobby combo (y inside the tab), shown while the saved lobby differs from this load's */
-const LOBBY_NOTE_Y = 166, LOBBY_RELOAD_Y = 206; // under the lobby UI row (y 119; the kill banner row above it was removed)
+const LOBBY_NOTE_Y = 229, LOBBY_RELOAD_Y = 269;
 
 /** Áudio restacked over the hidden output-device row (its separator is dropped, the second one moves up) */
 function restackSound(root: GNode): void {
@@ -197,10 +198,17 @@ function withGraphicsTab(root: GNode): void {
   frame.children.push(sect);
 }
 
-/** [RECRIADO] Interface > Recarregar: a copy of the Padrão button inside the tab */
-function withLobbyReload(root: GNode): void {
+/** Reuse the existing combo and button art for the medal layout and lobby reload. */
+function withInterfaceRows(root: GNode): void {
   const sect = find(root, "opInterfaceSect"), src = find(root, "opInit");
   if (!sect?.children || !src) return;
+  const radar = find(sect, "opInterfaceRadar");
+  if (radar) {
+    const medals = clone(radar);
+    renameTree(medals, "opInterfaceRadar", "opInterfaceMedals");
+    medals.y = 177;
+    sect.children.push(medals);
+  }
   const b = clone(src);
   renameTree(b, "opInit", "opInterfaceReload");
   b.x = 21; b.y = LOBBY_RELOAD_Y;
@@ -239,7 +247,7 @@ export class ClassicOptionWindow {
     restackSound(tree);
     withAimRow(tree);
     withLowTexRow(tree);
-    withLobbyReload(tree);
+    withInterfaceRows(tree);
     withGraphicsTab(tree);
     this.stage = new Stage(host, 1024, 768, true); // the Cross i3Gui stretches X / Y
     this.stage.el.style.cssText = "position:fixed;inset:0;background:rgba(0,0,0,0.5);z-index:60;display:none;";
@@ -328,6 +336,7 @@ export class ClassicOptionWindow {
     this.wireWindowMode();
     this.wireCombo("opVideoResolution", RENDER_SCALES, SCALE_LABEL, (s) => s.renderScale, (s, v) => (s.renderScale = v));
     this.wireCombo("opInterfaceRadar", LOBBY_UIS, LOBBY_LABEL, (s) => s.lobbyUi, (s, v) => (s.lobbyUi = v));
+    this.wireCombo("opInterfaceMedals", ["row", "column"] as const, { row: "Row", column: "Column" }, s => s.medalLayout, (s, v) => (s.medalLayout = v));
     this.wireLobbyNote();
     for (const v of VOLUMES) this.wireVolume(v);
     for (const g of GAUGES) this.wireGauge(g);

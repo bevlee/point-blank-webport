@@ -63,11 +63,19 @@ let base = "/assets/weapons/fx";
 
 /** Load weaponfx.json once (resolves null when missing: every consumer then keeps its [RECRIADO] fallback). */
 export function loadWeaponFx(assetBase = "/assets/weapons"): Promise<WeaponFxData | null> {
-  base = `${assetBase.replace(/\/$/, "")}/fx`;
-  loading ??= fetch(`${base}/weaponfx.json`)
-    .then((r) => (r.ok ? (r.json() as Promise<WeaponFxData>) : null))
-    .catch(() => null)
-    .then((d) => (data = d));
+  loading ??= (async () => {
+    for (const folder of [`${assetBase.replace(/\/$/, "")}/fx`, "/hit-fx"]) {
+      try {
+        const res = await fetch(`${folder}/weaponfx.json`);
+        if (!res.ok) continue;
+        const manifest: WeaponFxData = await res.json();
+        if (!manifest.effects || !manifest.globals?.tex) continue;
+        base = folder;
+        return data = manifest;
+      } catch { /* Try the client copy, then procedural impacts. */ }
+    }
+    return null;
+  })();
   return loading;
 }
 /** headless / tests: inject the parsed json and the folder its relative paths resolve against */

@@ -9,6 +9,8 @@ export function releaseSessionTab(): void {
 export async function claimSessionTab(profile: string, waiting: () => void): Promise<void> {
   if (!navigator.locks) return; // Server login still checks other browsers and devices.
   const name = "pb-session:" + profile;
+  // A restored document released its lock on pagehide. Re-enter before using its old token.
+  window.addEventListener("pageshow", event => { if (event.persisted) window.location.reload(); });
   await new Promise<void>((ready, reject) => {
     const hold = async () => {
       const lifetime = new Promise<void>(resolve => { release = resolve; });

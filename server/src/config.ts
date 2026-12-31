@@ -155,6 +155,8 @@ export const config = {
   maxActiveClans: iniInt("Internal", "MaxActiveClans", 0),
   playtimeEvents: loadPlaytimeEvents(),
   /** chat / report / vote rules of [RECRIADO: the originals are rank 7 (report) and ConfigLoader.MinRankVote]. */
+  battleVotes: env("PB_BATTLE_VOTES", "0") === "1",
+  voteMinRank: Number(env("PB_VOTE_MIN_RANK", "5")),
   reportTickets: Number(env("PB_REPORT_TICKETS", "3")),
 };
 

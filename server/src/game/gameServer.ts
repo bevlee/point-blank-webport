@@ -1,3 +1,5 @@
+import * as voteKick from "./voteKick.ts";
+import * as voteLeader from "./voteLeader.ts";
 import { recordGunKills } from "./gunMissions.ts";
 // TS port of Server.Game (F2 + the F3 inventory/equip/shop handlers): GameManager listeners (one per game server
 // row of system_servers), GameClient.ProcessPacket dispatch, USER_ENTER, SELECT_CHANNEL, lobby, inventory, equip and
@@ -606,6 +608,10 @@ async function onPacket(c: GameClient, op: number, r: PacketReader, raw: Uint8Ar
     case 5156: return rh.handleBombInstall(c, r);
     case 5158: return rh.handleBombUninstall(c, r);
     case 5166: return rh.handleGeneratorInfo(c, r);
+    case 5190: if (config.battleVotes) voteKick.handleKickVoteStart(c, r); return;
+    case 5194: if (config.battleVotes) voteKick.handleKickVoteCast(c, r); return;
+    case 9010: if (config.battleVotes) voteLeader.handleLeaderVoteStart(c, r); return;
+    case 9014: if (config.battleVotes) voteLeader.handleLeaderVoteCast(c, r); return;
     case 5199: return rh.handleDevBomb(c, r); // dev F2 test menu
     case 5133: return rh.handleGiveUpBattle(c);
     case 3604: return rh.handleChangeSlot(c, r);

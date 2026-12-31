@@ -27,7 +27,7 @@ import { installAssetCache } from "./cache/register.ts";
 import { jsonOnce } from "./jsonOnce.ts";
 import { getSettings } from "./gameplay/settings.ts";
 
-installAssetCache(); // prod only: service worker + persistent storage + "browser keeps no cache" warning
+installAssetCache(); // prod only: service worker + non-interrupting cache diagnostics
 
 /** Common surface boot.ts needs from every lobby flow (LobbyScreenCross default, LobbyScreen ?lobby=web). */
 interface LobbyScreenLike {
@@ -230,9 +230,12 @@ function playBattle(screen: LobbyScreenLike, net: PbBattleNet, room: RoomClient)
       localRank: player?.state.profile?.rank,
       // The server owns kill goals and round expiry.
       // Bomb Mission: the rounds are the room's ROUNDS count, the server ends each one (5155) and restarts it (5153)
-      match: ROUND_MATCH_MODE[room.room?.roomType ?? -1]
+      match: {
+        skipOpeningCountdown: room.isBotRoom && room.room?.players === 1 && room.isLeader,
+        ...(ROUND_MATCH_MODE[room.room?.roomType ?? -1]
         ? { mode: ROUND_MATCH_MODE[room.room!.roomType], roundLimit: ROUNDS[kt & 15] ?? 3, killLimit: 0, timeLimit: (TIMES_MIN[(kt >> 4) & 15] ?? 3) * 60, endScreen: Infinity }
-        : { killLimit: KILLS[kt & 15] ?? 60, timeLimit: (TIMES_MIN[(kt >> 4) & 15] ?? 10) * 60, endScreen: Infinity },
+        : { killLimit: KILLS[kt & 15] ?? 60, timeLimit: (TIMES_MIN[(kt >> 4) & 15] ?? 10) * 60, endScreen: Infinity }),
+      },
       onMatchEnd: () => { if (room.isLeader) room.timerSync(0); },
       onLeave: (reason) => {
         room.giveUp();
@@ -266,12 +269,12 @@ function playBattle(screen: LobbyScreenLike, net: PbBattleNet, room: RoomClient)
  * (every slot's weapons, character and head gear, the bots' weapon in an AI room) load behind the curtain (main.ts
  * prepareGame), so playBattle's startGame after STARTBATTLE + RESPAWN finds them ready.
  */
-async function prepareBattle(screen: LobbyScreenLike, room: RoomClient): Promise<void> {
+async function prepareBattle(screen: LobbyScreenLike, room: RoomClient, signal?: AbortSignal): Promise<void> {
   if (busy) return; // a game is still up (end screen): playBattle will not take this battle either
   const slot = room.mySlot;
   // the other slots' USER_EQUIPMENT 3667 comes right after the LOADING_START ack, which resolved first: let it land
   const others = room.slots.filter((s) => s.state >= 12 && s.slot !== slot && s.nick);
-  for (let t = 0; t < 1500 && others.some((s) => !room.equipAcks.has(s.slot)); t += 50) await new Promise((r) => setTimeout(r, 50));
+  for (let t = 0; t < 250 && others.some((s) => !room.equipAcks.has(s.slot)); t += 50) await new Promise((r) => setTimeout(r, 50));
   const player = screen.player;
   const team = (slot % 2) as 0 | 1;
   const e = player ? respawnEquipFor(player, slot, undefined, room.room?.weaponsFlag, room.room?.stage) : null; // what the first RESPAWN sends
@@ -288,6 +291,7 @@ async function prepareBattle(screen: LobbyScreenLike, room: RoomClient): Promise
     bomb: room.room?.roomType === ROOM_BOMB,
   };
   const [m] = await Promise.all([import("./main.ts"), loadMapIndex()]);
+  if (signal?.aborted) return;
   await m.prepareGame(mapFromRoomMapId(room.room?.mapId ?? 4), set, room.isBotRoom);
 }
 
@@ -320,7 +324,7 @@ function openLobby(session?: LobbyScreenOptions["session"]): void {
     else void loadMapIndex().then(() => openDevLauncher((map) => playLocal(screen, map)));
   });
   const onBattle = (net: PbBattleNet, room: RoomClient) => playBattle(screen, net, room);
-  setBattlePrep({ run: (room) => prepareBattle(screen, room), discard: () => void import("./main.ts").then((m) => m.discardPrepared()) });
+  setBattlePrep({ run: (room, signal) => prepareBattle(screen, room, signal), discard: () => void import("./main.ts").then((m) => m.discardPrepared()) });
   if (variant === "web" || !session) {
     screen = new LobbyScreen({ onPlay: () => playLocal(screen), onBattle, session });
   } else {

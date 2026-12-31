@@ -76,12 +76,24 @@ async function load(request, immutable) {
 
 self.addEventListener('install', event => event.waitUntil(self.skipWaiting()));
 self.addEventListener('activate', event => event.waitUntil(self.clients.claim()));
+// Coalesce identical static reads until headers arrive. Each consumer owns its stream.
+const inFlight = new Map();
+function sharedLoad(request, pathname) {
+  const key = JSON.stringify([request.url, request.credentials, request.mode, request.cache, [...request.headers]]);
+  const active = inFlight.get(key);
+  if (active) return active.then(({ response, saved }) => ({ response: response.clone(), saved }));
+  const task = load(new Request(request, { signal: null }), /\.[a-f0-9]{8,64}\.[a-z0-9]+$/i.test(pathname))
+    .finally(() => inFlight.delete(key));
+  inFlight.set(key, task);
+  return task;
+}
+
 self.addEventListener('fetch', event => {
   const { request } = event;
   if (request.method !== 'GET' || request.headers.has('range') || request.mode === 'navigate') return;
   const url = new URL(request.url);
   if (url.origin !== self.location.origin || !url.pathname.startsWith('/assets/')) return;
-  const task = load(request, /\.[a-f0-9]{8,64}\.[a-z0-9]+$/i.test(url.pathname));
+  const task = sharedLoad(request, url.pathname);
   event.respondWith(task.then(({ response }) => response));
   event.waitUntil(task.then(({ saved }) => saved));
 });

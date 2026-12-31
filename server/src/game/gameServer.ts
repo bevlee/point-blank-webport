@@ -267,7 +267,7 @@ function roomListEntry(r: RoomModel): Uint8Array {
 
 function handleGetRoomList(c: GameClient): void {
   const p = c.player;
-  if (!p || p.durationSince("roomList") < 1.0) return;
+  if (!p || (p.last.roomList !== undefined && p.durationSince("roomList") < 1.0)) return;
   const ch = c.channelOf(p);
   if (!ch) return;
   p.last.roomList = Date.now();

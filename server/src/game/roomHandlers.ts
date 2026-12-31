@@ -173,7 +173,7 @@ export function handleCreateRoom(c: GameClient, rd: PacketReader): void {
   const aiCount = rd.readC(), aiLevel = rd.readC(), aiType = rd.readC();
   const aiAllies = rd.remaining ? Math.min(7, rd.readC()) : 0;
   const p = c.player;
-  if (!p || p.durationSince("createRoom") < 4.0) return;
+  if (!p || (p.last.createRoom !== undefined && p.durationSince("createRoom") < 4.0)) return;
   const ch = c.channelOf(p);
   if (!(ch && p.nickname.length > 0 && !p.room)) return; // err 0x80000000 is set but never sent
   p.last.createRoom = Date.now();

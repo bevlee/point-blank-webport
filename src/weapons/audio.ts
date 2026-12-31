@@ -77,8 +77,10 @@ export class SfxCatalog {
   }
 
   async load(): Promise<void> {
-    this.index = await jsonOnce<SfxIndex>(`${this.base}/sfx/index.json`);
-    this.pb17 = await jsonOnce<Sfx2017>(`${this.base}/sfx/pb2017.json`).catch(() => null);
+    [this.index, this.pb17] = await Promise.all([
+      jsonOnce<SfxIndex>(`${this.base}/sfx/index.json`),
+      jsonOnce<Sfx2017>(`${this.base}/sfx/pb2017.json`).catch(() => null),
+    ]);
   }
   protected named(n: string | undefined): string | undefined {
     return n ? this.pb17?.files[n] : undefined;

@@ -119,5 +119,6 @@ export const GM_MARK = "GM";
 export const PLAYER_HELP = [
   "Commands: /w <nick> <text> whisper, /r <text> reply, /ping, /bloquear <nick>, /desbloquear <nick>.",
   "/denunciar <nick> <hack|chat> [details], /bug.",
+  ...(config.battleVotes ? ["/votekick <nick> <hack|chat>, /votelider [nick], /sim, /nao."] : []),
   "Use quotes around nicknames containing spaces. A unique nickname prefix is enough.",
 ];

@@ -196,6 +196,7 @@ export class RoomModel {
   udpServer: { host: string; port: number } | null = null;
   lastChangeTeam = Date.now();
   lastPingSync = Date.now();
+  kickedPlayersVote = new Set<bigint>();
   kickedPlayersHost = new Map<bigint, number>();
   /** last 5146 SENDPING array of each reporter slot (b[i] = ping of slot i, 255 = unknown): /ping (playerCommands.pingOf) reads them */
   pingReports = new Map<number, Uint8Array>();

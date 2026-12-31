@@ -222,6 +222,7 @@ export function handleJoinRoom(c: GameClient, rd: PacketReader): void {
   // cannot tell an invite from a forged packet, so it is dropped [desvio do C#,]
   if (r.password.length && pwd !== r.password && p.rank !== 53 && !p.isGM()) return c.session.send(rp.joinRoomAck(0x80001005, null, null));
   if (r.limit === 1 && r.state >= RoomState.COUNTDOWN && !p.isGM()) return c.session.send(rp.joinRoomAck(0x80001013, null, null));
+  if (r.kickedPlayersVote.has(p.playerId) && !p.isGM()) return c.session.send(rp.joinRoomAck(0x8000100c, null, null));
   const kicked = r.kickedPlayersHost.get(p.playerId);
   if (kicked !== undefined && !p.isGM() && (Date.now() - kicked) / 1000 < config.intervalEnterRoomAfterKickSeconds) {
     // C# sent only the announce, so the client waited for 3586 until its timeout; the join

@@ -7,6 +7,7 @@ import { installViewport } from "./ui/viewport.ts";
 installViewport(); // before any resize listener: portrait phones get the landscape page turned 90 degrees
 import "./net/errorRing.ts"; // last 20 console errors for the bug report (/bug)
 import { LobbyScreen, respawnEquipFor, type LobbyScreenOptions } from "./ui/lobbyScreen.ts";
+import { releaseSessionTab } from "./net/sessionTab.ts";
 import { enterPlayerSession } from "./ui/playerEntry.ts";
 import { installFullscreen } from "./ui/fullscreen.ts";
 import { openDevLauncher, resetDevParams, takeDevSaved } from "./ui/devLauncher.ts";
@@ -64,6 +65,7 @@ const ROUND_MATCH_MODE: Record<number, "BOMB" | "DESTROY" | "DEFENCE" | "ANNIHIL
 let busy = false; // a game is loading or running (one canvas at a time)
 
 function fatal(err: unknown): void {
+  releaseSessionTab();
   console.error(err);
   const hud = document.getElementById("hud");
   if (hud) hud.textContent = `Fatal error: ${err}`;

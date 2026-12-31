@@ -196,6 +196,7 @@ const RECONNECT_DELAYS_MS = [5500, 10000, 20000, 30000, 60000];
  *  idle kick (PB_IDLE_KICK_MIN) closes with "idle" and never reconnects by itself (Lobby2017.lost) */
 const RECONNECT_IDLE_MS = 10 * 60000;
 type BuyState = { currency: "gold" | "cash"; option: number; busy: boolean };
+import { releaseSessionTab } from "../../net/sessionTab.ts";
 type Msg = { text: string; onOk?: () => void; onCancel?: () => void };
 
 import { LoadoutStore } from "../equipment/LoadoutStore.ts";
@@ -1682,6 +1683,7 @@ Would you like to use this item now?`, onOk: () => void this.useBought(bought), 
   private kickDuplicate = false;
 
   private fail(e: unknown, onOk: () => void): void {
+    releaseSessionTab();
     this.loading = null;
     const text = e instanceof Error ? e.message : String(e);
     this.log.push(text);

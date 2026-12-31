@@ -106,6 +106,7 @@ export class RemoteActor implements Actor {
   private silencerSeen = false;
   /** current weapon's class carries a laser (WeaponDotLaser); resolved async off weapons.json + weaponfx.json */
   /** spawn protection length (s), set by game.ts from the match config; remaining time of the current one */
+  serverProtected?: () => boolean;
   protectTime = 0;
   private protectLeft = 0;
   private laserOn = false;
@@ -153,7 +154,7 @@ export class RemoteActor implements Actor {
     this.hp = s.hp;
     if (s.alive && !this.alive) {
       this.helmetLost = false; // respawned: the equipped helmet is back
-      this.protectLeft = this.protectTime; // spawn protection starts (Character.pef InvincibleTime)
+      this.protectLeft = this.serverProtected ? 0 : this.protectTime; // spawn protection starts (Character.pef InvincibleTime)
     }
     // firing drops the protection (same rule as the local player, game.ts)
     if (s.firing && s.alive) this.protectLeft = 0;
@@ -228,8 +229,11 @@ export class RemoteActor implements Actor {
   }
 
   update(dt: number): void {
+    if (!this.networkVisible) return;
+    this.visual.root.visible = true;
     this.protectLeft = Math.max(0, this.protectLeft - dt);
-    this.visual.setAlpha(this.alive ? spawnBlinkAlpha(this.protectLeft) : 1);
+    const blink = this.serverProtected ? (this.serverProtected() ? performance.now() / 1000 : 0) : this.protectLeft;
+    this.visual.setAlpha(this.alive ? spawnBlinkAlpha(blink) : 1);
     const k = Math.min(1, dt * 15);
     this.pos.lerp(this.target, k);
     let d = this.targetYaw - this.yawV;

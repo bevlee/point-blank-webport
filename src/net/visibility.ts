@@ -15,3 +15,16 @@ export function decodeVisibility(bytes: Uint8Array): VisibilityState | null { tr
 catch {
     return null;
 } }
+
+// Reliable, independent of pose interpolation. A separate opcode keeps older visibility decoders working.
+export const PROTECTION_STATE = 208;
+export function encodeProtection(mask: number): Uint8Array {
+  return new PacketWriter().writeC(PROTECTION_STATE).writeC(255).writeD(mask).toBytes();
+}
+export function decodeProtection(bytes: Uint8Array): number | null {
+  if (bytes.length !== 6 || bytes[0] !== PROTECTION_STATE || bytes[1] !== 255) return null;
+  const r = new PacketReader(bytes);
+  r.readH();
+  const mask = r.readD();
+  return mask < (1 << 18) ? mask : null;
+}

@@ -335,6 +335,7 @@ export class PbBattleNet implements NetAdapter {
     this.link.transport = () => t;
     const prevClose = this.link.onClose;
     this.link.onClose = (why) => { prevClose?.(why); this.onLinkClosed(why); };
+    this.link.onProtection = mask => { this.protectionMask = mask; };
     this.link.onVisibility = s=>{
       if(s.revision<=this.visibilityRevision)return;this.visibilityRevision=s.revision;
       const old=this.visibilityMask;this.visibilityMask=s.mask;
@@ -426,6 +427,10 @@ export class PbBattleNet implements NetAdapter {
     this.link.respawn = n & 0xff;
   }
 
+  private protectionMask = 0;
+  remoteProtected(id: string): boolean {
+    return !!(this.protectionMask & this.visibilityMask & (1 << Number(id.slice(4))));
+  }
   private visibilityMask=(1<<18)-1;private visibilityRevision=0;
   private visibilityCbs=new Set<(id:string,visible:boolean)=>void>();
   onRemoteVisibility(cb:(id:string,visible:boolean)=>void):()=>void{this.visibilityCbs.add(cb);for(let i=0;i<18;i++)cb(slotId(i),!!(this.visibilityMask&(1<<i)));return()=>this.visibilityCbs.delete(cb);}

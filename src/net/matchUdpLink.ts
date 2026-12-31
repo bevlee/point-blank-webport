@@ -1,4 +1,4 @@
-import {VISIBILITY_STATE,decodeVisibility,type VisibilityState} from "./visibility.ts";
+import {PROTECTION_STATE,decodeProtection,VISIBILITY_STATE,decodeVisibility,type VisibilityState} from "./visibility.ts";
 import {COMBAT_STATE,COMBAT_EVENT,decodeCombatState,decodeCombatEvent,type CombatState,type CombatEvent} from "./combat.ts";
 import { PROP_STATE, decodePropState, type PropState } from "./propState.ts";
 import { MOVE_STATE, decodeMovementState, type MovementState } from "./movement.ts";
@@ -29,6 +29,7 @@ export class MatchLink {
   rxPackets = 0;
   txPackets = 0;
   onActions: ((actions: ActionIn[], time: number) => void) | null = null;
+  onProtection: ((mask: number) => void) | null = null;
   onVisibility:((state:VisibilityState)=>void)|null=null;
   onCombat: ((state:CombatState)=>void)|null=null;
   onCombatEvent: ((event:CombatEvent)=>void)|null=null;
@@ -74,6 +75,11 @@ export class MatchLink {
       ws.onmessage = (data, _reliable, staleState) => {
         if (data.length < 2) return;
         const op = data[0];
+        if (op === PROTECTION_STATE) {
+          const mask = decodeProtection(data);
+          if (mask !== null) this.onProtection?.(mask);
+          return;
+        }
         if(op===VISIBILITY_STATE){const s=decodeVisibility(data);if(s)this.onVisibility?.(s);return;}
         if(op===COMBAT_STATE){const s=decodeCombatState(data);if(s)this.onCombat?.(s);return;}
         if(op===COMBAT_EVENT){const e=decodeCombatEvent(data);if(e)this.onCombatEvent?.(e);return;}

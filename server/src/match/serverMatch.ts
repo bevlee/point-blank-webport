@@ -1,6 +1,6 @@
 import { ServerDrops } from './serverDrops.ts';
 import { MatchVisibility } from "./matchVisibility.ts";
-import { encodeVisibility } from "../../../src/net/visibility.ts";
+import { encodeVisibility, encodeProtection } from "../../../src/net/visibility.ts";
 import { Vector3 } from "three";
 import { ServerArsenal } from "./serverArsenal.ts";
 import { CombatWeapons } from "./combatWeapons.ts";
@@ -91,7 +91,7 @@ class HostedMatch {
   drops:ServerDrops|null=null;
   visibility: MatchVisibility | null = null;
   readonly visibleProjectiles=new Map<number,Set<number>>();
-  readonly visibilityMasks=new Map<number,number>();
+  readonly visibilityMasks = new Map<number, { visible: number; protected: number }>();
   private visibilityRevision=0;
   roundNumber = 1;
   private readonly barefistOnly: boolean;
@@ -188,7 +188,22 @@ class HostedMatch {
   }
   publishVisibility():void {
     if(!this.visibility)return;
-    for(const p of this.peers.values()){const mask=this.visibility.mask(p.slot);if(this.visibilityMasks.get(p.id)===mask)continue;this.visibilityMasks.set(p.id,mask);p.connection.send(encodeVisibility({revision:++this.visibilityRevision,mask}),true);}
+    let protectedSlots = 0;
+    const now = Date.now();
+    for (const player of this.core.rooms[0]?.players ?? []) {
+      if (player?.client && !player.dead && player.protectedUntil > now) protectedSlots |= 1 << player.slot;
+    }
+    for (const p of this.peers.values()) {
+      const visible = this.visibility.mask(p.slot);
+      const protectedMask = visible & protectedSlots;
+      const old = this.visibilityMasks.get(p.id);
+      if (old?.visible !== visible)
+        p.connection.send(encodeVisibility({revision: ++this.visibilityRevision, mask: visible}), true);
+      if (old?.protected !== protectedMask)
+        p.connection.send(encodeProtection(protectedMask), true);
+      if (old?.visible !== visible || old.protected !== protectedMask)
+        this.visibilityMasks.set(p.id, { visible, protected: protectedMask });
+    }
   }
   private armCombat(slot:number,generation:number):void {
     const s=this.lastRespawn.get(slot);if(!s||!this.combat)return;

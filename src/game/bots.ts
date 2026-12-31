@@ -230,7 +230,7 @@ export class Bot implements Actor {
   }
 
   onDamaged(attacker: Actor | null, _dealt: number, _zone: HitZone): void {
-    if (!attacker || attacker === this || !this.alive) return;
+    if (!attacker || attacker === this || !this.alive || attacker.invulnUntil > this.host.now()) return;
     // Turn toward whoever shot us.
     if (!this.target || !this.targetVisible) {
       this.target = attacker;
@@ -403,6 +403,13 @@ export class Bot implements Actor {
   }
 
   private perceive(now: number): void {
+    if (this.target && this.target.invulnUntil > now) {
+      this.target = null;
+      this.targetVisible = false;
+      this.state = "patrol";
+      this.path = [];
+      this.direct = null;
+    }
     const eye = this.eye(_eye);
     const fx = -Math.sin(this.yawV), fz = -Math.cos(this.yawV);
     let best: Actor | null = null;
@@ -412,7 +419,7 @@ export class Bot implements Actor {
     const blind = this.blind(now);
     for (const a of this.host.actors()) {
       if (blind) break;
-      if (a === this || !a.alive || a.team === this.team) continue;
+      if (a === this || !a.alive || a.team === this.team || a.invulnUntil > now) continue;
       const p = chestPoint(a, _c);
       const dx = p.x - eye.x, dy = p.y - eye.y, dz = p.z - eye.z;
       const d = Math.hypot(dx, dy, dz);
@@ -437,7 +444,7 @@ export class Bot implements Actor {
     }
     if (best) {
       if (!this.targetVisible || best !== this.target) {
-        this.reaction = this.ai.pre; // AICharacter AttackTime_Pre: wait before the first shot
+        this.reaction = Math.max(this.ai.pre, 1.25 - this.skill); // reacquire after protection, even at close range
         this.aimHead = false; // no head aiming in the data: hits on the head come from Deviation only ([INFERIDO])
       }
       this.target = best;
@@ -581,17 +588,17 @@ export class Bot implements Actor {
     if (!nav) return -1;
     if (this.state === "investigate") return nav.nearest(this.lastSeen, 3);
     if (this.objective) return nav.nearest(this.objective, 3);
-    const r = Math.random();
-    if (r < 0.45) {
-      const spawns = this.host.enemySpawns(this.team);
-      if (spawns.length) return nav.nearest(spawns[Math.floor(Math.random() * spawns.length)].feet, 3);
-    }
-    // Random node, preferring ones not too close.
-    for (let i = 0; i < 6; i++) {
+    const enemy = this.host.enemySpawns(this.team);
+    let fallback = -1;
+    for (let i = 0; i < 8; i++) {
       const n = nav.randomNode();
-      if (n >= 0 && nav.pos(n, _c).distanceTo(me) > 15) return n;
+      if (n < 0) continue;
+      const pos = nav.pos(n, _c);
+      if (enemy.some(sp => sp.feet.distanceToSquared(pos) < 100)) continue;
+      if (pos.distanceTo(me) > 15) return n;
+      fallback = n;
     }
-    return nav.randomNode();
+    return fallback;
   }
 
   private nextWaypoint(me: THREE.Vector3, now: number, dt: number): THREE.Vector3 | null {
@@ -599,7 +606,7 @@ export class Bot implements Actor {
     if (!nav) {
       // No graph (test level): wander toward last-seen or enemy spawn directly.
       const sp = this.host.enemySpawns(this.team)[0];
-      return this.state === "investigate" ? this.lastSeen : sp ? sp.feet : null;
+      return this.state === "investigate" ? this.lastSeen : sp && sp.feet.distanceToSquared(me) > 100 ? sp.feet : null;
     }
     // at the objective: nothing left to walk (Game starts the hold)
     if (this.objective && this.state !== "investigate" && Math.hypot(this.objective.x - me.x, this.objective.z - me.z) < 1.0) return null;
@@ -618,7 +625,7 @@ export class Bot implements Actor {
         // instead of standing at the spawn for good
         this.repathIn = 1.5;
         if (!this.navWarned) { this.navWarned = true; console.warn(`[bot] ${this.id} (team ${this.team}) has no route: start node ${start}, goal node ${goal}`); }
-        this.direct = goal >= 0 ? nav.pos(goal, new THREE.Vector3()) : this.objective ? this.objective.clone() : this.host.enemySpawns(this.team)[0]?.feet.clone() ?? null;
+        this.direct = goal >= 0 ? nav.pos(goal, new THREE.Vector3()) : this.objective ? this.objective.clone() : null;
         return this.direct;
       }
       this.direct = null;

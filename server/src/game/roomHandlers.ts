@@ -623,6 +623,8 @@ export function handleStartBattle(c: GameClient): void {
  * RENDEZVOUS while its players spawned, and DEATH / TIMERSYNC (they need BATTLE) were ignored for the rest of the match. */
 const isOpeningSpawn = (r: RoomModel) => r.state >= RoomState.LOADING && r.state < RoomState.BATTLE;
 
+const soloTraining = (r: RoomModel) => r.isBotMode() && r.getAllPlayers().length === 1;
+
 function spawnReadyPlayers(r: RoomModel): void {
   const cdMode = r.thisModeHaveRounds() && [3, 5, 7, 9].includes(r.countdownIG);
   if (isOpeningSpawn(r) && !r.preMatchCD && cdMode && !r.isBotMode()) {
@@ -630,7 +632,7 @@ function spawnReadyPlayers(r: RoomModel): void {
     r.sendToPlayers(new Uint8Array([5275 & 0xff, 5275 >> 8, r.countdownIG]));
   }
   if (r.preMatchTimer) clearTimeout(r.preMatchTimer);
-  r.preMatchTimer = setTimeout(() => { r.preMatchTimer = null; executeSpawnReadyPlayers(r); }, r.countdownIG === 0 ? 0 : r.countdownIG * 1000 + 250);
+  r.preMatchTimer = setTimeout(() => { r.preMatchTimer = null; executeSpawnReadyPlayers(r); }, soloTraining(r) || r.countdownIG === 0 ? 0 : r.countdownIG * 1000 + 250);
 }
 
 const SPECTATE_TYPES: number[] = [RoomCondition.Bomb, RoomCondition.Annihilation, RoomCondition.Convoy, RoomCondition.Ace, RoomCondition.Glass];
@@ -656,7 +658,7 @@ function executeSpawnReadyPlayers(r: RoomModel): void {
   }
   r.updateSlotsInfo();
   const dinos = getDinossaurs(r, false, -1);
-  if (opening) { r.battleStart = r.isDinoMode() ? now + 5 * 60000 : now; r.matchStart = now;r.movementReadyAt=now+3000; setGameModeSpecificBars(r); matchStartTick(r.uniqueRoomId, r.seed); }
+  if (opening) { r.battleStart = r.isDinoMode() ? now + 5 * 60000 : now; r.matchStart = now; r.movementReadyAt = soloTraining(r) ? now : now + 3000; setGameModeSpecificBars(r); matchStartTick(r.uniqueRoomId, r.seed); }
   const b1 = rp.roundPreStartAck(r, dinos), b2 = rp.roundStartAck(r), b3 = rp.recordAck(r);
   let dinoFlag = false;
   for (const s of r.slots) {

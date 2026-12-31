@@ -664,14 +664,14 @@ export class RoomClient {
       .writeB(o.randomMaps ?? new Uint8Array(24)).writeC(o.cdFlag ?? 1).zeros(4).writeC(0).writeH(0)
       .writeS(o.password ?? "", 4).zeros(68).writeC(o.ai?.count ?? 0).writeC(o.ai?.level ?? 0).writeC(o.ai?.type ?? 0).writeC(o.ai?.allies ?? 0);
     this.ai = o.ai ? { count: o.ai.count, level: o.ai.level, allies: o.ai.allies } : null;
-    // Account ctor sets LastCreateRoom = now, so the server silently drops creates for 4 s after
-    // USER_ENTER (and 4 s after each create): retry a few times instead of failing.
+    // Repeated creates within four seconds of the previous creation are ignored.
+    // Retry after that cooldown if the first request got no acknowledgement.
     let r: PacketReader | null = null;
     for (let attempt = 0; attempt < 3 && !r; attempt++) {
       r = await this.request(RoomOp.ROOM_CREATE_REQ, w, RoomOp.ROOM_CREATE_ACK, 2000).catch(() => null);
       if (!r && attempt < 2) await new Promise((res) => setTimeout(res, 2500));
     }
-    if (!r) throw new Error("CREATE_ROOM: no response (server ignores requests within 4 s of joining/last create, while in a room, or without a nickname)");
+    if (!r) throw new Error("CREATE_ROOM: no response (server ignores requests within 4 s of the last create, while in a room, or without a nickname)");
     const idOrErr = r.readD();
     if (r.remaining < 246) throw new GameError("CREATE_ROOM", idOrErr);
     this.room = parseRoomInfoBlock(r);

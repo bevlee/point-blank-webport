@@ -24,13 +24,12 @@ import { sendBugReport, setBugContext, setBugOpener, startFpsProbe } from "../..
 import { defaultMenuUi, inventoryData, inventoryItems, isUnequippableSlot, shopData, shopOffers, type MenuUi } from "../screens/model.ts";
 import { WIRE_SLOT } from "./slotBadge.ts";
 import { S } from "../screens/strings.ts";
-import { UI_BASE } from "../ui/assets.ts";
+import { keepImage, UI_BASE } from "../ui/assets.ts";
 import { loadStrings, tOr } from "../ui/i18n.ts";
 import { loadItemNames, itemName } from "../state/itemNames.ts";
 import { loadWeaponSupport } from "../state/weaponSupport.ts";
 import { loadCharaSupport } from "../state/charaSupport.ts";
-import { loadCharaStats } from "../state/charaStats.ts";
-import { equipSlotOf } from "../state/itemInfo.ts";
+import { equipSlotOf, tabOf } from "../state/itemInfo.ts";
 import { GM_KEY, GmPanel } from "../../game/gmPanel.ts";
 import { priceIn } from "../state/ShopStore.ts";
 import { iconOf, loadIconIndex } from "../screens/icons.ts";
@@ -69,7 +68,6 @@ export interface Lobby2017Deps {
   onLocalPlay(map: MapId, bots: { botCount: number; botSkill: number }): void;
   /** Opções button: the shell opens the classic Option window (game/classicOptionWindow.ts) */
   onOptions?(): void;
-  onSelectLoadout?(): Promise<boolean>;
   persistCatalog?: boolean;
 }
 
@@ -196,9 +194,9 @@ const RECONNECT_DELAYS_MS = [5500, 10000, 20000, 30000, 60000];
  *  idle kick (PB_IDLE_KICK_MIN) closes with "idle" and never reconnects by itself (Lobby2017.lost) */
 const RECONNECT_IDLE_MS = 10 * 60000;
 type BuyState = { currency: "gold" | "cash"; option: number; busy: boolean };
-import { releaseSessionTab } from "../../net/sessionTab.ts";
 type Msg = { text: string; onOk?: () => void; onCancel?: () => void };
 
+import { releaseSessionTab } from "../../net/sessionTab.ts";
 import { LoadoutStore } from "../equipment/LoadoutStore.ts";
 
 export class Lobby2017 {
@@ -317,14 +315,22 @@ export class Lobby2017 {
   // ------------------------------------------------------------------------------------------ lifecycle
 
   async start(): Promise<void> {
-    await loadLobbyData();
     this.page = "connecting";
     this.busy = true;
     this.loading = T.loadConnect;
     this.say(`${S.waitState} (${this.deps.username})`);
     try {
-      await this.loginAuth();
-      await this.connectLobby();
+      const start = performance.now();
+      const timed = async (label: string, work: Promise<void>) => {
+        await work;
+        console.info(`[loading] ${label}: ${Math.round(performance.now() - start)} ms`);
+      };
+      await Promise.all([timed("menu data", loadLobbyData()), timed("authentication", this.loginAuth())]);
+      if (!this.disposed) {
+        const connecting = performance.now();
+        await this.connectLobby();
+        console.info(`[loading] game connection and channel: ${Math.round(performance.now() - connecting)} ms`);
+      }
     } catch (e) {
       this.busy = false;
       this.teardown();
@@ -337,10 +343,15 @@ export class Lobby2017 {
     const auth = (this.auth = new AuthClient(this.deps.serverUrl));
     const res = await auth.connectAndLogin({ token: this.deps.token, mac: this.deps.mac, width: 1024, height: 768 });
     if (!res.ok) throw new Error(`Login rejected: ${res.errorName}`);
+    this.lastAuthAt = performance.now();
     this.login = res;
-    try { this.authMeta = await auth.fetchMeta(); } catch (e) { this.authMeta = null; console.warn("[lobby2017] Auth meta failed", e); }
+    const [meta, servers] = await Promise.all([
+      auth.fetchMeta().catch((e) => { console.warn("[lobby2017] Auth meta failed", e); return null; }),
+      auth.getServers(),
+    ]);
+    this.authMeta = meta;
     this.peekCache = undefined; // a reconnect brings a fresh 2316..2453
-    this.servers = (await auth.getServers()).filter((s) => s.index > 0);
+    this.servers = servers.filter((s) => s.index > 0);
     auth.conn.onClose = (why) => this.lost(why);
   }
 
@@ -397,6 +408,7 @@ export class Lobby2017 {
     if (this.game) this.game.conn.onClose = null;
     this.game?.close();
     this.game = null;
+    this.roomListPending = null;
   }
 
   // ------------------------------------------------------------------------------------------ lobby connection
@@ -435,6 +447,7 @@ export class Lobby2017 {
     this.auth = null;
     const game = (this.game = new GameClient(gameTargetForServer(s), this.deps.serverUrl));
     await game.enter(login.username, login.playerId, s.index);
+    this.nextRoomListAt = 0; // first request is immediate, subsequent ones are throttled
     await game.selectChannel(channelId);
     await game.enterLobby();
     // only now: a close while entering fails the step above (its caller handles it), not a second time through lost()
@@ -457,7 +470,7 @@ export class Lobby2017 {
     const clan = (this.clanNet = new ClanClient(game.conn));
     this.offs.push(clan.on((ev) => (ev.type === "room-invite" ? this.onRoomInvite(ev.invite) : undefined)), () => { clan.dispose(); if (this.clanNet === clan) this.clanNet = null; });
     const session = (this.session = createMetaSession({ authMeta: this.authMeta, enterPushes: game.enterPushes, gameConn: game.conn, persistCatalog: this.deps.persistCatalog }));
-    this.offs.push(session.player.subscribe("*", () => this.draw()), session.shop.subscribe("*", () => this.draw()),
+    this.offs.push(session.player.subscribe("*", () => this.draw()), session.shop.subscribe("*", () => { if (this.page === "shop") this.draw(); }),
       session.lobby.subscribe("*", () => { this.loadingRooms = false; if (this.page === "lobby") this.draw(); }));
     const loadouts = this.loadouts = new LoadoutStore(session.player, this.deps.token);
     this.offs.push(loadouts.subscribe('change', () => this.draw()));
@@ -466,8 +479,30 @@ export class Lobby2017 {
     this.busy = false;
     this.loading = null;
     this.page = "lobby";
+    this.loadingRooms = true;
     this.say("Welcome to the lobby");
     this.startPolling();
+    // Room-list bootstrap also sends 1030. Finish it before listening for the shop's 1030.
+    void this.roomListPending?.then(() => {
+      if (this.session === session && !this.disposed && session.shop.status === "idle") this.warmShop(session);
+    });
+  }
+
+  private warmShop(session: MetaSession): void {
+    // The server sends the catalogue once per connection. Opening the shop while it loads
+    // sees the store's loading state and joins it. A failed warm-up is retried on entry.
+    void session.loadShop().then(() => {
+      if (this.session !== session || this.disposed || this.page !== "lobby") return;
+      // Warm the top of the default weapon list without pulling every atlas over a slow link.
+      const sheets = new Set<string>();
+      for (const offer of session.shop.offers) {
+        if (tabOf(offer.itemId) !== "weapon" || !offer.options.some(o => o.priceGold > 1)) continue;
+        const icon = iconOf(offer.itemId);
+        if (icon && icon.status !== "missing") sheets.add(icon.sheet);
+        if (sheets.size === 2) break;
+      }
+      for (const sheet of sheets) keepImage(`${UI_BASE}/${sheet}`);
+    }).catch((e) => console.warn("[lobby] shop preload", e));
   }
 
   /** The Auth (server list) or Game (lobby, room, battle) session closed under us. */
@@ -485,7 +520,7 @@ export class Lobby2017 {
     // the server dropped the session for inactivity (TcpSession.closeIdle, WS close 4000): never reconnect, even with
     // recent page input (mouse moves send no packet); OK goes back to the login, which asks for the account again
     if (why === "idle") { this.fail(new Error("Disconnected due to inactivity."), () => this.deps.onExit()); return; } // [RECRIADO] text
-    if (Date.now() - this.lastInput < RECONNECT_IDLE_MS) { void this.reconnect(to); return; }
+    if (Date.now() - this.lastInput < RECONNECT_IDLE_MS) { void this.reconnect(to, true); return; }
     // idle tab (the server's PB_IDLE_KICK_MIN, or nobody there): a timeout, not a hiccup: no reconnect, OK goes back to the login.
     // "upstream closed" = the server closed the session: an idle timeout there, or the server restarting
     const hint = /upstream closed/i.test(why) ? "\nConnection timed out or the server restarted." : "";
@@ -499,7 +534,7 @@ export class Lobby2017 {
    * Not in the original client, which only shows the disconnect popup. Gives up after RECONNECT_DELAYS_MS with
    * the original "could not connect" text, whose OK goes back to the account screen.
    */
-  private async reconnect(to: { server: number; channel: number; page: Page } | null): Promise<void> {
+  private async reconnect(to: { server: number; channel: number; page: Page } | null, connectionLost = false): Promise<void> {
     if (this.reconnecting || this.disposed) return;
     this.reconnecting = true;
     try {
@@ -513,7 +548,11 @@ export class Lobby2017 {
         this.busy = true;
         this.loading = T.loadConnect;
         this.say(S.waitState);
-        await new Promise((r) => setTimeout(r, ms)); // > the server's 5 s connect throttle per IP
+        // On a deliberate channel switch, time in the old session counts toward the
+        // five-second Auth throttle. Keep the retry backoff on failed connections.
+        const delay = !connectionLost && ms === RECONNECT_DELAYS_MS[0] && this.lastAuthAt !== null
+          ? Math.max(500, ms - (performance.now() - this.lastAuthAt)) : ms;
+        await new Promise((r) => setTimeout(r, delay));
         if (this.disposed) return;
         try {
           await this.loginAuth();
@@ -537,8 +576,12 @@ export class Lobby2017 {
   touch(): void { this.lastInput = Date.now(); }
   private lastInput = Date.now();
   private reconnecting = false;
+  private lastAuthAt: number | null = null;
 
   // ------------------------------------------------------------------------------------------ lobby
+
+  private nextRoomListAt = 0;
+  private roomListPending: ReturnType<GameClient["getRoomList"]> | null = null;
 
   startPolling(): void {
     this.stopPolling();
@@ -546,14 +589,23 @@ export class Lobby2017 {
     const tick = async () => {
       const g = this.game;
       if (gen !== this.pollGen || !g || !g.conn.isOpen || this.page !== "lobby" || this.roomScreen) return;
-      // The server ignores requests < 1s after connect/last request (no reply): short timeout, retry right after it
-      const page = await g.getRoomList(1200).catch(() => null);
+      // The server ignores requests < 1s after the last request (no reply): short timeout, retry right after it
+      // A quick menu round trip can restart polling before the previous reply arrives.
+      // Share its waiter so the new loop can apply that reply without a duplicate request.
+      if (!this.roomListPending) {
+        this.nextRoomListAt = performance.now() + 1000;
+        this.roomListPending = g.getRoomList(1200).catch(() => null).finally(() => {
+          if (this.game === g) this.roomListPending = null;
+        });
+      }
+      const page = await this.roomListPending;
       if (gen !== this.pollGen || this.game !== g || this.page !== "lobby" || this.roomScreen) return;
       if (page) this.session?.lobby.applyPage(page);
       this.poll = setTimeout(() => void tick(), page ? 1500 : 200);
     };
-    // first request: the server throttle counts from the connect (< 1s => dropped)
-    this.poll = setTimeout(() => void tick(), 1000);
+    const wait = this.roomListPending ? 0 : Math.ceil(this.nextRoomListAt - performance.now());
+    if (wait > 0) this.poll = setTimeout(() => void tick(), wait);
+    else void tick();
   }
   private pollGen = 0;
   private stopPolling(): void { this.pollGen++; if (this.poll) clearTimeout(this.poll); this.poll = null; }
@@ -1075,7 +1127,6 @@ export class Lobby2017 {
     this.busy = true; this.draw();
     try {
       if (this.loadouts && this.loadouts.status !== 'ready') throw new Error('Your loadouts have not loaded. Open Loadouts and retry.');
-      if (this.deps.onSelectLoadout && !await this.deps.onSelectLoadout()) return;
       if (this.session && this.loadouts) await this.loadouts.apply(this.session);
       if (start) await this.startBattle(room); else room.ready(chat.isGM && (this.gmObserve || room.mySlot >= 16) ? 2 : 0);
     } catch (e) { this.say(e instanceof Error ? e.message : String(e), true); }
@@ -1126,9 +1177,15 @@ export class Lobby2017 {
     this.menu = defaultMenuUi();
     this.buy = null;
     this.page = mode;
-    void loadCharaStats(`${UI_BASE.replace(/\/ui$/, "")}/config`).then(() => this.draw());
     s.notifyScreen(mode, true);
-    if (mode === "shop" && (s.shop.status === "idle" || s.shop.status === "error")) void s.loadShop().catch((e) => this.say(e instanceof Error ? e.message : String(e), true));
+    if (mode === "shop") {
+      const load = () => {
+        if (s === this.session && (s.shop.status === "idle" || s.shop.status === "error"))
+          void s.loadShop().catch((e) => this.say(e instanceof Error ? e.message : String(e), true));
+      };
+      if (this.roomListPending) void this.roomListPending.then(load);
+      else load();
+    }
     this.draw();
   }
 
@@ -1744,7 +1801,7 @@ Would you like to use this item now?`, onOk: () => void this.useBought(bought), 
 
   /** while a popup or the loading curtain is up, only these placement ids (and "hit" ids prefixed with one) take clicks */
   private modal(): string[] | null {
-    if (this.loading ?? (this.loadingRooms && this.page === "lobby" && !this.roomScreen)) return ["loading"];
+    if (this.loading) return ["loading"];
     if (this.msg) return ["popup"];
     if (this.missionDone) return ["mdone"];
     if (this.pwdPrompt) return ["pwd"];

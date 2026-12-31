@@ -205,6 +205,8 @@ export class MetaSession {
     return this.serial(async () => {
       const st = this.player.state;
       if (!st.loadout) throw new MetaError("Loadout has not arrived yet.");
+      if (KIT_SLOTS.every((_, i) => st.loadout!.equip[i]?.itemId === patch[i].itemId &&
+          st.loadout!.equip[i].objectId === patch[i].objectId)) return;
       await this.sendEquip(equipRequestFromLoadout(st.loadout, patch, st.charaInfo ?? undefined));
     });
   }

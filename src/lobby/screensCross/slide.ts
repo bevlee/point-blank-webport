@@ -166,8 +166,19 @@ export class CrossStage {
       if (!this.enabled.has(s)) this.sound("in");
       this.enabled.add(s);
       st.update(0, this.viewW, this.viewH);
-    } else if (phase && phaseSlides) { phase.slideIn(); this.sound("in"); }
+    } else if (phase && phaseSlides) {
+      // A snapped step disabled its parent. Resume it so the return slide can finish.
+      this.enabled.add(this.cur!);
+      phase.slideIn();
+      this.sound("in");
+    }
     this.step = s;
+  }
+
+  get animating(): boolean {
+    if (this.state !== 4 || this.next) return true;
+    for (const key of this.enabled) if (this.slides[key].state >= 2) return true;
+    return false;
   }
 
   /** one frame: the CStageReady switch, then the OnUpdate of every enabled node (OnSliding) */

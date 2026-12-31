@@ -307,7 +307,16 @@ if (params.has("playtest") || params.has("play") || location.hash === "#play") {
   openLobby();
 } else {
   // Resume this browser's guest or verified account; creating an account is optional.
-  void enterPlayerSession().then((session) => openLobby(session)).catch(fatal);
+  let started = performance.now();
+  void enterPlayerSession(() => {
+    started = performance.now();
+    if ((params.get("lobby") ?? getSettings().lobbyUi) !== "web") {
+      void import("./lobby/screensCross/app.ts").then(m => m.loadMenuLayout()).catch(() => {});
+    }
+  }).then((session) => {
+    console.info(`[loading] account session: ${Math.round(performance.now() - started)} ms`);
+    openLobby(session);
+  }).catch(fatal);
 }
 
 function openLobby(session?: LobbyScreenOptions["session"]): void {

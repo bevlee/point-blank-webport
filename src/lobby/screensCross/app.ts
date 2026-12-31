@@ -1,3 +1,4 @@
+import { stepper, difficultyPicker, botPresets, botDifficultyName } from "../../ui/fieldControls.ts";
 // Browser shell of the Point Blank Cross lobby: the Lobby2017 controller (core/controller.ts: state, stores and network,
 // no drawing) shown with the classic i3Gui windows of the Cross client (lobby/ui/i3Gui.ts). Pages: lobby (Ready_PhaseLobby lbRoomWin / lbInfoWin /
 // lbUserListWin / lbCreateWin), ready room (Ready_PhaseReadyRoom_New rrRoomWin), menu bar (Ready_MenuBar), join password
@@ -20,7 +21,7 @@ import type { PlayerStore } from "../state/PlayerStore.ts";
 import type { MissionClient } from "../../net/missionClient.ts";
 import type { MapId } from "../../config.ts";
 import { loadStrings } from "../ui/i18n.ts";
-import { AI_COUNT_MAX, AI_LEVEL_MAX, Lobby2017, modeGroups, modeStageChoices, randomDefaultMaps, stageChoices } from "../core/controller.ts";
+import { AI_ALLY_MAX, AI_COUNT_MAX, AI_LEVEL_MAX, Lobby2017, modeGroups, modeStageChoices, randomDefaultMaps, stageChoices } from "../core/controller.ts";
 import { CHAT_TABS, sortRooms, stageName, type Page } from "../core/model.ts";
 import { DEFAULT_KILLTIME, ROOM_MODES, conditionText, defaultKillTimeOf, killsText, modeIndex, modeLabel, modeText, roundsText, stepKillTime, timeText } from "../core/roomModes.ts";
 import { DEFAULT_WATCH, STAGE_PASSWORD, STAGE_RANDOM_MAP, WATCH, randomMapIds, randomMapMask, weaponChecksOf, weaponsFlagOf, type WeaponChecks } from "../core/roomRules.ts";
@@ -31,7 +32,7 @@ import { MatchRooms } from "./pages/matchRooms.ts";
 import { CrossPages } from "./pages/index.ts";
 import { nickCss, preloadWeaponStats, setIcon } from "./pages/common.ts";
 import { CROSS_SLIDE_WINDOWS, CrossStage, type CrossPhase, type CrossStep, type CrossTarget } from "./slide.ts";
-import { AI_GRADE_KEYS, CHAT_TAB, CLOCK_MODES, CROSS_CLICK, CROSS_HIDDEN, CROSS_PACKS, CROSS_SOUND, CROSS_TEXT, CROSS_WINDOWS, LEVEL_ICON, MAP_SHAPE, PC_CAFE_SHAPE, RECORD_WIN, ROOM_SELECT_SOUND, ROUND_WIN_MODES, SORT_COLUMN, LIST_MODE, infoMode, ANNOUNCE_SPEED, GAUGE_LEVELS, expBar, gaugeState, SPECIAL_WAR, STAGE_SHAPE, modeTag } from "./crossMap.ts";
+import { CHAT_TAB, CLOCK_MODES, CROSS_CLICK, CROSS_HIDDEN, CROSS_PACKS, CROSS_SOUND, CROSS_TEXT, CROSS_WINDOWS, LEVEL_ICON, MAP_SHAPE, PC_CAFE_SHAPE, RECORD_WIN, ROOM_SELECT_SOUND, ROUND_WIN_MODES, SORT_COLUMN, LIST_MODE, infoMode, ANNOUNCE_SPEED, GAUGE_LEVELS, expBar, gaugeState, SPECIAL_WAR, STAGE_SHAPE, modeTag } from "./crossMap.ts";
 import { mapFromRoomMapId, mapIndexEntry } from "../../config.ts";
 import { NICK_COLORS } from "../../game/battleChatModel.ts";
 import { markAtlas, paintMark } from "./clanMarkView.ts";
@@ -146,6 +147,8 @@ export class LobbyScreenCross {
   /** lbSpecialWarWin open (0x831520(1) / (0)) */
   private specialWar = false;
   private mapTop = 0;
+  private botPanel?: HTMLDivElement;
+  private botFields = new Map<"botCount" | "botAllies" | "aiLevel", ReturnType<typeof stepper>>();
   private diffPopup = false;
   private mapRows: HTMLElement[] = [];
   private diffRows: HTMLElement[] = [];
@@ -479,6 +482,26 @@ export class LobbyScreenCross {
     if (win) {
       win.el.style.left = `${win.node.x + ((1024 - win.node.w) >> 1) - 292}px`;
       win.el.style.top = `${win.node.y + ((768 - win.node.h) >> 1) - 207}px`;
+      // In bot rooms the weapon rules are fixed. Use that section for the team controls.
+      const panel = this.botPanel = document.createElement("div");
+      panel.className = "pb-bot-settings";
+      for (const [key, title, min, max] of [
+        ["botCount", "Enemy bots", 1, AI_COUNT_MAX],
+        ["botAllies", "Allied bots", 0, AI_ALLY_MAX],
+        ["aiLevel", "Difficulty", 1, AI_LEVEL_MAX],
+      ] as const) {
+        const change = (value: number) => {
+          const cr = c.create;
+          if (!cr || cr.busy || !ROOM_MODES[cr.mode].ai) return;
+          cr[key] = value;
+          c.draw();
+        };
+        const field = key === "aiLevel" ? difficultyPicker(change) : stepper(title, min, max, String, change);
+        this.botFields.set(key, field);
+        panel.append(field.row);
+      }
+      panel.hidden = true;
+      win.el.append(panel);
     }
     this.inputs.title = gui.edit("lbCreateTitleValue", { maxLength: 30, onInput: (v) => c.input("roomName", v) });
     this.inputs.pwd = gui.edit("lbCreatePasswordValue", { maxLength: 4, onInput: (v) => c.input("roomPassword", v) });
@@ -676,7 +699,7 @@ export class LobbyScreenCross {
     const room = () => { const r = this.ctl.roomScreen?.room; return r?.isLeader && (r.room?.state ?? 1) <= 1 && !this.ctl.busy ? r : null; };
     const ai = (count: number, level: number) => {
       const r = room();
-      if (r?.ai) r.changeRoomInfo({ ai: { count: Math.max(1, Math.min(AI_COUNT_MAX, count)), level: Math.max(1, Math.min(AI_LEVEL_MAX, level)) } });
+      if (r?.ai) r.changeRoomInfo({ ai: { count: Math.max(1, Math.min(AI_COUNT_MAX, count)), level: Math.max(1, Math.min(AI_LEVEL_MAX, level)), allies: r.ai.allies } });
     };
     const time = (d: number) => {
       const r = room();
@@ -823,10 +846,10 @@ export class LobbyScreenCross {
       gui.button("rrTrainingDifficultyCombo", () => { this.diffPopup = !this.diffPopup; this.paint(); }, leader),
     );
     const diff = gui.get("rrTrainingDifficultyPopup");
-    this.diffRows = this.popupRows("rrTrainingDifficultyPopup", diff ? Math.floor(diff.node.h / AI_LEVEL_MAX) : MAP_POPUP_ROW_H, 120, (i) => {
+    this.diffRows = this.popupRows("rrTrainingDifficultyPopup", diff ? Math.floor(diff.node.h / botPresets.length) : MAP_POPUP_ROW_H, 120, (i) => {
       this.diffPopup = false;
       const a = room()?.ai;
-      if (a && i < AI_LEVEL_MAX) ai(a.count, i + 1);
+      if (a && botPresets[i]) ai(a.count, botPresets[i].level);
       this.paint();
     });
   }
@@ -1368,13 +1391,18 @@ export class LobbyScreenCross {
     const md = ROOM_MODES[cr.mode], kt = cr.killTime, w = cr.weapons;
     if (this.inputs.pwd) this.inputs.pwd.disabled = !cr.passwordOn;
     gui.paintCheck("lbPasswordCheck", cr.passwordOn);
-    gui.setText("rrCreateModeValue", modeText(md));
+    gui.setText("rrCreateModeValue", md.ai ? "Bot match" : modeText(md));
+    gui.show("lbCreateLimit", !md.ai);
+    gui.show("lbCreateTeamBalance", !md.ai);
+    gui.show("rrCheckRandomMap", !md.ai);
+    if (this.botPanel) this.botPanel.hidden = !md.ai;
+    if (md.ai) for (const [key, field] of this.botFields) field.update(cr[key], cr.busy);
     gui.setText("rrCreateTypeValue", md.rounds ? roundsText(kt) : killsText(kt));
     gui.setText("rrCreateTimeValue", timeText(kt));
     gui.setText("rrCreateMap", cr.map?.name ?? "");
     // while the random map is on the map combo is hidden (0x8387c6)
     gui.paintCheck("rrCheckRandomMap", cr.randomMap);
-    gui.show("rrCreateMapCombo", !cr.randomMap);
+    gui.show("rrCreateMapCombo", !!md.ai || !cr.randomMap);
     // RandomMapWin (OnOpenPopup 0x8b11d0): MapCheck i + MapName i (stage name) for the mode's maps, the rest hidden
     const rm = cr.rm;
     gui.show("RandomMapWin", !!rm);
@@ -1560,9 +1588,8 @@ export class LobbyScreenCross {
     if (ai) {
       gui.setText("rrTrainingTimeValue", timeText(kt));
       gui.setText("rrTrainingEnemyValue", String(ai.count));
-      const grades = AI_GRADE_KEYS.map((k, i) => this.str(k, `${i + 1}`));
-      gui.setText("rrTrainingDifficultyValue", grades[ai.level - 1] ?? "");
-      if (this.diffPopup) this.fillRows(this.diffRows, grades, 0, ai.level - 1);
+      gui.setText("rrTrainingDifficultyValue", botDifficultyName(ai.level));
+      if (this.diffPopup) this.fillRows(this.diffRows, botPresets.map(p => p.name), 0, botPresets.findIndex(p => p.level === ai.level));
     }
   }
 

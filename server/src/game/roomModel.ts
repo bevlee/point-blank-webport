@@ -142,6 +142,7 @@ export const slotLeftHooks: ((r: RoomModel, slotId: number) => void)[] = [];
 
 // ---- RoomModel ---------------------------------------------------------------------------------------------------
 export interface RoomServices {
+  recordGunKills?: typeof import("./gunMissions.ts").recordGunKills;
   getAccount(pid: bigint): Account | null;
   send(a: Account, bytes: Uint8Array): void;
   /** AccountStatus.Method0: UPDATE accounts SET status */

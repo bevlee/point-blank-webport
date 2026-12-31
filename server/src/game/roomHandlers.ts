@@ -1,3 +1,5 @@
+import { missionForGun } from "../../../src/lobby/equipment/gunMissions.ts";
+import { pointCashAck } from "../auth/packets.ts";
 import {helmetDefenseOf} from "../../../src/game/actorEquip.ts";
 import { matchBombBlast } from "../match/serverMatch.ts";
 import { itemEffectsOf } from "../../../src/game/loadout.ts";
@@ -1625,6 +1627,20 @@ export function fromServerMatch(r: RoomModel, m: GameSyncOut): void {
     return !!v && ((v.state === SlotState.BATTLE && v.playerId > 0n) || matchIsBot(r.uniqueRoomId, r.seed, v.id)) && !(v.deathState & DeadEnum.Dead);
   });
   if (!frags.length) return;
+  // Only deaths confirmed by the hosted match count, including hosted bot opponents.
+  const mission = missionForGun(m.weaponId);
+  if (mission && r.state === RoomState.BATTLE && r.svc.recordGunKills && ks.playerId > 0n && ks.state === SlotState.BATTLE && !ks.specGM && !ks.spectator && matchWeapons(r).has(m.weaponId)) {
+    const player = r.svc.getAccount(ks.playerId);
+    const enemies = new Set(frags.filter(d =>
+      d.slot !== ks.id && (r.roomType === RoomCondition.FreeForAll || r.slots[d.slot].team !== ks.team)
+      && (!("headshots" in mission) || d.deathType === 3)
+    ).map(d => d.slot));
+    if (player && enemies.size) void r.svc.recordGunKills(player, mission, enemies.size).then(item => {
+      if (!item) return;
+      send(player, inventoryGetInfoAck(0, player, [item]));
+      send(player, pointCashAck(0, player));
+    }).catch(error => log(`Gun mission ${mission.id} failed: ${String(error)}`));
+  }
   const [kx, ky, kz] = m.killerPos;
   const k: rp.FragInfo = {
     killingType: 0, killsCount: frags.length, killerIdx: ks.id, weapon: m.weaponId, x: kx, y: ky, z: kz, flag: 0, unk: 0, score: 0,

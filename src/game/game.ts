@@ -27,6 +27,8 @@ import { EscMenu } from "./escMenu";
 import { BattleSocial } from "./battleSocial";
 import { AwayTimer, awayRearm } from "./awayChecker";
 import { AwayNotice } from "./awayNotice";
+
+const AWAY_KICK_ENABLED = false;
 import { charaIsFemale, radioVoiceOf } from "./charGender";
 import { HitColliders } from "./hitColliders";
 import { blastPoints, rayVsActor } from "./hitbox";
@@ -442,7 +444,7 @@ export class Game implements BotHost {
       });
       this.wireSocialMenu();
     }
-    if (this.onLeave) {
+    if (AWAY_KICK_ENABLED && this.onLeave) {
       AwayNotice.create(document.getElementById("app") ?? document.body).then((n) => {
         if (this.escAbort.signal.aborted) { n.dispose(); return; }
         this.awayNotice = n;
@@ -2120,7 +2122,7 @@ export class Game implements BotHost {
     const clockDt = Math.min(Math.max(wallDt, dt), 10);
     this.time += clockDt;
     this.match.update(clockDt);
-    this.updateAway(clockDt);
+    if (AWAY_KICK_ENABLED) this.updateAway(clockDt);
 
     this.updateBomb(dt);
     this.ambient?.update(dt, this.me.alive ? this.me.feet(this._w) : null);

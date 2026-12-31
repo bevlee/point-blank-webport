@@ -1,3 +1,4 @@
+import { closeGunMissions } from "./pages/gunMissions.ts";
 import { stepper, difficultyPicker, botPresets, botDifficultyName } from "../../ui/fieldControls.ts";
 // Browser shell of the Point Blank Cross lobby: the Lobby2017 controller (core/controller.ts: state, stores and network,
 // no drawing) shown with the classic i3Gui windows of the Cross client (lobby/ui/i3Gui.ts). Pages: lobby (Ready_PhaseLobby lbRoomWin / lbInfoWin /
@@ -212,7 +213,7 @@ export class LobbyScreenCross {
       username: opts.session.username,
       token: opts.session.token,
       render: () => { this.paint(); this.syncBgm(); },
-      onBattle: (net, room) => { this.bgm?.pause(); opts.onBattle(net, room); },
+      onBattle: (net, room) => { closeGunMissions(); this.bgm?.pause(); opts.onBattle(net, room); },
       onLocalPlay: (map, bots) => { this.bgm?.pause(); opts.onLocalPlay(map, bots); },
       onOptions: () => { void this.openOptions(); },
       onExit: () => { this.bgm?.pause(); this.ctl.dispose(); clearSession(); allowLeave(); location.reload(); },

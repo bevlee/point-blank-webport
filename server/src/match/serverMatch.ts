@@ -360,7 +360,7 @@ export function handleMatch(ws: WebSocket, url: URL, log: (msg: string) => void)
     let msg: { t?: unknown; ticket?: unknown } | null = null;
     try { msg = isBinary ? null : JSON.parse(String(raw)); } catch { /* refused below */ }
     let rtt: number | undefined;
-    const connection: MatchPeerConnection = { kind: 'websocket', send: data => { if (ws.readyState === ws.OPEN) ws.send(data); }, close: (code, reason) => closeWith(ws, code, reason), rttMs: () => rtt };
+    const connection: MatchPeerConnection = { kind: 'websocket', send: (data, reliable) => { if (ws.readyState === ws.OPEN && (reliable || ws.bufferedAmount < 16384)) ws.send(data); }, close: (code, reason) => closeWith(ws, code, reason), rttMs: () => rtt };
     const link = admitMatchPeer(key, slot, msg?.t === "auth" ? msg.ticket : null, connection, log);
     if (!link) return;
     ws.send(JSON.stringify({ t: "ready" }));

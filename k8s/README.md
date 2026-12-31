@@ -88,3 +88,14 @@ Normal source builds copy the bootstrap script through the main Dockerfile.
 The private asset archive now includes the required NStation prop metadata and billboard models/textures. Its pinned SHA-256 is `da5aa2a72be528d8f17b13579d847aa78016ccb233ee3fbc0f77a9677a73a3f3`; scoped read access is in Secret `pb-authority-assets-20261124`. The original `pb-object-assets` Secret and archive remain available for rollback. No database migration was required.
 
 The exact image/archive pair passed a temporary Kubernetes runtime preflight. HTTP/readiness/origin checks and authenticated production WebTransport movement, ammo, prop-state and server-bot checks passed. The temporary verification pod, QA room and QA account were removed. Future application rollouts must preserve the current live WebTransport environment and mounts as well as this asset pin; compare the rendered Deployment against the live one before applying it.
+
+### Production WebTransport prerequisites
+
+Both Skaffold builds target `https://pb-wt.bevsoft.com/match-wt`. The existing
+`pb-webtransport` UDP load balancer selects `app=pb` and forwards UDP 443 to
+8443 with local external traffic policy. Its OCI network annotations and DNS
+are managed outside the application rollout. Keep that service in place.
+The existing `pb-webtransport` Certificate in namespace `pb` uses the
+`pb-webtransport` ClusterIssuer for `pb-wt.bevsoft.com`. Confirm that the
+certificate is Ready and `pb-webtransport-tls` exists before deploying.
+The backend mounts that secret read-only and requires it at startup.

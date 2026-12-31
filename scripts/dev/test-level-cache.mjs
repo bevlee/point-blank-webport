@@ -2,11 +2,11 @@
 // Level cache smoke (src/levelCache.ts + realLevel.ts + mapProps.ts), no browser: the second match on the same map must not
 // load the visual / collision / prop GLBs again, props start intact in it, and another map releases the first.
 //
-//   node scripts/dev/test-level-cache.mjs [map]     (default downtown: breakable glass props)
+//   node scripts/dev/test-level-cache.mjs [map]     (default nstation: breakable billboard)
 import './lib/nodeTs.mjs';
 import assert from 'node:assert/strict';
 
-const MAP = process.argv[2] ?? 'downtown', OTHER = MAP === 'nstation' ? 'downtown' : 'nstation';
+const MAP = process.argv[2] ?? 'nstation', OTHER = MAP === 'nstation' ? 'library' : 'nstation';
 const { installNodeEnv, buildNodeLevel, glbLoader } = await import('../../src/game/dev/navLevel.node.ts');
 const { levelCacheStats } = await import('../../src/levelCache.ts');
 const { currentMapProps } = await import('../../src/game/mapProps.ts');
@@ -25,9 +25,12 @@ assert.ok(props1 && props1.props.some((p) => p.def.breakable), `${MAP} has break
 const colliders1 = n(a.world);
 const breakable = props1.props.filter((p) => p.def.breakable && p.life !== null);
 const victim = breakable[0];
+const originalHandles = victim.colliders.map(c => c.handle);
 const lifeBefore = victim.life, collidersBefore = victim.colliders.length;
 props1.breakIndex(victim.index);
 assert.ok(victim.broken, 'the prop broke in match 1');
+// Some props replace an intact box with a broken box, so collider counts can stay the same.
+for (const handle of originalHandles) assert.ok(!victim.colliders.some(c => c.handle === handle), 'the intact collider was removed');
 a.world.step();
 const broken1 = n(a.world);
 console.log(`match 1 (cold): ${loads1} loads, ${ms1.toFixed(0)} ms, ${colliders1} colliders, prop ${victim.name} broken -> ${broken1}`);
@@ -48,8 +51,6 @@ assert.equal(props2.props.filter((p) => p.broken).length, 0, 'no prop starts bro
 assert.equal(n(b.world), colliders1, 'same collider count as a cold build');
 assert.notEqual(b.world, a.world);
 assert.notEqual(b.level.visualGroup, a.level.visualGroup, 'own node tree per match');
-// the broken prop of match 1 did not leak into the shared geometry: its model is the cached one and visible in match 2
-assert.ok(broken1 !== colliders1 || victim.def.collision?.kind !== 'boxes', 'break changed the colliders of match 1');
 console.log(`match 2 (cached): 0 loads, ${ms2.toFixed(0)} ms (cold ${ms1.toFixed(0)} ms), props intact, ${n(b.world)} colliders`);
 
 // match 3: reset path still works on a cached level
@@ -60,7 +61,16 @@ assert.equal(v2.colliders.length, collidersBefore);
 
 // another map releases the first: coming back loads again
 const rel0 = levelCacheStats.releases;
+const { prefetchRoomLevel } = await import('../../src/realLevel.ts');
+const { setCompressedTextureSupport } = await import('../../src/render/compressedTex.ts');
+setCompressedTextureSupport({ extensions: { has: () => true } });
+const beforeWarm = loader.loads.length;
+await Promise.all([prefetchRoomLevel(OTHER, loader), prefetchRoomLevel(OTHER, loader)]);
+assert.equal(loader.loads.length - beforeWarm, 2, 'concurrent prefetch shares visual and collision GLBs');
+assert.equal(levelCacheStats.releases, rel0, 'the room prefetch did not evict the live level');
+const prefetched = loader.loads.length;
 await buildNodeLevel(OTHER, loader);
+assert.ok(!loader.loads.slice(prefetched).some(url => /\/(visual|collision)\.glb$/.test(url)), 'battle reused room GLBs');
 assert.equal(levelCacheStats.releases, rel0 + 1, 'the previous map was released');
 const loads3 = loader.loads.length;
 await buildNodeLevel(MAP, loader);

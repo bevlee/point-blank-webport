@@ -47,3 +47,35 @@ for (const channelType of [1, 4]) {
     done(f);
   });
 }
+
+test("solo training skips the hidden countdown, shared rooms retain it", t => {
+  for (const count of [1, 2]) {
+    const f = battleRoom(count), r = f.room;
+    Object.assign(r, { stage: 2, roomType: 4, state: RoomState.PRE_BATTLE, leader: 0, countdownIG: 3 });
+    r.buildRoomInfo = () => Uint8Array.of(0x11, 0x0e);
+    for (let i = 0; i < count; i++) {
+      r.slots[i].state = SlotState.PRESTART;
+      r.slots[i].playerId = f.accounts[i].playerId;
+    }
+    const timer = t.mock.method(globalThis, "setTimeout");
+    try {
+      for (let i = 0; i < count; i++) startBattle(f, i);
+      assert(spawnScheduled(f));
+      assert.equal(timer.mock.calls.at(-1)?.arguments[1], count === 1 ? 0 : 3250);
+    } finally { done(f); timer.mock.restore(); }
+  }
+});
+
+test("solo bot movement opens at match start", t => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const f = battleRoom(1), r = f.room;
+  Object.assign(r, { stage: 2, roomType: 4, state: RoomState.PRE_BATTLE, leader: 0, countdownIG: 3 });
+  r.buildRoomInfo = () => Uint8Array.of(0x11, 0x0e);
+  r.slots[0].state = SlotState.PRESTART;
+  r.slots[0].playerId = f.accounts[0].playerId;
+  startBattle(f, 0);
+  t.mock.timers.tick(1);
+  assert.equal(r.state, RoomState.BATTLE);
+  assert(r.matchStart > 0);
+  assert.equal(r.movementReadyAt, r.matchStart);
+});

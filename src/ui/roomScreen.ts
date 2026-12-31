@@ -9,7 +9,7 @@ import { defaultServerUrl } from "../net/connection.ts";
 import { watchRespawnEquip, type RespawnAckSource } from "../game/charEquip.ts";
 import { setBattleProgress } from "../game/battleLoading.ts";
 import { discardBattlePrep, runBattlePrep } from "../game/battlePrep.ts";
-import { AVAILABLE_MAPS, MAP_LABELS, loadMapIndex, mapIndexEntry } from "../config.ts";
+import { AVAILABLE_MAPS, MAP_LABELS, loadMapIndex, mapFromRoomMapId, mapIndexEntry } from "../config.ts";
 import { RoomCountdown, type Rgba } from "./roomCountdown.ts";
 import { playUiSound } from "./uiClick.ts";
 import { tOr } from "../lobby/ui/i18n.ts";
@@ -128,6 +128,8 @@ export class RoomScreen {
   private startAbort: AbortController | null = null;
   /** the room's start countdown (5126); driven by cdTick while it counts */
   readonly countdown: RoomCountdown;
+  private roomMapId?: number;
+  private warmTimer?: ReturnType<typeof setTimeout>;
   private cdTick: ReturnType<typeof setInterval> | null = null;
 
   private constructor(game: GameClient, host: RoomScreenHost) {
@@ -204,6 +206,8 @@ export class RoomScreen {
   }
 
   dispose(): void {
+    this.roomMapId = undefined;
+    clearTimeout(this.warmTimer);
     this.stopCountdown();
     this.stopNet();
     this.room.dispose();
@@ -234,9 +238,25 @@ export class RoomScreen {
     this.countdown.reset();
   }
 
+  /** Debounce host map changes. A random or unknown map has no safe prefetch target. */
+  private warmMap(id: number): void {
+    if (this.roomMapId === id) return;
+    this.roomMapId = id;
+    clearTimeout(this.warmTimer);
+    this.warmTimer = setTimeout(() => {
+      if (this.phase !== "room") return;
+      void Promise.all([loadMapIndex(), import("../main.ts")]).then(([, game]) => {
+        if (this.phase !== "room" || this.roomMapId !== id) return;
+        const map = mapFromRoomMapId(id);
+        if (mapIndexEntry(map)?.mapId === id && AVAILABLE_MAPS.includes(map)) return game.warmRoomMap(map, () => this.phase === "room" && this.roomMapId === id);
+      }).catch(() => {}); // speculative only, a failed asset is retried by buildRealLevel
+    }, 100);
+  }
+
   private draw(): void {
     const r = this.room;
     const info = r.room;
+    if (info && this.phase === "room") this.warmMap(info.mapId);
     const cols = [0, 1].map((team) => {
       const rows = r.slots.filter((s) => s.slot % 2 === team && s.slot < (info?.slotCount ?? 16)).map((s) =>
         el("tr", {},
@@ -304,7 +324,7 @@ export class RoomScreen {
       if (!r.isLeader) await this.waitRoomState(RoomState.RENDEZVOUS, 15000, attempt.signal); // leader's LOADING_START sets the UDP server
       current();
       // map, renderer and the match assets of every slot (USER_EQUIPMENT 3667 arrived with LOADING_START) load now, behind the curtain
-      await runBattlePrep(r, PREP_CAP_MS);
+      const prepared = runBattlePrep(r, PREP_CAP_MS, attempt.signal);
       current();
       this.host.status("Preparing the match...");
       const ep = await r.preStart();
@@ -323,7 +343,7 @@ export class RoomScreen {
       this.host.loading?.(BATTLE_CAPTION.connect);
       setBattleProgress(0.93);
       this.host.status("Connecting to the match host...");
-      await net.connect();
+      await Promise.all([net.connect(), prepared]);
       current();
       const started = new Promise<void>((res, rej) => {
         const cleanup = () => { clearTimeout(t); r.onBattleStart = null; attempt.signal.removeEventListener("abort", cancelled); };
@@ -346,6 +366,7 @@ export class RoomScreen {
       this.host.onBattle?.(net, r);
     } catch (e) {
       if (attempt.signal.aborted) return; // a previous start must not overwrite the next room or its loading state
+      attempt.abort();
       discardBattlePrep();
       r.giveUp(); // [RECRIADO] release the server's loading/battle seat before allowing a retry
       this.host.loading?.(null);

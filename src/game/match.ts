@@ -10,6 +10,7 @@ export interface MatchConfig {
   killLimit: number;
   timeLimit: number; // seconds
   countdown: number; // freeze before each round
+  skipOpeningCountdown?: boolean;
   respawnDelay: number;
   spawnProtect: number;
   endScreen: number; // seconds the result screen stays up before the next round
@@ -131,7 +132,8 @@ export class Match {
   update(dt: number): void {
     if (this.paused && this.phase === "live") return;
     this.phaseTime += dt;
-    if (this.phase === "countdown" && this.phaseTime >= this.cfg.countdown) this.setPhase("live");
+    const freeze = this.cfg.skipOpeningCountdown && this.round === 1 ? 0 : this.cfg.countdown;
+    if (this.phase === "countdown" && this.phaseTime >= freeze) this.setPhase("live");
     else if (this.phase === "live" && this.phaseTime >= this.cfg.timeLimit) this.end();
     else if (this.phase === "ended" && this.phaseTime >= this.cfg.endScreen) this.nextRound();
   }

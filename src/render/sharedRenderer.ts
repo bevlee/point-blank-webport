@@ -17,7 +17,7 @@ let sharedAA = true;
 export const rendererStats = { created: 0, reused: 0, dropped: 0 };
 
 /** The session's renderer: created on the first match, kept afterwards. A lost context or too many reuses make a new one. */
-export function acquireRenderer(): THREE.WebGLRenderer {
+export function acquireRenderer(countMatch = true): THREE.WebGLRenderer {
   if (shared && (uses >= RENDERER_MAX_REUSE || shared.getContext().isContextLost() || sharedAA !== getSettings().antialias)) dropRenderer();
   installTracker();
   if (shared) rendererStats.reused++;
@@ -26,7 +26,7 @@ export function acquireRenderer(): THREE.WebGLRenderer {
     uses = 0;
     rendererStats.created++;
   }
-  uses++;
+  if (countMatch) uses++;
   return shared;
 }
 

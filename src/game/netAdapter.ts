@@ -87,13 +87,17 @@ export interface HitEvent {
   dealt?: number;
 }
 
+export interface DeathImpact { dir: Vec3; blast: boolean; weaponId: number }
+
 /** The server-hosted match's HP of the local player (EVENTS_ACTION HpSync), with the death when it reached 0. */
 export interface ServerHpEvent {
+  impact?: DeathImpact;
   hp: number;
   death?: { killerId: string | null; headshot: boolean };
 }
 
 export interface KillEvent {
+  impact?: DeathImpact;
   killerId: string | null;
   victimId: string;
   weapon: string;

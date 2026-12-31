@@ -36,7 +36,7 @@ import { botPerf } from "./perf";
 import type { Input } from "./input";
 import { Match, matchConfigFromUrl, type MatchConfig, type MatchPhase } from "./match";
 import { NavGraph } from "./navGraph";
-import { LocalNetAdapter, type DroppedSyncEvent, type HitEvent, type KillEvent, type NetAdapter, type PlayerState, type ThrowEvent, type WeaponDropEvent } from "./netAdapter";
+import { type DeathImpact, LocalNetAdapter, type DroppedSyncEvent, type HitEvent, type KillEvent, type NetAdapter, type PlayerState, type ThrowEvent, type WeaponDropEvent } from "./netAdapter";
 import type { LiveGrenade } from "../weapons/grenade";
 import { DropVisuals } from "./drops";
 import { RadioHud } from "./radioHud";
@@ -809,7 +809,13 @@ export class Game implements BotHost {
   }
 
   private applyHit(attacker: Actor, target: Actor, weapon: string, base: number, pen: number, zone: HitZone, falloff: number, point: THREE.Vector3, preScaled = false, from?: THREE.Vector3, explosion?: boolean): void {
-    if(this.net.sendCombat)return;
+    if (this.net.sendCombat) {
+      if (attacker === this.me && target instanceof RemoteActor && target.team !== attacker.team && !explosion && base > 0) {
+        const reacted = target.reactToHit(this.hitDir(attacker, target), true);
+        if (this.tracedVictims.has(target.id)) this.tracedVictims.set(target.id, reacted);
+      }
+      return;
+    }
     this.noteDeathHit(attacker, target, weapon, base, zone, point, from, explosion);
     // where the shot started (the server-hosted match checks it): the bullet's / blast's own origin, else the shooter's eye
     const o = from ?? attacker.eye(new THREE.Vector3());
@@ -880,7 +886,7 @@ export class Game implements BotHost {
     return soundTerrainOf(hit?.collider.handle);
   }
 
-  private onDeath(victim: Actor, killer: Actor | null, weapon: string, headshot: boolean): void {
+  private onDeath(victim: Actor, killer: Actor | null, weapon: string, headshot: boolean, impact?: DeathImpact): void {
     victim.alive = false;
     victim.hp = 0;
     this.match.registerKill({ killer, victim, weapon, headshot, time: this.time });
@@ -902,7 +908,7 @@ export class Game implements BotHost {
       this.player.setCollisionEnabled(false);
       this.deathYaw = this.player.yaw;
       this.deathPitch = -0.35;
-      this.spawnCorpse(killer, weapon, headshot);
+      this.spawnCorpse(killer, weapon, headshot, impact);
       this.deathBlendT = 0;
       const ev: KillEvent = { killerId: killer?.id ?? null, victimId: victim.id, weapon, headshot, t: performance.now() };
       this.net.sendKill(ev);
@@ -917,7 +923,7 @@ export class Game implements BotHost {
    * way the remotes die (RemoteActor.playDeath). Its bones carry the death camera (deathCam). Killed by nobody (fall, C4,
    * debug): the clip picks the front.
    */
-  private spawnCorpse(killer: Actor | null, weapon: string, headshot: boolean): void {
+  private spawnCorpse(killer: Actor | null, weapon: string, headshot: boolean, impact?: DeathImpact): void {
     this.dropCorpse();
     const feet = this.me.feet(new THREE.Vector3());
     const c = createCharVisual(this.me.team, { itemId: this.localChara, equipActor: this.net.localId });
@@ -925,12 +931,13 @@ export class Game implements BotHost {
     this.corpseYaw = this.player.yaw;
     c.update(0, { pos: feet, yaw: this.corpseYaw, pitch: 0, crouch: false, grounded: true, alive: true });
     const point = this.me.eye(new THREE.Vector3());
-    let dir: THREE.Vector3 | null = killer && killer !== this.me ? point.clone().sub(killer.eye(new THREE.Vector3())) : null;
+    let dir: THREE.Vector3 | null = impact ? new THREE.Vector3(...impact.dir) : killer && killer !== this.me ? point.clone().sub(killer.eye(new THREE.Vector3())) : null;
     if (dir && dir.lengthSq() > 1e-8) dir.normalize();
     else dir = null;
-    if (dir) {
+    if (dir || impact) {
+      dir ??= new THREE.Vector3(0, 1, 0);
       const st = this.pbWeapons()?.db.find(weapon);
-      c.noteHit({ dir, point, head: headshot, damage: st?.damage ?? 0, classType: st?.classType ?? 0, explosion: st?.family === "GRENADE" || weapon === "C4" });
+      c.noteHit({ dir, point, head: headshot, damage: st?.damage ?? 0, classType: st?.classType ?? 0, explosion: impact?.blast ?? (st?.family === "GRENADE" || weapon === "C4") });
     }
     c.die(dir ?? undefined, false);
     this.scene.add(c.root);
@@ -1812,7 +1819,13 @@ export class Game implements BotHost {
     this.weapons.onFire((e) => {
       const kind=this.pbWeapons()?.current()?.family==='GRENADE'?'throw':'fire';
       const dir=e.dirs[0],yaw=dir?Math.atan2(-dir.x,-dir.z):this.player.yaw,pitch=dir?Math.asin(Math.max(-1,Math.min(1,dir.y))):this.player.pitch;
-      this.net.sendCombat?.(kind==='throw'?{kind:'throw',yaw,pitch}:{kind:'fire',yaw,pitch,heavy:!!e.heavy});
+      const seq = this.net.sendCombat?.(kind==='throw'?{kind:'throw',yaw,pitch}:{kind:'fire',yaw,pitch,heavy:!!e.heavy});
+      // WeaponSystem traces all pellets synchronously before emitting fire.
+      if (seq && this.tracedVictims.size) {
+        this.predictedHits.set(seq, this.tracedVictims);
+        if (this.predictedHits.size > 128) this.predictedHits.delete(this.predictedHits.keys().next().value!);
+        this.tracedVictims = new Map();
+      } else this.tracedVictims.clear();
       this.firing = true;
       this.lastFire.set(this.me.id, this.time);
       this.lastHeavy = !!e.heavy;
@@ -1826,6 +1839,7 @@ export class Game implements BotHost {
       const target = e.hit.actorId ? this.actorById(e.hit.actorId) : null;
       if (target && e.hit.zone) {
         // a hit without a bullet id (knife) must drop the old bullet, else a later kill reads as Piercing Shot
+        if (this.net.sendCombat && e.shot !== undefined && !e.explosion) this.tracedVictims.set(target.id, false);
         this.shotKills.hit(target.id, e.shot, !!e.explosion);
         const falloff = e.final ? 1 : rangeFalloff(e.hit.distance, e.range, e.dpdRate);
         this.applyHit(this.me, target, e.weapon, e.damage, e.helmetPenetrate, e.hit.zone, falloff, e.hit.point, !!e.final, e.from, e.explosion);
@@ -1834,10 +1848,30 @@ export class Game implements BotHost {
   }
 
   private serverProjectiles=new Map<number,ReturnType<NonNullable<ReturnType<Game['pbWeapons']>>['spawnGrenade']>>();
+  private drawnDeaths = new Set<string>();
+  private tracedVictims = new Map<string, boolean>();
+  private predictedHits = new Map<number, Map<string, boolean>>();
   private lastCombatWeapon=0;
   private combatEvent(e:CombatEvent):void {
     const ws=this.pbWeapons();if(!ws)return;
-    if(e.kind==='hit'){this.match.addDamage(this.me.id,e.damage);this.hud.hitmarker(e.killed?'kill':e.head&&e.damage>0?'head':'hit');return;}
+    if (e.kind === 'hit') {
+      const victim = this.remotes.get(`slot${e.victim}`);
+      // The server may hit a rewound target that the local trace missed.
+      const predicted = victim && e.shotSeq ? this.predictedHits.get(e.shotSeq)?.get(victim.id) : undefined;
+      if (victim?.networkVisible && e.damage > 0 && predicted === undefined) {
+        const at = victim.eye(new THREE.Vector3());
+        if (!e.head) at.lerp(victim.feet(new THREE.Vector3()), .27);
+        ws.effects.blood(at, this.hitDir(this.me, victim));
+      }
+      if (victim && e.killed) {
+        if (victim.alive) this.noteDeathHit(this.me, victim, "", e.damage, e.head ? "head" : "torso", victim.eye(new THREE.Vector3()), null, false);
+        victim.alive = false;
+      }
+      else if (victim && !predicted && e.damage > 0) victim.reactToHit(this.hitDir(this.me, victim), false);
+      this.match.addDamage(this.me.id, e.damage);
+      this.hud.hitmarker(e.killed ? 'kill' : e.head && e.damage > 0 ? 'head' : 'hit');
+      return;
+    }
     if(e.kind==='flash'){localFlash.start(e.duration);return;}
     if(e.kind==='shot'){if(e.slot!==Number(this.me.id.replace('slot','')))ws.worldShot(e.weapon,new THREE.Vector3(...e.origin),new THREE.Vector3(...e.end),null);return;}
     const pos=new THREE.Vector3(...e.pos),vel=new THREE.Vector3(...e.vel);
@@ -1852,7 +1886,13 @@ export class Game implements BotHost {
   private wireNet(): void {
     if (this.net.mode === "local") return;
     const ws=this.pbWeapons();if(ws){ws.serverOwned=!!this.net.sendCombat;ws.onServerTrigger=()=>this.net.sendCombat?.({kind:'trigger'});}
-    this.net.onRemoteVisibility?.((id,on)=>{const r=this.remotes.get(id);if(!r)return;r.setNetworkVisible(on);if(on)this.hitColliders.add(r);else this.hitColliders.remove(id);});
+    this.net.onRemoteVisibility?.((id, on) => {
+      const remote = this.remotes.get(id);
+      if (!remote) return;
+      remote.setNetworkVisible(on);
+      // onVisualChanged restores colliders once the first fresh snapshot arrives.
+      if (!remote.networkVisible) this.hitColliders.remove(id);
+    });
     this.net.onCombat?.(s=>this.pbWeapons()?.applyServerState(s));
     this.net.onCombatEvent?.(e=>this.combatEvent(e));
     this.net.onRemoteState((s: PlayerState) => {
@@ -1992,7 +2032,7 @@ export class Game implements BotHost {
       const by = e.death.killerId ? this.actorById(e.death.killerId) : null;
       const weapon = this.lastServerHitBy && (!by || this.lastServerHitBy.attacker === by) ? this.lastServerHitBy.weapon : "";
       this.lastServerHitBy = null;
-      this.onDeath(this.me, by, weapon, e.death.headshot);
+      this.onDeath(this.me, by, this.pbWeapons()?.db.def(e.impact?.weaponId ?? 0)?.name ?? weapon, e.death.headshot, e.impact);
     });
     const pw = this.pbWeapons();
     // medical kit (WeaponSystem.updateHeal): the local character is a target while hurt, a hit heals it up to max HP
@@ -2054,8 +2094,15 @@ export class Game implements BotHost {
     this.net.onRemoteKill((e) => {
       const victim = this.actorById(e.victimId);
       if (!victim || victim === this.me) return;
+      const killer = e.killerId ? this.actorById(e.killerId) : null;
+      const st = this.pbWeapons()?.db.find(e.weapon);
+      const dir = e.impact ? new THREE.Vector3(...e.impact.dir) : this.hitDir(killer, victim);
+      const direction = dir && Number.isFinite(dir.lengthSq()) && dir.lengthSq() > 0 ? dir.normalize() : new THREE.Vector3(0, 1, 0);
+      victim.noteHit?.({ dir: direction, point: victim.eye(new THREE.Vector3()), head: e.headshot,
+        damage: st?.damage ?? 0, classType: st?.classType ?? 0,
+        explosion: e.impact?.blast ?? (st?.family === "GRENADE" || e.weapon === "C4") });
       victim.alive = false;
-      this.match.registerKill({ killer: e.killerId ? this.actorById(e.killerId) : null, victim, weapon: e.weapon, headshot: e.headshot, time: this.time });
+      this.match.registerKill({ killer, victim, weapon: e.weapon, headshot: e.headshot, time: this.time });
     });
   }
 
@@ -2279,7 +2326,14 @@ export class Game implements BotHost {
         }
       }
     }
-    for (const r of this.remotes.values()) {if(r.networkVisible)r.update(dt);else r.setNetworkVisible(false);}
+    for (const r of this.remotes.values()) {
+      r.update(dt);
+      if (r.alive || !r.networkVisible) this.drawnDeaths.delete(r.id);
+      else if (!this.drawnDeaths.has(r.id)) {
+        this.drawnDeaths.add(r.id);
+        this.net.deathFrame?.(r.id);
+      }
+    }
     perfBots.loop += performance.now() - tBots;
 
     // Dropped weapons: lifetime / fall, and the automatic pick-up search (0xa11f40, every 0.25 s)

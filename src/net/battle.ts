@@ -747,13 +747,13 @@ export class PbBattleNet implements NetAdapter {
       // the server-hosted match's HP sync of our own slot (EVENTS_ACTION type 2): the authoritative HP, and the death at 0
       if (a.slot === me && a.hp !== undefined && (a.flags === Ev.HpSync || a.flags === (Ev.HpSync | Ev.GetWeaponForHost))) {
         const k = a.death?.killerSlot;
-        const ev: ServerHpEvent = { hp: a.hp, ...(a.death ? { death: { killerId: k === undefined || k >= 18 ? null : slotId(k), headshot: a.death.deathType === CHARA_DEATH_HEADSHOT } } : {}) };
+        const ev: ServerHpEvent = { hp: a.hp, ...(a.death ? { impact: a.death, death: { killerId: k === undefined || k >= 18 ? null : slotId(k), headshot: a.death.deathType === CHARA_DEATH_HEADSHOT } } : {}) };
         for (const cb of this.serverHpCbs) cb(ev);
       }
       if (a.slot === me && !a.death && !a.hits) continue;
       if (a.death) {
         const killer = a.death.killerSlot;
-        this.emitKill({ killerId: killer === 255 ? null : slotId(killer), victimId: slotId(a.slot), weapon: "", headshot: a.death.hitPart === PART_HEAD, t: now });
+        this.emitKill({ killerId: killer === 255 ? null : slotId(killer), victimId: slotId(a.slot), weapon: a.death.weaponId ? weaponName(a.death.weaponId) : "", impact: a.death, headshot: a.death.hitPart === PART_HEAD || a.death.deathType === CHARA_DEATH_HEADSHOT, t: now });
       }
       if (a.hits) {
         for (const h of a.hits) {

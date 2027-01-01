@@ -314,7 +314,12 @@ export class PbBattleNet implements NetAdapter {
     for (const r of opts.roster) this.roster.set(r.slot, r);
     this.sendIntervalMs = 1000 / (opts.sendHz ?? 25);
     this.fixedDelay = opts.interpDelayMs;
-    this.link.onActions = (actions) => this.onActions(actions);
+    this.link.onKillPreview = action => {
+      if (action.slot !== this.link.session.slot && !(this.visibilityMask & (1 << action.slot))) return false;
+      this.onActions([action]);
+      return true;
+    };
+    this.link.onActions = (actions, _time, skipKill) => this.onActions(actions, skipKill);
     this.room = opts.room ?? null;
     if (this.room) {
       const room = this.room;
@@ -733,7 +738,7 @@ export class PbBattleNet implements NetAdapter {
 
   // ------------------------------------------------------------------ incoming
 
-  private onActions(actions: ActionIn[]): void {
+  private onActions(actions: ActionIn[], skipKill = false): void {
     const now = Date.now();
     const me = this.link.session.slot;
     for (const a of actions) {
@@ -776,7 +781,7 @@ export class PbBattleNet implements NetAdapter {
         for (const cb of this.serverHpCbs) cb(ev);
       }
       if (a.slot === me && !a.death && !a.hits) continue;
-      if (a.death) {
+      if (a.death && !skipKill) {
         const killer = a.death.killerSlot;
         this.emitKill({ killerId: killer === 255 ? null : slotId(killer), victimId: slotId(a.slot), weapon: a.death.weaponId ? weaponName(a.death.weaponId) : "", impact: a.death, headshot: a.death.hitPart === PART_HEAD || a.death.deathType === CHARA_DEATH_HEADSHOT, t: now });
       }

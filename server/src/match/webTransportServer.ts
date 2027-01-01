@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { Http3Server, type WebTransportSession } from '@fails-components/webtransport';
 import { admitMatchPeer, type MatchPeerLink } from './serverMatch.ts';
-import { encodeMatchFrame, readMatchFrames } from '../../../src/net/webTransportFrames.ts';
+import { encodeMatchFrame, readMatchFrames, killPreview } from '../../../src/net/webTransportFrames.ts';
 import { encodeRemotePoses, MAX_REMOTE_POSES_BYTES } from '../../../src/net/remotePoses.ts';
 import { MOVE_STATE, type MovementState } from '../../../src/net/movement.ts';
 import { MovementQueue } from './movementQueue.ts';
@@ -120,7 +120,7 @@ async function serveSession(session: WebTransportSession, url: URL, log: (messag
       sendRemote: claims.remotePoses === true && session.datagrams.maxDatagramSize >= MAX_REMOTE_POSES_BYTES + 4 ? sendRemote : undefined,
       kind: 'webtransport', rttMs: () => rtt,
       close,
-      send(data, reliable) {
+      send(data, reliable, death) {
         if (done) return;
         const wire = sequence.encode(data);
         if (!reliable && wire.length <= session.datagrams.maxDatagramSize) {
@@ -131,6 +131,11 @@ async function serveSession(session: WebTransportSession, url: URL, log: (messag
         if (!reliable && queued) return;
         const frame = encodeMatchFrame({ kind: 'packet', data: wire });
         if (queued + frame.length > 512 * 1024) { close(1008, 'SLOW_READER'); return; }
+        // Send only the recipient's already-filtered death record. The ordered
+        // stream still owns HP and supplies the kill if this datagram is lost.
+        if (death && claims.killPreview === true && wire.length + 4 <= session.datagrams.maxDatagramSize) {
+          void datagrams.write(killPreview(wire)).catch(() => {});
+        }
         queued += frame.length;
         void streamWriter.write(frame).catch(() => close(1011, 'WRITE_FAILED')).finally(() => { queued -= frame.length; });
       },

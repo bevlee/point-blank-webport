@@ -66,7 +66,7 @@ export const matchHooks: {
 export interface MatchPeerConnection {
   readonly kind: 'websocket' | 'webtransport';
   sendRemote?(state: MovementState): void;
-  send(data: Uint8Array, reliable: boolean): void;
+  send(data: Uint8Array, reliable: boolean, death?: boolean): void;
   close(code: number, reason: string): void;
   /** the link's smoothed round trip (ms), undefined = not measured yet / not measurable */
   rttMs?(): number | undefined;
@@ -108,9 +108,9 @@ class HostedMatch {
       : null;
     this.core = new MatchCore({
       receivesPvp: peer => !peer.startsWith("bot:"),
-      send: (peer, d, reliable) => {
+      send: (peer, d, reliable, death) => {
         const p = this.peers.get(Number(peer.slice(1)));
-        p?.connection.send(d, reliable);
+        p?.connection.send(d, reliable, death);
       },
       game: (m) => { if(m.t==="sabotage")for(const o of this.core.rooms[0]?.objects??[])if(o.life===0)this.movement?.props?.objective(o.id); this.bots?.onGame(m); matchHooks.game?.(key, m); },
       log: (l) => log(`match ${key}: ${l}`),

@@ -17,7 +17,10 @@ const MAX_QUEUED_RELIABLE = 512 * 1024;
 
 export class WebTransportMatch implements MatchTransport {
   onopen: (() => void) | null = null;
-  onmessage: ((data: Uint8Array, reliable: boolean, staleState?: boolean) => void) | null = null;
+  onmessage: MatchTransport['onmessage'] = null;
+  onKillPreview?: (data: Uint8Array) => boolean;
+  private streamSequence = 0;
+  private previews = new Set<number>();
   onclose: ((reason: string) => void) | null = null;
   onerror: ((error: Error) => void) | null = null;
   private ready = false;
@@ -63,7 +66,7 @@ export class WebTransportMatch implements MatchTransport {
       transport.reliable = stream.writable.getWriter();
       transport.datagram = transport.session.datagrams.writable.getWriter();
       const frames = readMatchFrames(stream.readable);
-      await transport.reliable.write(encodeMatchFrame({ kind: 'control', data: new TextEncoder().encode(JSON.stringify({ t: 'auth', ticket: session.signalTicket, protocol: 'pb-match-v2', remotePoses: true })) }));
+      await transport.reliable.write(encodeMatchFrame({ kind: 'control', data: new TextEncoder().encode(JSON.stringify({ t: 'auth', ticket: session.signalTicket, protocol: 'pb-match-v2', remotePoses: true, killPreview: true })) }));
       const first = await frames.next();
       if (first.done || first.value.kind !== 'control') throw new Error('WebTransport authentication failed');
       const message = decodeMatchControl(first.value.data);
@@ -110,7 +113,13 @@ export class WebTransportMatch implements MatchTransport {
     try {
       for await (const frame of frames) {
         if (this.done) return;
-        if (frame.kind === 'packet') { const packet = this.sequence.decode(frame.data, true); if (packet) this.onmessage?.(packet.data, true, packet.staleState); }
+        if (frame.kind === 'packet') {
+          const packet = this.sequence.decode(frame.data, true);
+          if (!packet) continue;
+          this.streamSequence = new DataView(frame.data.buffer, frame.data.byteOffset).getUint32(0);
+          const notified = this.previews.delete(this.streamSequence);
+          this.onmessage?.(packet.data, true, packet.staleState, notified);
+        }
         else {
           const message = decodeMatchControl(frame.data);
           if (message.t !== 'close') throw new Error('unexpected match control');
@@ -126,6 +135,17 @@ export class WebTransportMatch implements MatchTransport {
       while (!this.done) {
         const { done, value } = await reader.read();
         if (done) { this.finish('WebTransport datagrams ended'); return; }
+        // Preview packets must not advance the ordinary datagram watermark.
+        if (value.length >= 9 && value.length <= MAX_MATCH_PACKET + 8) {
+          const view = new DataView(value.buffer, value.byteOffset, value.byteLength);
+          if (view.getUint32(0) === 0) {
+            const id = view.getUint32(4);
+            if (id > this.streamSequence && !this.previews.has(id) && this.previews.size < 64 && !this.done) {
+              if (this.onKillPreview?.(value.slice(8))) this.previews.add(id);
+            }
+            continue;
+          }
+        }
         const packet = this.sequence.decode(value, false);
         if (!this.done && packet) this.onmessage?.(packet.data, false, packet.staleState);
       }

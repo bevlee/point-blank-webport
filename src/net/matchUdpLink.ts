@@ -31,7 +31,8 @@ export class MatchLink {
   clock = new ShotClock();
   rxPackets = 0;
   txPackets = 0;
-  onActions: ((actions: ActionIn[], time: number) => void) | null = null;
+  onKillPreview?: (action: ActionIn) => boolean;
+  onActions: ((actions: ActionIn[], time: number, skipKill?: boolean) => void) | null = null;
   onProtection: ((mask: number) => void) | null = null;
   onVisibility:((state:VisibilityState)=>void)|null=null;
   onCombat: ((state:CombatState)=>void)|null=null;
@@ -76,7 +77,17 @@ export class MatchLink {
         reject(new Error(`match: link closed before CONNECT (${reason})`)); // no-op once resolved
         this.onClose?.(reason);
       };
-      ws.onmessage = (data, _reliable, staleState) => {
+      ws.onKillPreview = data => {
+        if (ws !== this.ws || !this.onKillPreview) return false;
+        const dec = decodeServerGameData(data);
+        if (!dec) return false;
+        const deaths = decodeActions(dec.actions).filter(a => a.death);
+        if (deaths.length !== 1) return false;
+        // Only the kill notification may overtake ordered HP and other actions.
+        const { slot, death } = deaths[0];
+        return this.onKillPreview({ slot, death, flags: 0 });
+      };
+      ws.onmessage = (data, _reliable, staleState, killNotified) => {
         if (ws !== this.ws) return;
         if (data.length < 2) return;
         const op = data[0];
@@ -114,7 +125,7 @@ export class MatchLink {
           this.rxPackets++;
           const actions = decodeActions(dec.actions);
           if (staleState) for (const action of actions) delete action.posRot;
-          this.onActions?.(actions, dec.header.time);
+          this.onActions?.(actions, dec.header.time, killNotified);
         } else if (op !== MatchOp.PING && op !== MatchOp.CONNECT) {
           console.debug(`[match] << op ${op} (${readHeader(data).length}b)`);
         }

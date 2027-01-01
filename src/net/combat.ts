@@ -3,6 +3,7 @@ export const COMBAT_INPUT = 204, COMBAT_STATE = 205, COMBAT_EVENT = 206;
 export type CombatAction = {
     kind: 'fire';
     bufferMs?: number;
+    firedAt?: number;
     yaw: number;
     pitch: number;
     heavy: boolean;
@@ -88,7 +89,10 @@ export function encodeCombatRequest(s: CombatRequest): Uint8Array {
         w.writeC(2).writeD(a.weapon);
     else
         w.writeC(a.kind === 'reload' ? 3 : 5);
-    if (a.kind === 'fire' && a.bufferMs !== undefined) w.writeC(a.bufferMs);
+    if (a.kind === 'fire' && a.bufferMs !== undefined) {
+        w.writeC(a.bufferMs);
+        if (a.firedAt !== undefined) w.writeD(a.firedAt);
+    }
     return w.toBytes();
 }
 export function decodeCombatRequest(bytes: Uint8Array): CombatRequest | null {
@@ -118,10 +122,11 @@ export function decodeCombatRequest(bytes: Uint8Array): CombatRequest | null {
             action = { kind: 'trigger' };
         else
             return null;
-        if (action.kind === 'fire' && r.remaining === 1) {
+        if (action.kind === 'fire' && (r.remaining === 1 || r.remaining === 5)) {
             const delay = r.readC();
             if (delay < 20 || delay > 120) return null;
             action.bufferMs = delay;
+            if (r.remaining) action.firedAt = r.readD();
         }
         return r.remaining === 0 ? {
             slot, generation, seq, action

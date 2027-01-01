@@ -1,3 +1,4 @@
+import { CLOCK_OP, ShotClock } from "./combatTiming.ts";
 import {PROTECTION_STATE,decodeProtection,VISIBILITY_STATE,decodeVisibility,type VisibilityState} from "./visibility.ts";
 import {COMBAT_STATE,COMBAT_EVENT,decodeCombatState,decodeCombatEvent,type CombatState,type CombatEvent} from "./combat.ts";
 import { PROP_STATE, decodePropState, type PropState } from "./propState.ts";
@@ -26,6 +27,7 @@ export class MatchLink {
   respawn = 0;
   round = 0;
   connected = false;
+  clock = new ShotClock();
   rxPackets = 0;
   txPackets = 0;
   onActions: ((actions: ActionIn[], time: number) => void) | null = null;
@@ -52,6 +54,7 @@ export class MatchLink {
   open(timeoutMs = 8000): Promise<void> {
     return new Promise((resolve, reject) => {
       if (!this.transport) { reject(new Error("match: no transport (server match not opened)")); return; }
+      this.clock = new ShotClock();
       const ws = (this.ws = this.transport());
       let retry: ReturnType<typeof setInterval> | null = null;
       const timer = setTimeout(() => {
@@ -73,8 +76,10 @@ export class MatchLink {
         this.onClose?.(reason);
       };
       ws.onmessage = (data, _reliable, staleState) => {
+        if (ws !== this.ws) return;
         if (data.length < 2) return;
         const op = data[0];
+        if (op === CLOCK_OP) { this.clock.accept(data, this.session.slot, performance.now()); return; }
         if (op === PROTECTION_STATE) {
           const mask = decodeProtection(data);
           if (mask !== null) this.onProtection?.(mask);
@@ -89,7 +94,12 @@ export class MatchLink {
           this.connected = true;
           clearTimeout(timer);
           if (retry) clearInterval(retry);
-          this.pingTimer = setInterval(() => this.raw(buildPing(this.session.slot, this.session.accountId, this.session, this.time()), false), 3000);
+          const probe = () => this.raw(this.clock.probe(this.session.slot, performance.now()), true);
+          probe();
+          this.pingTimer = setInterval(() => {
+            this.raw(buildPing(this.session.slot, this.session.accountId, this.session, this.time()), false);
+            probe();
+          }, 3000);
           resolve();
           return;
         }

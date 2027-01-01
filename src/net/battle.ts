@@ -393,7 +393,7 @@ export class PbBattleNet implements NetAdapter {
       if (previous && (s.generation < previous.generation || s.generation === previous.generation && s.tick <= previous.tick)) return;
       if (previous && s.generation !== previous.generation) this.deathUntil.delete(s.slot);
       this.movementStates.set(s.slot, s);
-      if (s.slot === this.link.session.slot) { this.motionBuffer.sample(performance.now()); for (const cb of this.movementCbs) cb(s); }
+      if (s.slot === this.link.session.slot) { this.motionBuffer.sample(performance.now(), previous ? s.tick - previous.tick : 3); for (const cb of this.movementCbs) cb(s); }
       else {
         const flags = s.state[6], crouch = !!(flags & 2), moving = Math.hypot(s.state[3], s.state[5]) > .1;
         const previousAction = this.movementActions.get(s.slot);
@@ -420,6 +420,7 @@ export class PbBattleNet implements NetAdapter {
    *  re-arms the slot from its last RESPAWN (serverMatch.ts attach). 4003 (kicked) / 4004 (left the battle) end it for good. */
   private startReconnect(why: string): void {
     if (/^400[345] /.test(why)) { console.warn(`[match] link closed for good: ${why}`); return; }
+    this.motionBuffer = new MotionBuffer();
     this.reconnecting = true;this.combatPending=[];this.combatState=null;
     console.warn(`[match] link to the server lost (${why}); reconnecting`);
     const deadline = Date.now() + 60000;
@@ -481,8 +482,14 @@ export class PbBattleNet implements NetAdapter {
     const s=this.combatState;if(!s||this.combatPending.length>=128)return;
     const seq=++this.combatSeq;this.combatPending.push({seq,action});
     if (action.kind === 'fire') {
-      action = { ...action, bufferMs: Math.max(20, Math.min(120, Math.round(this.interpDelayMs))) };
-      this.shotTimes.set(seq, performance.now());
+      const now = performance.now();
+      const firedAt = this.link.clock.stamp(now);
+      action = { kind: 'fire', yaw: action.yaw, pitch: action.pitch, heavy: action.heavy };
+      if (firedAt !== undefined) {
+        action.firedAt = firedAt;
+        action.bufferMs = Math.max(20, Math.min(120, Math.round(this.interpDelayMs)));
+      }
+      this.shotTimes.set(seq, now);
       if (this.shotTimes.size > 128) this.shotTimes.delete(this.shotTimes.keys().next().value!);
     }
     this.link.sendRaw(encodeCombatRequest({slot:this.link.session.slot,generation:s.generation,seq,action}),true);

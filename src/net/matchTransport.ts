@@ -2,8 +2,10 @@
 
 export interface MatchTransport {
   onopen: (() => void) | null;
+  /** Return true only when the early death notice was consumed. */
+  onKillPreview?: (data: Uint8Array) => boolean;
   /** Whether this frame must be delivered reliably. */
-  onmessage: ((data: Uint8Array, reliable: boolean, staleState?: boolean) => void) | null;
+  onmessage: ((data: Uint8Array, reliable: boolean, staleState?: boolean, killNotified?: boolean) => void) | null;
   onclose: ((reason: string) => void) | null;
   onerror: ((err: Error) => void) | null;
   readonly isOpen: boolean;

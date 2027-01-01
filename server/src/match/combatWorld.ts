@@ -201,7 +201,7 @@ export class CombatWorld {
             blocked = this.core.random() > (w.penetrate + (fx.bulletPenetrateUp ?? 0)) / target.helmetDefense;
             target.helmetDefense = 0;
         }
-        const dealt = blocked ? 0 : this.core.serverHit(slot, victim, w.id, this.bulletDamage(w, heavy, head, distance, range, thickness, fx, title), head);
+        const dealt = blocked ? 0 : this.core.serverHit(slot, victim, w.id, this.bulletDamage(w, heavy, head, distance, range, thickness, fx, title), head, false, false, { dir: [dir.x, dir.y, dir.z], blast: false });
         if (dealt > 0 || blocked)
             this.emit({ kind: 'hit', slot, victim, ...(shotSeq ? { shotSeq } : {}), damage: dealt, head, killed: !!target?.dead }, true);
     }
@@ -374,7 +374,7 @@ export class CombatWorld {
                 ikDist: ik.distanceTo(at), rootDist: ik.distanceTo(at), headClear: scene.clear([at.x, at.y, at.z], [head.x, head.y, head.z]), ikClear: scene.clear([at.x, at.y, at.z], [ik.x, ik.y, ik.z])
             });
             for (const h of hits)
-                this.core.serverHit(slot, p.slot, weapon, h.damage, false, true, allTeams);
+                this.core.serverHit(slot, p.slot, weapon, h.damage, false, true, allTeams, { dir: [ik.x - at.x, ik.y - at.y, ik.z - at.z], blast: true });
         }
         for (const p of this.movement.geometryProps()) {
             const d = Math.hypot(p.center[0] - at.x, p.center[1] - at.y, p.center[2] - at.z);

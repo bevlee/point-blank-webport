@@ -87,13 +87,17 @@ export interface HitEvent {
   dealt?: number;
 }
 
+export interface DeathImpact { dir: Vec3; blast: boolean; weaponId: number }
+
 /** The server-hosted match's HP of the local player (EVENTS_ACTION HpSync), with the death when it reached 0. */
 export interface ServerHpEvent {
+  impact?: DeathImpact;
   hp: number;
   death?: { killerId: string | null; headshot: boolean };
 }
 
 export interface KillEvent {
+  impact?: DeathImpact;
   killerId: string | null;
   victimId: string;
   weapon: string;
@@ -163,6 +167,7 @@ export interface NetAdapter {
   /** true: the server owns HP and deaths of players (server-hosted match): a remote hit on us is only drawn, onServerHp decides */
   readonly serverAuthoritative?: boolean;
   onServerHp?(cb: (e: ServerHpEvent) => void): () => void;
+  onLateImpact?(cb: (e: KillEvent) => void): () => void;
   onRemoteKill(cb: (e: KillEvent) => void): () => void;
   onRemoteLeave(cb: (id: string) => void): () => void;
   /** Weapons for the next BATTLE_RESPAWN_REQ: [primary, secondary, melee, throw, special] (respawnSelect.ts). */

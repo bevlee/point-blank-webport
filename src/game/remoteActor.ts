@@ -41,8 +41,18 @@ async function hasLaser(weapon: string | number): Promise<boolean> {
 const REMOTE_FIRE_STALE = 0.4;
 
 export class RemoteActor implements Actor {
-  networkVisible=true;
-  setNetworkVisible(on:boolean):void{this.networkVisible=on;this.visual.root.visible=on;if(this.beam&&!on)this.beam.visible=false;}
+  private inVisibilityMask = true;
+  get networkVisible(): boolean { return this.inVisibilityMask && !this.awaitingSnapshot; }
+  private awaitingSnapshot = false;
+  private settledDeath = false;
+
+  setNetworkVisible(on: boolean): void {
+    this.inVisibilityMask = on;
+    // Visibility can arrive before the first fresh pose. Never expose the old location.
+    if (!on) this.awaitingSnapshot = true;
+    this.visual.root.visible = this.networkVisible;
+    if (this.beam && !on) this.beam.visible = false;
+  }
   readonly kind = "remote" as const;
   name: string;
   team: Team;
@@ -139,12 +149,20 @@ export class RemoteActor implements Actor {
         this.visual.setWeapon(this.weaponKey);
         void bindWeaponAnim(this.visual.anim, this.weaponKey, undefined, this.visual.animSkel);
       }
-      if (!this.alive) this.visual.die(undefined, this.crouch);
+      this.visual.root.visible = this.networkVisible;
+      // A replacement mesh has no sim history. Don't launch another death impulse.
+      if (!this.alive) this.settledDeath = true;
       this.onVisualChanged?.();
     });
   }
 
   apply(s: PlayerState, snap = false): void {
+    if (!this.inVisibilityMask) return;
+    const revealed = this.awaitingSnapshot;
+    snap ||= revealed;
+    this.awaitingSnapshot = false;
+    if (s.alive) this.settledDeath = false;
+    else if (snap) this.settledDeath = true;
     this.name = s.name;
     if (s.chara !== undefined && s.chara !== this.chara) {
       this.chara = s.chara;
@@ -154,7 +172,7 @@ export class RemoteActor implements Actor {
     this.hp = s.hp;
     if (s.alive && !this.alive) {
       this.helmetLost = false; // respawned: the equipped helmet is back
-      this.protectLeft = this.serverProtected ? 0 : this.protectTime; // spawn protection starts (Character.pef InvincibleTime)
+      this.protectLeft = revealed || this.serverProtected ? 0 : this.protectTime; // spawn protection starts (Character.pef InvincibleTime)
     }
     // firing drops the protection (same rule as the local player, game.ts)
     if (s.firing && s.alive) this.protectLeft = 0;
@@ -226,6 +244,7 @@ export class RemoteActor implements Actor {
       this.yawV = s.yaw;
       this.pitchV = this.targetPitch;
     }
+    if (revealed) this.onVisualChanged?.();
   }
 
   update(dt: number): void {
@@ -270,11 +289,13 @@ export class RemoteActor implements Actor {
       // the sender's own grounded flag; vel.y (a position difference) reads a stair climb / descent as a jump / fall
       grounded: this.airborne === undefined ? Math.abs(this.vel.y) < 1.5 : !this.airborne,
       alive: this.alive,
+      settledDeath: this.settledDeath,
       zoom: this.aiming,
       moving: this.moving,
       walking: this.moving ? !this.running : undefined,
       dir8: this.moving ? DIR8[this.moveDir] : undefined,
     });
+    this.settledDeath = false;
   }
 
   /** Visual hooks for net events (game.ts): shot / reload / hurt / kill direction. */
@@ -303,6 +324,12 @@ export class RemoteActor implements Actor {
   noteHit(h: DeathHit): void {
     this.visual.noteHit(h);
   }
+  reactToHit(dir: THREE.Vector3 | undefined, predicted: boolean): boolean {
+    if (!this.alive || !this.networkVisible || (predicted && (this.serverProtected?.() ?? this.protectLeft > 0))) return false;
+    this.playHurt(dir);
+    return true;
+  }
+
   playHurt(shotDir?: THREE.Vector3): void {
     this.visual.hurt(shotDir);
   }

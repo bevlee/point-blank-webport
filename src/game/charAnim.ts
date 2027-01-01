@@ -284,6 +284,19 @@ export class CharAnimator {
   private upState = "";
   private upKey = "";
   private oneShot: OneShot | null = null;
+  private hitAt = -Infinity;
+  private hitSide = 0;
+  private hitStart = 0;
+
+  private hitPulse(): number {
+    const age = this.t - this.hitAt;
+    const t = Math.max(0, age < .04 ? age / .04 : 1 - (age - .04) / .22);
+    const eased = t * t * (3 - 2 * t);
+    return age < .04 ? this.hitStart + (1 - this.hitStart) * eased : eased;
+  }
+  private collapseStart = 0;
+  private collapseBlend = .05;
+  private impactPose: { bone: THREE.Object3D; from: THREE.Quaternion; sampled: THREE.Quaternion; origin: THREE.Vector3; position: THREE.Vector3 }[] = [];
   private death: THREE.AnimationAction | null = null;
   private t = 0;
   private phase = 0;
@@ -476,29 +489,48 @@ export class CharAnimator {
     this.queued = null;
     this.playUpper("Change");
   }
-  /**
-   * Flinch on a hit. `from` = side the bullet came from, relative to the actor: DamageFrontLeftA / DamageFrontRightA /
-   * DamageBackA (all three exported per AI). [INFERIDO]: the exe rule that picks the clip is not decoded; the names
-   * are read as "hit from the front-left / front-right / back". Without a direction: FrontLeftA, then BackA.
-   */
+  // A short spine impulse leaves the arm, grip, reload and firing tracks untouched.
   hurt(from?: "FrontLeft" | "FrontRight" | "Back"): void {
-    const first = from ? `Damage${from}A` : "DamageFrontLeftA";
-    this.playUpper(first) || this.playUpper("DamageFrontLeftA") || this.playUpper("DamageBackA");
+    if (this.death || this.t - this.hitAt < .04) return;
+    this.hitStart = this.hitPulse();
+    this.hitAt = this.t;
+    this.hitSide = from === "FrontLeft" ? 1 : from === "FrontRight" ? -1 : 0;
   }
 
-  /** Death: dir = hit direction relative to the actor ("Front" = shot from the front). */
-  die(dir: Dir = "Front", crouch = false): string | null {
-    const cands = [...this.clips.keys()].filter((k) =>
-      crouch ? new RegExp(`^Sit_Death${dir}`).test(k) : new RegExp(`^Stand_Death${dir}`).test(k)
-    );
-    const pool = cands.length ? cands : [...this.clips.keys()].filter((k) => /^Stand_Death/.test(k));
-    const name = pool.length ? pool[Math.floor(Math.random() * pool.length)] : this.clips.has("death") ? "death" : null;
+  die(dir: Dir = "Front", crouch = false, cause: "body" | "head" | "blast" = "body"): string | null {
+    // The side and A clips kick the feet up even when the pelvis stays low.
+    // Both axial H takes fold at the knees. Enter at the loaded knee pose
+    // for crouching victims, skipping the standing anticipation altogether.
+    const axial = dir === "Back" ? "Back" : "Front";
+    const choices = [
+      ...(cause === "blast" ? [`Stand_Death${dir}B`, "Stand_DeathFrontB"] : []),
+      `Stand_Death${axial}H`, "Stand_DeathFrontH", "Stand_DeathBackH",
+      ...(crouch ? [`Sit_Death${axial}A`] : []),
+      `Stand_Death${dir}A`, "death",
+    ];
+    const name = choices.find(k => this.clips.has(k))
+      ?? [...this.clips.keys()].find(k => /^Stand_Death.*[AH]$/.test(k));
     if (!name) return null;
     this.undoAim();
+    // Blend position with rotation so entering a bent-knee pose never sinks straight legs into the floor.
+    this.impactPose.length = 0;
+    const collapse = /^Stand_Death(Front|Back)H$/.test(name) && this.clips.get(name)!.duration > 1.4;
+    if (collapse || this.t - this.hitAt < .26) {
+      (this.mixer.getRoot() as THREE.Object3D).traverse(bone => {
+        if ((bone as THREE.Bone).isBone)
+          this.impactPose.push({ bone, from: bone.quaternion.clone(), sampled: bone.quaternion.clone(), origin: bone.position.clone(), position: bone.position.clone() });
+      });
+    }
+    this.hitAt = -Infinity;
+    this.queued = null;
     this.mixer.stopAllAction();
     for (const tr of this.tracks.values()) (tr.w = 0), (tr.target = 0);
     const a = this.mixer.clipAction(this.clips.get(name)!);
     a.reset();
+    this.collapseStart = collapse ? (crouch ? .86 : cause === "head" ? .63 : .54) : 0;
+    this.collapseBlend = collapse ? (cause === "head" ? .065 : .10) : .05;
+    a.time = this.collapseStart;
+    a.timeScale = collapse ? (cause === "head" ? 1.5 : 1.2) : 1;
     a.setLoop(THREE.LoopOnce, 1);
     a.clampWhenFinished = true;
     a.setEffectiveWeight(1).play();
@@ -509,11 +541,31 @@ export class CharAnimator {
     return name;
   }
 
+  /** Sample the clamped final pose before the first rendered frame of a late corpse. */
+  finishDeath(): void {
+    if (!this.death) return;
+    this.restoreDeathPose();
+    this.impactPose.length = 0;
+    this.death.time = this.death.getClip().duration;
+    this.death.paused = true;
+    this.mixer.update(0);
+  }
+
   get dead(): boolean {
     return this.death !== null;
   }
 
+  private restoreDeathPose(): void {
+    for (const p of this.impactPose) {
+      p.bone.quaternion.copy(p.sampled);
+      p.bone.position.copy(p.position);
+    }
+  }
+
   respawn(): void {
+    this.hitAt = -Infinity;
+    this.restoreDeathPose();
+    this.impactPose.length = 0;
     if (this.death) {
       this.death.stop();
       this.death = null;
@@ -552,7 +604,17 @@ export class CharAnimator {
     this.t += dt;
     if (this.death) {
       this.undoAim();
+      // Restore raw samples first, since the mixer skips unchanged tracks.
+      this.restoreDeathPose();
       this.mixer.update(dt);
+      const remaining = 1 - (this.death.time - this.collapseStart) / (this.collapseBlend * this.death.timeScale);
+      if (remaining <= 0) this.impactPose.length = 0;
+      else for (const p of this.impactPose) {
+        p.position.copy(p.bone.position);
+        p.bone.position.lerp(p.origin, remaining);
+        p.sampled.copy(p.bone.quaternion);
+        p.bone.quaternion.slerp(p.from, remaining);
+      }
       return;
     }
 
@@ -650,14 +712,17 @@ export class CharAnimator {
 
   private applyAim(dt: number, pitch: number): void {
     this.pitch += (THREE.MathUtils.clamp(pitch, -1.2, 1.2) - this.pitch) * (1 - Math.exp(-20 * dt));
-    if (!this.aimBones.length || Math.abs(this.pitch) < 1e-3) return;
+    const recoil = this.hitPulse();
+    if (!this.aimBones.length || (Math.abs(this.pitch) < 1e-3 && !recoil)) return;
     for (let i = 0; i < this.aimBones.length; i++) (this.aimRest[i] ??= new THREE.Quaternion()).copy(this.aimBones[i].quaternion);
     this.aimApplied = true;
     const frame = this.aimFrame ?? this.root.parent ?? this.root;
     frame.updateWorldMatrix(true, false);
     // actor right axis in world space; +pitch around +X of a -Z-forward frame tilts the chest up
-    _axis.set(1, 0, 0).transformDirection(frame.matrixWorld);
-    const per = this.pitch / this.aimBones.length;
+    // Six degrees of forward flexion drops the head and grip together while keeping the feet planted.
+    _axis.set(this.pitch - .105 * recoil, 0, this.hitSide * .018 * recoil);
+    const per = _axis.length() / this.aimBones.length;
+    _axis.transformDirection(frame.matrixWorld);
     for (const b of this.aimBones) {
       // the skeleton sits under the mirrored i3 AxisRotate (det -1): map the axis with the full inverse matrix
       // (not a world quaternion) and flip the angle's sign in a mirrored frame

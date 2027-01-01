@@ -284,7 +284,7 @@ export interface ActionIn {
   fire?: FireInfo;
   hits?: HitInfo[];
   /** Server-generated death event (PROTOCOL_EVENTS_ACTION type 2 with life 0). */
-  death?: { killerSlot: number; deathType: number; hitPart: number };
+  death?: { killerSlot: number; deathType: number; hitPart: number; weaponId: number; blast: boolean; dir: [number, number, number] };
   /** RadioChat 0x20: radio id (type * 10 + index) + map area */
   radio?: { id: number; area: number };
   /** DropWeapon 0x400000 (flags already carry the server's DropCounter) */
@@ -525,8 +525,9 @@ function decodeEvents(r: PacketReader, flags: number, a: ActionIn): void {
     if (has(Ev.GetWeaponForHost)) {
       const deathType = r.readC();
       const killerSlot = r.readC();
-      r.skip(6 + 4);
-      a.death = { killerSlot, deathType, hitPart: r.readC() };
+      const dir: [number, number, number] = [fromHalf(r.readH()), fromHalf(r.readH()), fromHalf(r.readH())];
+      const cause = r.readD();
+      a.death = { killerSlot, deathType, hitPart: r.readC(), dir, weaponId: cause & 0x7fffffff, blast: !!(cause >>> 31) };
     }
     return;
   }

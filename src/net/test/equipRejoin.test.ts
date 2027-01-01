@@ -1,3 +1,4 @@
+import { Ev } from "../matchUdp.ts";
 // A peer leaves the match and comes back with another character / equipment: the others must get the NEW equipment
 // (battle.ts asks the server 3666 -> 3667 when a slot reappears; a missed 5138 no longer leaves the default model on it).
 import { test } from "node:test";
@@ -120,4 +121,36 @@ test("death bypasses interpolation, rejects stale life and allows a fresh respaw
   net.onActions([{ slot: 1, flags: 0, posRot: { x: 2, y: 0, z: 1, yaw: 0, pitch: 0, area: 0 }, hp: 0 }]);
   net.tick();
   assert.equal(seen.at(-1)?.alive, false);
+});
+
+test("a late impact enriches a room death once without awarding a second kill", () => {
+  const { net } = setup();
+  let kills = 0, late = 0;
+  net.onRemoteKill(() => kills++);
+  net.onLateImpact(() => late++);
+  const ack = { victimId: "slot1", killerId: "slot0", weapon: "", headshot: false, t: Date.now() };
+  const rich = { ...ack, impact: { weaponId: 1, blast: true, dir: [1, 0, 0] } };
+  net.emitKill(ack);
+  net.emitKill(rich);
+  net.emitKill(rich);
+  assert.equal(late, 1);
+  assert.equal(kills, 1);
+  net.dispose();
+});
+
+test('a delayed ordered death updates local HP once without replaying a preview', t => {
+  t.mock.timers.enable({ apis: ['Date'], now: 5000 });
+  const { net } = setup();
+  let kills = 0, hp = 0;
+  net.onRemoteKill(() => kills++);
+  net.onServerHp(() => hp++);
+  const death = { killerSlot: 1, weaponId: 103004, hitPart: 0, deathType: 0, blast: false, dir: [1, 0, 0] };
+  assert.equal(net.link.onKillPreview({ slot: 0, flags: 0, death }), true);
+  assert.equal(kills, 1);
+  assert.equal(hp, 0);
+  t.mock.timers.tick(3000);
+  net.link.onActions([{ slot: 0, death, hp: 0, flags: Ev.HpSync | Ev.GetWeaponForHost }], 0, true);
+  assert.equal(hp, 1);
+  assert.equal(kills, 1);
+  net.dispose();
 });

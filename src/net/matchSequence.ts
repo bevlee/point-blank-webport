@@ -1,3 +1,4 @@
+import { REMOTE_POSES } from './remotePoses.ts';
 import { CLOCK_OP } from './combatTiming.ts';
 import {COMBAT_EVENT} from "./combat.ts";
 import { MOVE_INPUT, MOVE_STATE } from "./movement.ts";
@@ -8,10 +9,11 @@ import { MAX_MATCH_PACKET } from './webTransportFrames.ts';
 export class MatchSequence {
   private sent = 0;
   private newest = 0;
+  private newestPoses = 0;
   private newestClock = 0;
   private newestTrace = 0;
   private newestMovementInput = 0;
-  private newestMovementState = 0;
+  private readonly newestMovementState = new Uint32Array(18);
   private newestCombatEvent=0;
   private reliable = 0;
   encode(data: Uint8Array): Uint8Array {
@@ -27,8 +29,16 @@ export class MatchSequence {
     if(wire[4]===COMBAT_EVENT){if(!reliable&&seq<=this.newestCombatEvent)return null;this.newestCombatEvent=Math.max(seq,this.newestCombatEvent);return {data:wire.slice(4),staleState:false};}
     if (wire[4] === MOVE_INPUT || wire[4] === MOVE_STATE) {
       const input = wire[4] === MOVE_INPUT;
-      if (seq <= (input ? this.newestMovementInput : this.newestMovementState)) return null;
-      if (input) this.newestMovementInput = seq; else this.newestMovementState = seq;
+      // Snapshots for different players can arrive out of order within one tick.
+      const slot = wire[5];
+      if (!input && (wire.length < 6 || slot >= this.newestMovementState.length)) return null;
+      if (seq <= (input ? this.newestMovementInput : this.newestMovementState[slot])) return null;
+      if (input) this.newestMovementInput = seq; else this.newestMovementState[slot] = seq;
+      return { data: wire.slice(4), staleState: false };
+    }
+    if (wire[4] === REMOTE_POSES) {
+      if (seq <= this.newestPoses) return null;
+      this.newestPoses = seq;
       return { data: wire.slice(4), staleState: false };
     }
     if (wire[4] === CLOCK_OP) {

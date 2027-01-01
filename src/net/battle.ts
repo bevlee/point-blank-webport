@@ -1,6 +1,7 @@
-import { MotionBuffer } from "./combatTiming.ts";
+import { MotionBuffer, remoteViewDelay } from "./combatTiming.ts";
 import {encodeCombatRequest,type CombatAction,type CombatState,type CombatEvent} from "./combat.ts";
 import type { PropState } from "./propState.ts";
+import type { RemotePose } from './remotePoses.ts';
 import type { MovementState } from "./movement";
 import { PB_CAPSULE } from "../gameplay/pbConfig.ts";
 // NetAdapter (src/game/netAdapter.ts) on top of the PB Match UDP link (matchUdpLink.ts).
@@ -220,7 +221,7 @@ function toHitInfos(hits: HitEvent[], inHand: number, serverApplies: (victimSlot
   }).filter((h) => h.victimSlot >= 0);
 }
 
-interface Snapshot { at: number; s: PlayerState }
+interface Snapshot { at: number; s: PlayerState; pose?: RemotePose }
 
 export const slotId = (slot: number) => `slot${slot}`;
 export const idSlot = (id: string) => (/^slot(\d+)$/.exec(id) ? Number(id.slice(4)) : -1);
@@ -313,7 +314,12 @@ export class PbBattleNet implements NetAdapter {
     for (const r of opts.roster) this.roster.set(r.slot, r);
     this.sendIntervalMs = 1000 / (opts.sendHz ?? 25);
     this.fixedDelay = opts.interpDelayMs;
-    this.link.onActions = (actions) => this.onActions(actions);
+    this.link.onKillPreview = action => {
+      if (action.slot !== this.link.session.slot && !(this.visibilityMask & (1 << action.slot))) return false;
+      this.onActions([action]);
+      return true;
+    };
+    this.link.onActions = (actions, _time, skipKill) => this.onActions(actions, skipKill);
     this.room = opts.room ?? null;
     if (this.room) {
       const room = this.room;
@@ -389,11 +395,12 @@ export class PbBattleNet implements NetAdapter {
     };
     this.link.onMovement = s => {
       if(s.slot!==this.link.session.slot&&!(this.visibilityMask&(1<<s.slot)))return;
+      if ('sampledAt' in s && s.slot === this.link.session.slot) return;
       const previous = this.movementStates.get(s.slot);
       if (previous && (s.generation < previous.generation || s.generation === previous.generation && s.tick <= previous.tick)) return;
       if (previous && s.generation !== previous.generation) this.deathUntil.delete(s.slot);
       this.movementStates.set(s.slot, s);
-      if (s.slot === this.link.session.slot) { this.motionBuffer.sample(performance.now(), previous ? s.tick - previous.tick : 3); for (const cb of this.movementCbs) cb(s); }
+      if (s.slot === this.link.session.slot && !('sampledAt' in s)) { this.motionBuffer.sample(performance.now(), previous ? s.tick - previous.tick : 3); for (const cb of this.movementCbs) cb(s); }
       else {
         const flags = s.state[6], crouch = !!(flags & 2), moving = Math.hypot(s.state[3], s.state[5]) > .1;
         const previousAction = this.movementActions.get(s.slot);
@@ -504,11 +511,11 @@ export class PbBattleNet implements NetAdapter {
   private propStateCbs = new Set<(state:PropState)=>void>();
   onProps(cb:(state:PropState)=>void):()=>void {this.propStateCbs.add(cb);if(this.propState)cb(this.propState);return()=>this.propStateCbs.delete(cb);}
   private movementCbs = new Set<(state: MovementState) => void>();
-  private movementStates = new Map<number, MovementState>();
+  private movementStates = new Map<number, MovementState | RemotePose>();
   private movementActions = new Map<number, NonNullable<ActionIn["actionState"]>>();
   onMovement(cb: (state: MovementState) => void): () => void {
     this.movementCbs.add(cb);
-    const s = this.movementStates.get(this.link.session.slot); if (s) cb(s);
+    const s = this.movementStates.get(this.link.session.slot); if (s && !('sampledAt' in s)) cb(s);
     return () => this.movementCbs.delete(cb);
   }
   sendMovement(bytes: Uint8Array): void { this.link.sendRaw(bytes); }
@@ -668,6 +675,12 @@ export class PbBattleNet implements NetAdapter {
 
   /** last kill emitted per victim (ms): the same death arrives twice, see emitKill */
   private lastKillAt = new Map<string, number>();
+  private missingImpact = new Set<string>();
+  private impactCbs = new Set<(e: KillEvent) => void>();
+  onLateImpact(cb: (e: KillEvent) => void): () => void {
+    this.impactCbs.add(cb);
+    return () => this.impactCbs.delete(cb);
+  }
 
   /**
    * One kill to the game. The same death reaches us twice: the UDP death record (EVENTS_ACTION) and the Game server's
@@ -677,7 +690,15 @@ export class PbBattleNet implements NetAdapter {
    */
   emitKill(e: KillEvent): void {
     const now = Date.now(), last = this.lastKillAt.get(e.victimId) ?? -Infinity;
-    if (now - last < 1500) return;
+    if (now - last < 1500) {
+      // The room ACK may beat the richer match packet. Never score a second kill.
+      if (e.impact && this.missingImpact.delete(e.victimId)) {
+        for (const cb of this.impactCbs) cb(e);
+      }
+      return;
+    }
+    if (e.impact) this.missingImpact.delete(e.victimId);
+    else this.missingImpact.add(e.victimId);
     this.lastKillAt.set(e.victimId, now);
     this.confirmDeath(Number(e.victimId.slice(4)));
     for (const cb of this.killCbs) cb(e);
@@ -705,6 +726,8 @@ export class PbBattleNet implements NetAdapter {
     this.hitCbs.clear();
     this.serverHpCbs.clear();
     this.killCbs.clear();
+    this.impactCbs.clear();
+    this.missingImpact.clear();
     this.leaveCbs.clear();
     this.dropCbs.clear();
     this.pickupCbs.clear();
@@ -715,7 +738,7 @@ export class PbBattleNet implements NetAdapter {
 
   // ------------------------------------------------------------------ incoming
 
-  private onActions(actions: ActionIn[]): void {
+  private onActions(actions: ActionIn[], skipKill = false): void {
     const now = Date.now();
     const me = this.link.session.slot;
     for (const a of actions) {
@@ -754,13 +777,13 @@ export class PbBattleNet implements NetAdapter {
       // the server-hosted match's HP sync of our own slot (EVENTS_ACTION type 2): the authoritative HP, and the death at 0
       if (a.slot === me && a.hp !== undefined && (a.flags === Ev.HpSync || a.flags === (Ev.HpSync | Ev.GetWeaponForHost))) {
         const k = a.death?.killerSlot;
-        const ev: ServerHpEvent = { hp: a.hp, ...(a.death ? { death: { killerId: k === undefined || k >= 18 ? null : slotId(k), headshot: a.death.deathType === CHARA_DEATH_HEADSHOT } } : {}) };
+        const ev: ServerHpEvent = { hp: a.hp, ...(a.death ? { impact: a.death, death: { killerId: k === undefined || k >= 18 ? null : slotId(k), headshot: a.death.deathType === CHARA_DEATH_HEADSHOT } } : {}) };
         for (const cb of this.serverHpCbs) cb(ev);
       }
       if (a.slot === me && !a.death && !a.hits) continue;
-      if (a.death) {
+      if (a.death && !skipKill) {
         const killer = a.death.killerSlot;
-        this.emitKill({ killerId: killer === 255 ? null : slotId(killer), victimId: slotId(a.slot), weapon: "", headshot: a.death.hitPart === PART_HEAD, t: now });
+        this.emitKill({ killerId: killer === 255 ? null : slotId(killer), victimId: slotId(a.slot), weapon: a.death.weaponId ? weaponName(a.death.weaponId) : "", impact: a.death, headshot: a.death.hitPart === PART_HEAD || a.death.deathType === CHARA_DEATH_HEADSHOT, t: now });
       }
       if (a.hits) {
         for (const h of a.hits) {
@@ -831,7 +854,20 @@ export class PbBattleNet implements NetAdapter {
       const buf = this.buffers.get(a.slot) ?? [];
       // Interpolate motion within a life only. Never blend through death or respawn.
       if (prev && prev.alive !== alive) buf.length = 0;
-      buf.push({ at: now, s });
+      if (movement && 'sampledAt' in movement) {
+        // Weapon and HP messages reuse the last pose. They must not reset its age.
+        const last = buf.at(-1);
+        s.vel = [movement.state[3], movement.state[4], movement.state[5]];
+        if (last?.pose === movement) last.s = s;
+        else {
+          if (last?.pose?.generation !== movement.generation) buf.length = 0;
+          const stamp = this.link.clock.stamp(performance.now());
+          const age = stamp === undefined ? 0 : Math.max(0, (stamp - movement.sampledAt) | 0);
+          // A refreshed clock estimate can shift relative to the preceding sample.
+          const at = Math.max(buf.at(-1)?.at ?? -Infinity, now - age);
+          buf.push({ at, s, pose: movement });
+        }
+      } else buf.push({ at: now, s });
       while (buf.length > 32) buf.shift();
       this.buffers.set(a.slot, buf);
       this.lastSeen.set(a.slot, now);
@@ -897,6 +933,8 @@ export class PbBattleNet implements NetAdapter {
   private tick(): void {
     const now = Date.now();
     const renderAt = now - this.interpDelayMs;
+    // Mirror the server's one-snapshot buffer and total rewind ceiling.
+    const poseAt = now - remoteViewDelay(this.link.clock.rtt(performance.now()), this.interpDelayMs);
     // a player whose character we still do not know (5138 missed): ask again, every 3 s
     if (now - this.equipAskAt >= 3000) {
       this.equipAskAt = now;
@@ -921,7 +959,7 @@ export class PbBattleNet implements NetAdapter {
         continue;
       }
       if (!buf.length) continue;
-      const s = interpolate(buf, renderAt);
+      const s = interpolate(buf, buf.at(-1)?.pose ? poseAt : renderAt);
       for (const cb of this.stateCbs) cb(s);
     }
   }
@@ -939,7 +977,7 @@ function lerpAngle(a: number, b: number, t: number): number {
 }
 
 /** Linear interpolation between the two snapshots around `at`; short extrapolation (<=150 ms) past the last. */
-export function interpolate(buf: { at: number; s: PlayerState }[], at: number): PlayerState {
+export function interpolate(buf: Snapshot[], at: number): PlayerState {
   let i = buf.length - 1;
   while (i > 0 && buf[i - 1].at > at) i--;
   const b = buf[i];
@@ -951,7 +989,7 @@ export function interpolate(buf: { at: number; s: PlayerState }[], at: number): 
     // Queued snapshots can arrive in the same millisecond. Their last pair's
     // apparent velocity would fling the player across the map during the next gap.
     // Use a wider sample only for bursts, preserving the server's interpolation delay.
-    if (a !== b && b.at - a.at < 16) {
+    if (!b.pose && a !== b && b.at - a.at < 16) {
       let j = i - 1;
       while (j > 0 && b.at - buf[j].at < 50 && buf[j - 1].s.alive === b.s.alive) j--;
       const start = buf[j];

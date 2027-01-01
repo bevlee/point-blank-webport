@@ -12,7 +12,7 @@ import { encodePropState } from "../../../src/net/propState.ts";
 import { weaponMovement } from "./movementWeapons.ts";
 import { PlayerMovement } from "./playerMovement.ts";
 import { readHeader } from "../../../src/net/matchUdp.ts";
-import { MOVE_INPUT } from "../../../src/net/movement.ts";
+import { MOVE_INPUT, type MovementState } from "../../../src/net/movement.ts";
 // [web] Dedicated match host: the Server.Match port (src/host/matchCore.ts) runs in the server process, one core per running
 // battle, instead of in the room leader's tab. Every player (the leader too) opens one WebSocket:
 //   ws://HOST:<web port>/match?room=<uniqueRoomId hex>-<roomSeed hex>&slot=<0..17>
@@ -65,7 +65,8 @@ export const matchHooks: {
 
 export interface MatchPeerConnection {
   readonly kind: 'websocket' | 'webtransport';
-  send(data: Uint8Array, reliable: boolean): void;
+  sendRemote?(state: MovementState): void;
+  send(data: Uint8Array, reliable: boolean, death?: boolean): void;
   close(code: number, reason: string): void;
   /** the link's smoothed round trip (ms), undefined = not measured yet / not measurable */
   rttMs?(): number | undefined;
@@ -107,9 +108,9 @@ class HostedMatch {
       : null;
     this.core = new MatchCore({
       receivesPvp: peer => !peer.startsWith("bot:"),
-      send: (peer, d, reliable) => {
+      send: (peer, d, reliable, death) => {
         const p = this.peers.get(Number(peer.slice(1)));
-        p?.connection.send(d, reliable);
+        p?.connection.send(d, reliable, death);
       },
       game: (m) => { if(m.t==="sabotage")for(const o of this.core.rooms[0]?.objects??[])if(o.life===0)this.movement?.props?.objective(o.id); this.bots?.onGame(m); matchHooks.game?.(key, m); },
       log: (l) => log(`match ${key}: ${l}`),
@@ -144,7 +145,15 @@ class HostedMatch {
       },
       damage: (slot, amount) => this.core.movementDamage(slot, amount),
       position: (slot, feet, crouching) => this.core.setMovementPosition(slot, feet, crouching),
-      send: (s, bytes) => { this.armCombat(s.slot,s.generation);this.publishVisibility();for (const p of this.peers.values()) if(this.visibility?.canSee(p.slot,s.slot))p.connection.send(bytes, false); },
+      send: (s, bytes) => {
+        this.armCombat(s.slot, s.generation);
+        this.publishVisibility();
+        for (const p of this.peers.values()) {
+          if (!this.visibility?.canSee(p.slot, s.slot)) continue;
+          if (p.slot !== s.slot && p.connection.sendRemote) p.connection.sendRemote(s);
+          else p.connection.send(bytes, false);
+        }
+      },
       failed: error => { log(`match ${key}: movement unavailable: ${error instanceof Error ? error.message : String(error)}`); queueMicrotask(() => { opts.onMovementError?.(); matchEnd(uid, seed, 'MOVEMENT_UNAVAILABLE'); }); },
     });
     void this.movement.ready.then(() => {

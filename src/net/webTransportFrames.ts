@@ -1,4 +1,12 @@
 /** PB WebTransport v1: u32 big-endian length, then kind (0 = JSON control, 1 = match packet) and payload. */
+// A zero transport sequence is reserved. Prefixing an existing reliable wire
+// packet with it makes the preview unambiguous without changing legacy frames.
+export function killPreview(wire: Uint8Array): Uint8Array {
+  const copy = new Uint8Array(4 + wire.length);
+  copy.set(wire, 4);
+  return copy;
+}
+
 export const MAX_MATCH_PACKET = 8192;
 export const MAX_STREAM_FRAME = MAX_MATCH_PACKET + 5;
 export type MatchStreamFrame = { kind: 'control'; data: Uint8Array } | { kind: 'packet'; data: Uint8Array };

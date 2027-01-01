@@ -49,6 +49,8 @@ export interface CharDriveState {
   crouch: boolean;
   grounded?: boolean;
   alive: boolean;
+  /** First observed as a corpse, with no live-to-dead transition on screen. */
+  settledDeath?: boolean;
   zoom?: boolean;
   /** legs in motion (net remotes / local shadow: the replicated `moving` bit). Omitted: inferred from vel */
   moving?: boolean;
@@ -117,6 +119,12 @@ interface Template {
 const RED_TINT = new THREE.Color(1.0, 0.72, 0.66);
 const templates: (Template | null)[] = [null, null];
 let entries: CharEntry[] = [];
+// Some asset packs omit swat_female. The human skins share all 63 animated
+// joints, so use the available movement, impact and weapon library together.
+function animationLibrary(name: string): string {
+  return name === "swat_female" && !entries.some(e => e.name === name)
+    && entries.some(e => e.name === "swat_male") ? "swat_male" : name;
+}
 let loaded: Promise<void> | null = null;
 /** templates by chars/index.json name (team defaults and itemId characters share them) */
 const byName = new Map<string, Promise<Template | null>>();
@@ -191,7 +199,7 @@ export function preloadCharacters(): Promise<void> {
             const gltf = await loadLodFirst(loader, url);
             const scene = gltf.scene;
             let clips = gltf.animations;
-            if (!clips.length && entry?.clipsFrom && entry.clipsFrom !== name) clips = await clipsOf(entry.clipsFrom);
+            if (!clips.length && entry?.clipsFrom && entry.clipsFrom !== name) clips = await clipsOf(animationLibrary(entry.clipsFrom));
             const skinned = clips.length > 0 && CharAnimator.hasLayers(clips);
             if (!skinned) {
               // legacy/static models: normalise to 1.8 m, feet at 0
@@ -238,7 +246,7 @@ export function preloadCharacters(): Promise<void> {
 
 /** chars/<skel>/anim3pv library of an equipped itemId's character (same rule as CharVisual.animSkel); needs preloadCharacters. */
 export function animSkelFor(itemId: number | null | undefined, team: Team): string {
-  return resolveChara(entries, itemId, team).entry?.family === "female" ? "swat_female" : "swat_male";
+  return resolveChara(entries, itemId, team).entry?.family === "female" ? animationLibrary("swat_female") : "swat_male";
 }
 
 /** Loads the character of an equipped itemId (resolveChara) so createCharVisual(team, { itemId }) can use it. */
@@ -328,7 +336,7 @@ export class CharVisual {
   /** chars/index.json name of the model in use (null = placeholder) */
   readonly charaName: string | null;
   /** chars/<skel>/anim3pv library of this character's family (charAnimLib.bindWeaponAnim): female chars have their own poses */
-  get animSkel(): string { return entries.find((e) => e.name === this.charaName)?.family === "female" ? "swat_female" : "swat_male"; }
+  get animSkel(): string { return entries.find((e) => e.name === this.charaName)?.family === "female" ? animationLibrary("swat_female") : "swat_male"; }
   /** i3MaterialAttr state of this chara (light-volume colour), shared by body and 3rd-person weapon */
   private readonly pbMtl = createPbMtl();
   /** head accessories on HelmetPointDummy (charEquip.ts) and the equipment they were built for */
@@ -556,10 +564,10 @@ export class CharVisual {
    * noted hit gives it. Gráficos > "Efeitos de física" on (exe PhysXEnable, DeathHuman 0x5738fa): the ragdoll of the
    * character's pack takes the current pose instead of a Death clip (ragdoll.ts).
    */
-  die(shotDir?: THREE.Vector3, crouch = false): void {
+  die(shotDir?: THREE.Vector3, crouch = false, settled = false): void {
     this.deadT = 0;
     this.wasAlive = false;
-    if (!this.anim) return;
+    if (!this.anim) { if (settled) this.deadT = 0.45; return; }
     // the noted hit is the killing one when it is recent [INFERIDO window: the death state follows the hit by a few frames]
     const hit = this.lastHit && performance.now() - this.lastHit.at < 1500 ? this.lastHit : null;
     this.lastHit = null;
@@ -572,8 +580,13 @@ export class CharVisual {
       // bullet travelling along our forward = hit in the back
       dir = Math.abs(f) >= Math.abs(r) ? (f > 0 ? "Back" : "Front") : r > 0 ? "Left" : "Right";
     }
-    this.anim.die(dir, crouch);
-    if (ragdolls && this.ragdollData && this.model && getSettings().ragdoll) {
+    const clip = this.anim.die(dir, crouch, hit?.explosion ? "blast" : hit?.head ? "head" : "body");
+    if (settled) {
+      if (clip) this.anim.finishDeath();
+      else this.body.rotation.x = -Math.PI * 0.475;
+      return;
+    }
+    if (hit?.explosion && ragdolls && this.ragdollData && this.model && getSettings().ragdoll) {
       ragdolls.release(this.ragdoll);
       this.ragdoll = ragdolls.spawn(this.model, this.ragdollData, hit);
     }
@@ -626,7 +639,11 @@ export class CharVisual {
     r.position.copy(s.pos);
     r.rotation.set(0, s.yaw, 0);
     this.pbMtl.update(s.pos, dt);
-    if (!s.alive && this.wasAlive) this.die();
+    if (!s.alive && this.wasAlive) this.die(undefined, s.crouch, s.settledDeath);
+    else if (!s.alive && s.settledDeath && !this.ragdoll) {
+      this.anim?.finishDeath();
+      this.deadT = 0.45;
+    }
     else if (s.alive && !this.wasAlive) this.respawn();
     if (this.anim) {
       r.scale.set(1, 1, 1);

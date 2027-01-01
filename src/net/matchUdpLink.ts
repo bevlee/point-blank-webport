@@ -2,6 +2,7 @@ import { CLOCK_OP, ShotClock } from "./combatTiming.ts";
 import {PROTECTION_STATE,decodeProtection,VISIBILITY_STATE,decodeVisibility,type VisibilityState} from "./visibility.ts";
 import {COMBAT_STATE,COMBAT_EVENT,decodeCombatState,decodeCombatEvent,type CombatState,type CombatEvent} from "./combat.ts";
 import { PROP_STATE, decodePropState, type PropState } from "./propState.ts";
+import { REMOTE_POSES, decodeRemotePoses, type RemotePose } from './remotePoses.ts';
 import { MOVE_STATE, decodeMovementState, type MovementState } from "./movement.ts";
 // Client side of the match link (Server.Match datagrams: register 65/66, game data, ping). The transport is the
 // server-hosted match over WebSocket.
@@ -30,13 +31,14 @@ export class MatchLink {
   clock = new ShotClock();
   rxPackets = 0;
   txPackets = 0;
-  onActions: ((actions: ActionIn[], time: number) => void) | null = null;
+  onKillPreview?: (action: ActionIn) => boolean;
+  onActions: ((actions: ActionIn[], time: number, skipKill?: boolean) => void) | null = null;
   onProtection: ((mask: number) => void) | null = null;
   onVisibility:((state:VisibilityState)=>void)|null=null;
   onCombat: ((state:CombatState)=>void)|null=null;
   onCombatEvent: ((event:CombatEvent)=>void)|null=null;
   onProps: ((state: PropState) => void) | null = null;
-  onMovement: ((state: MovementState) => void) | null = null;
+  onMovement: ((state: MovementState | RemotePose) => void) | null = null;
   onClose: ((reason: string) => void) | null = null;
   /** set by PbBattleNet.connect() before open() (match server or guest link) */
   transport: MatchTransportFactory | null = null;
@@ -75,7 +77,17 @@ export class MatchLink {
         reject(new Error(`match: link closed before CONNECT (${reason})`)); // no-op once resolved
         this.onClose?.(reason);
       };
-      ws.onmessage = (data, _reliable, staleState) => {
+      ws.onKillPreview = data => {
+        if (ws !== this.ws || !this.onKillPreview) return false;
+        const dec = decodeServerGameData(data);
+        if (!dec) return false;
+        const deaths = decodeActions(dec.actions).filter(a => a.death);
+        if (deaths.length !== 1) return false;
+        // Only the kill notification may overtake ordered HP and other actions.
+        const { slot, death } = deaths[0];
+        return this.onKillPreview({ slot, death, flags: 0 });
+      };
+      ws.onmessage = (data, _reliable, staleState, killNotified) => {
         if (ws !== this.ws) return;
         if (data.length < 2) return;
         const op = data[0];
@@ -89,6 +101,10 @@ export class MatchLink {
         if(op===COMBAT_STATE){const s=decodeCombatState(data);if(s)this.onCombat?.(s);return;}
         if(op===COMBAT_EVENT){const e=decodeCombatEvent(data);if(e)this.onCombatEvent?.(e);return;}
         if (op === PROP_STATE) { const s=decodePropState(data);if(s)this.onProps?.(s);return; }
+        if (op === REMOTE_POSES) {
+          for (const pose of decodeRemotePoses(data)) if (pose.slot !== this.session.slot) this.onMovement?.(pose);
+          return;
+        }
         if (op === MOVE_STATE) { const s = decodeMovementState(data); if (s) this.onMovement?.(s); return; }
         if (op === MatchOp.CONNECT && !this.connected) {
           this.connected = true;
@@ -109,7 +125,7 @@ export class MatchLink {
           this.rxPackets++;
           const actions = decodeActions(dec.actions);
           if (staleState) for (const action of actions) delete action.posRot;
-          this.onActions?.(actions, dec.header.time);
+          this.onActions?.(actions, dec.header.time, killNotified);
         } else if (op !== MatchOp.PING && op !== MatchOp.CONNECT) {
           console.debug(`[match] << op ${op} (${readHeader(data).length}b)`);
         }

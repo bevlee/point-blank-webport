@@ -1,10 +1,11 @@
+import { MOVE_STATE } from '../movement.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
 import { MatchSequence } from '../matchSequence.ts';
 import { connectMatch } from '../connectMatch.ts';
 import { WebTransportMatch, type MatchWebTransportSession } from '../webTransportMatch.ts';
-import { encodeMatchFrame, readMatchFrames, decodeMatchControl, MAX_STREAM_FRAME } from '../webTransportFrames.ts';
+import { killPreview, encodeMatchFrame, readMatchFrames, decodeMatchControl, MAX_STREAM_FRAME } from '../webTransportFrames.ts';
 import type { MatchSession } from '../matchUdpLink.ts';
 import type { MatchTransport } from '../matchTransport.ts';
 
@@ -64,7 +65,7 @@ test('authenticates before open and routes reliable events and replaceable datag
     assert.equal(new URL(connectedUrl).searchParams.get('room'), '1-2');
     assert.equal(new URL(connectedUrl).searchParams.get('slot'), '3');
     assert.equal(connectedUrl.includes('battle-ticket'), false);
-    assert.deepEqual(JSON.parse(new TextDecoder().decode(peer.writes[0].subarray(5))), { t: 'auth', ticket: 'battle-ticket', protocol: 'pb-match-v2' });
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(peer.writes[0].subarray(5))), { t: 'auth', ticket: 'battle-ticket', protocol: 'pb-match-v2', remotePoses: true, killPreview: true });
     transport.send(new Uint8Array([1, 2]), false);
     transport.send(new Uint8Array([3, 4]), true);
     await setImmediate();
@@ -153,4 +154,49 @@ test('late state is dropped while late reliable events survive with stale-state 
   assert.deepEqual(receiver.decode(event, true), { data: new Uint8Array([10]), staleState: true });
   assert.equal(receiver.decode(event, true), null);
   assert.equal(receiver.decode(newState, false), null);
+});
+
+test('reordered movement snapshots supersede only snapshots of the same player', () => {
+  const sender = new MatchSequence(), receiver = new MatchSequence();
+  const snapshot = (slot: number) => sender.encode(Uint8Array.of(MOVE_STATE, slot));
+  const old = snapshot(0), current = snapshot(0), other = snapshot(15);
+  assert.ok(receiver.decode(other, false));
+  assert.ok(receiver.decode(current, false));
+  assert.equal(receiver.decode(old, false), null);
+  assert.equal(receiver.decode(other, false), null);
+  assert.equal(receiver.decode(snapshot(18), false), null);
+});
+
+test('kill previews never suppress ordered state, duplicate notifications or unrelated datagrams', async () => {
+  const peer = new Endpoint();
+  const transport = await WebTransportMatch.connect('https://match.example/wt', session, { create: () => peer });
+  const seq = new MatchSequence();
+  const messages: number[] = [], kills: number[] = [];
+  transport.onKillPreview = data => {
+    if (data[1] === 4) return false; // Not yet visible. Let the stream retry.
+    kills.push(data[1]);
+    return true;
+  };
+  transport.onmessage = (data, reliable, _stale, notified) => {
+    messages.push(data[1]);
+    if (reliable && !notified) kills.push(data[1]);
+  };
+  try {
+    const state = seq.encode(Uint8Array.of(121, 0));
+    const first = seq.encode(Uint8Array.of(121, 1));
+    const second = seq.encode(Uint8Array.of(121, 2));
+    const third = seq.encode(Uint8Array.of(121, 3));
+    const fourth = seq.encode(Uint8Array.of(121, 4));
+    for (const packet of [second, first, first, fourth]) peer.pushDatagram(killPreview(packet));
+    peer.pushDatagram(state);
+    await setImmediate();
+    assert.deepEqual(kills, [2, 1]);
+    assert.deepEqual(messages, [0]);
+    for (const data of [first, second, third, fourth]) peer.push(encodeMatchFrame({ kind: 'packet', data }));
+    await setImmediate();
+    peer.pushDatagram(killPreview(third));
+    await setImmediate();
+    assert.deepEqual(kills, [2, 1, 3, 4]);
+    assert.deepEqual(messages, [0, 1, 2, 3, 4]);
+  } finally { transport.close(); }
 });

@@ -2,7 +2,10 @@ import { readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { Http3Server, type WebTransportSession } from '@fails-components/webtransport';
 import { admitMatchPeer, type MatchPeerLink } from './serverMatch.ts';
-import { encodeMatchFrame, readMatchFrames } from '../../../src/net/webTransportFrames.ts';
+import { encodeMatchFrame, readMatchFrames, killPreview } from '../../../src/net/webTransportFrames.ts';
+import { encodeRemotePoses, MAX_REMOTE_POSES_BYTES } from '../../../src/net/remotePoses.ts';
+import { MOVE_STATE, type MovementState } from '../../../src/net/movement.ts';
+import { MovementQueue } from './movementQueue.ts';
 import { MatchSequence } from '../../../src/net/matchSequence.ts';
 
 interface ListenerOptions {
@@ -58,7 +61,8 @@ async function serveSession(session: WebTransportSession, url: URL, log: (messag
     if (sampling || done) return;
     sampling = true;
     try {
-      const { smoothedRtt } = await session.getStats();
+      const { smoothedRtt, estimatedSendRate } = await session.getStats();
+      movement?.setSendRate(estimatedSendRate);
       if (Number.isFinite(smoothedRtt) && smoothedRtt > 0) rtt = smoothedRtt;
     } catch { /* Optional QUIC statistics may be unavailable during shutdown. */ }
     finally { sampling = false; }
@@ -67,10 +71,16 @@ async function serveSession(session: WebTransportSession, url: URL, log: (messag
   const incoming = session.incomingBidirectionalStreams.getReader();
   let link: MatchPeerLink | null = null, done = false, queued = 0;
   let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
+  let movement: MovementQueue | undefined;
   const sequence = new MatchSequence();
+  const disconnect = (): void => {
+    done = true;
+    movement?.stop();
+    link?.disconnect();
+  };
   const close = (code: number, reason: string): void => {
     if (done) return;
-    done = true; link?.disconnect();
+    disconnect();
     const control = encodeMatchFrame({ kind: 'control', data: new TextEncoder().encode(JSON.stringify({ t: 'close', code, reason })) });
     const timer = setTimeout(() => session.close({ closeCode: code, reason: reason.slice(0, 120) }), 100);
     timer.unref();
@@ -78,7 +88,7 @@ async function serveSession(session: WebTransportSession, url: URL, log: (messag
     else { clearTimeout(timer); session.close({ closeCode: code, reason: reason.slice(0, 120) }); }
   };
   const timer = setTimeout(() => close(4005, 'NO_TICKET'), 5000); timer.unref();
-  const completion = session.closed.then(() => { done = true; link?.disconnect(); }, () => { done = true; link?.disconnect(); });
+  const completion = session.closed.then(disconnect, disconnect);
   try {
     await session.ready;
     const first = await incoming.read(); if (first.done || done) return;
@@ -91,19 +101,41 @@ async function serveSession(session: WebTransportSession, url: URL, log: (messag
     if (!isRecord(claims) || claims.t !== 'auth' || claims.protocol !== 'pb-match-v2') { close(4005, 'BAD_PROTOCOL'); return; }
     if (done) return;
     const datagrams = session.datagrams.writable.getWriter();
+    const snapshots = new MovementQueue(wire => datagrams.write(wire), () => close(1011, 'WRITE_FAILED'));
+    movement = snapshots;
+    // All visible poses are published synchronously in a simulation tick.
+    // Coalesce catch-up ticks and retain one pending batch alongside the local correction.
+    const remote = new Map<number, MovementState>();
+    const sendRemote = (state: MovementState): void => {
+      if (done) return;
+      if (!remote.size) queueMicrotask(() => {
+        if (done) return;
+        const batch = encodeRemotePoses([...remote.values()], performance.now());
+        remote.clear();
+        snapshots.send(18, sequence.encode(batch));
+      });
+      remote.set(state.slot, state);
+    };
     link = admitMatchPeer(url.searchParams.get('room') ?? '', Number(url.searchParams.get('slot')), claims.ticket, {
+      sendRemote: claims.remotePoses === true && session.datagrams.maxDatagramSize >= MAX_REMOTE_POSES_BYTES + 4 ? sendRemote : undefined,
       kind: 'webtransport', rttMs: () => rtt,
       close,
-      send(data, reliable) {
+      send(data, reliable, death) {
         if (done) return;
         const wire = sequence.encode(data);
         if (!reliable && wire.length <= session.datagrams.maxDatagramSize) {
-          if ((datagrams.desiredSize ?? 0) > 0) void datagrams.write(wire).catch(() => close(1011, 'WRITE_FAILED'));
+          if (data[0] === MOVE_STATE) snapshots.send(data[1], wire);
+          else if ((datagrams.desiredSize ?? 0) > 0) void datagrams.write(wire).catch(() => close(1011, 'WRITE_FAILED'));
           return;
         }
         if (!reliable && queued) return;
         const frame = encodeMatchFrame({ kind: 'packet', data: wire });
         if (queued + frame.length > 512 * 1024) { close(1008, 'SLOW_READER'); return; }
+        // Send only the recipient's already-filtered death record. The ordered
+        // stream still owns HP and supplies the kill if this datagram is lost.
+        if (death && claims.killPreview === true && wire.length + 4 <= session.datagrams.maxDatagramSize) {
+          void datagrams.write(killPreview(wire)).catch(() => {});
+        }
         queued += frame.length;
         void streamWriter.write(frame).catch(() => close(1011, 'WRITE_FAILED')).finally(() => { queued -= frame.length; });
       },

@@ -464,6 +464,7 @@ export class PlayerModel {
 }
 
 class ObjectHitInfo {
+  blast = false;
   type: number;
   objSyncId = 0;
   objId = 0;
@@ -586,7 +587,7 @@ export interface CoreOut {
   /** Skip recipient-specific PvP encoding for virtual peers that consume room state directly. */
   receivesPvp?(peer: string): boolean;
   /** a datagram for a peer; reliable = carries events a loss would drop for good (hits, deaths, drops, radio, ...) */
-  send(peer: string, data: Uint8Array, reliable: boolean): void;
+  send(peer: string, data: Uint8Array, reliable: boolean, death?: boolean): void;
   game?(m: GameSyncOut): void;
   log?(line: string): void;
   /** anti-cheat rejections (rate limited per slot and reason); falls back to log */
@@ -679,10 +680,10 @@ export class MatchCore {
 
   private log(line: string): void { this.out.log?.(line); }
   private duration(ms: number): number { return (this.now() - ms) / 1000; }
-  private send(peer: string | null, data: Uint8Array, reliable: boolean): void {
+  private send(peer: string | null, data: Uint8Array, reliable: boolean, death = false): void {
     if (!peer || data.length === 0) return;
     this.stats.tx++;
-    this.out.send(peer, data, reliable);
+    this.out.send(peer, data, reliable, death);
   }
   private ref(room: RoomModel): RoomRef {
     return { roomId: room.roomId, channelId: room.channelId, serverId: room.serverId, uniqueRoomId: room.uniqueRoomId, roomSeed: room.roomSeed };
@@ -1535,11 +1536,11 @@ export class MatchCore {
     if (deaths.length) this.deathSync(room, killer, killer.slot, weapon, deaths);
     for (const rx of room.players) if (rx.client) {
       const code = eventsActionCode(objs, [], (slot, life) => rx.slot === slot || rx.dead ? life : this.maskedLife(room, slot, life));
-      this.send(rx.client, this.baseWriteCode(4, code, 255, this.duration(room.startTime), room.serverRound, player.respawnByServer, 0, player.playerIdByServer), true);
+      this.send(rx.client, this.baseWriteCode(4, code, 255, this.duration(room.startTime), room.serverRound, player.respawnByServer, 0, player.playerIdByServer), true, deaths.length > 0);
     }
   }
 
-  serverHit(attackerSlot:number,victimSlot:number,weapon:number,damage:number,head=false,allowDead=false,friendlyFire=false):number {
+  serverHit(attackerSlot:number,victimSlot:number,weapon:number,damage:number,head=false,allowDead=false,friendlyFire=false,impact?: {dir: V3; blast: boolean}):number {
     const room=this.rooms[0],attacker=room?.players[attackerSlot],victim=room?.players[victimSlot];
     if(!room||!attacker||!victim||victim.dead||victim.immortal||victim.protectedUntil>this.now()||(!allowDead&&attacker.dead))return 0;
     if(!friendlyFire&&attacker!==victim&&room.roomType!==RoomCondition.FreeForAll&&swappedTeam(attacker,room)===swappedTeam(victim,room))return 0;
@@ -1551,10 +1552,10 @@ export class MatchCore {
     const deaths:DeathServerData[]=[],objs:ObjectHitInfo[]=[];
     if(attacker!==victim){victim.lastHitBy=attacker.slot;victim.lastHitAt=this.now();victim.lastHitWeapon=weapon;}
     this.simpleDeath(room,deaths,objs,attacker,victim,damage,weapon,head?CharaHitPart.HEAD:CharaHitPart.ALL,deathType);
-    objs.push(new ObjectHitInfo(2,{objId:victim.slot,objLife:victim.life,hitPart:head?CharaHitPart.HEAD:CharaHitPart.ALL,killerSlot:attacker.slot,position:halfSub(victim.position,attacker.position),deathType,weaponId:weapon}));
+    objs.push(new ObjectHitInfo(2,{objId:victim.slot,objLife:victim.life,hitPart:head?CharaHitPart.HEAD:CharaHitPart.ALL,killerSlot:attacker.slot,position:impact ? half3(...impact.dir) : halfSub(victim.position,attacker.position),blast:impact?.blast ?? false,deathType,weaponId:weapon}));
     if(deaths.length)this.deathSync(room,attacker,255,weapon,deaths);
     this.hitMarker(room,attacker,deathType,HitType.Normal,damage);
-    for(const rx of room.players)if(rx.client){const disclosed=(!this.visible||this.visible(rx.slot,attacker.slot))?objs:objs.map(o=>new ObjectHitInfo(o.type,{...o,position:half3(0,0,0)}));const code=eventsActionCode(disclosed,[],(slot,life)=>rx.slot===slot||rx.dead?life:this.maskedLife(room,slot,life));this.send(rx.client,this.baseWriteCode(4,code,255,this.duration(room.startTime),room.serverRound,attacker.respawnByServer,0,attacker.playerIdByServer),true);}
+    for(const rx of room.players)if(rx.client){const disclosed=(!this.visible||this.visible(rx.slot,attacker.slot))?objs:objs.map(o=>new ObjectHitInfo(o.type,{...o,position:half3(0,0,0)}));const code=eventsActionCode(disclosed,[],(slot,life)=>rx.slot===slot||rx.dead?life:this.maskedLife(room,slot,life));this.send(rx.client,this.baseWriteCode(4,code,255,this.duration(room.startTime),room.serverRound,attacker.respawnByServer,0,attacker.playerIdByServer),true,deaths.length > 0);}
     return before-victim.life;
   }
 
@@ -2409,7 +2410,8 @@ function eventsActionCode(objs: ObjectHitInfo[], hp?: HpPatch[], masked?: (slot:
         if (has(ev, Ev.GetWeaponForHost)) {
           w.writeC(o.deathType).writeC(o.killerSlot);
           writeHV(w, o.position);
-          w.writeD(0).writeC(o.hitPart);
+          // Reserved death word. Old clients skip it. No change to packet length.
+          w.writeD(o.weaponId | (o.blast ? 0x80000000 : 0)).writeC(o.hitPart);
         }
       } else if (o.type === 3) {
         if (o.objSyncId !== 0) w.writeH(14).writeH(o.objId).writeC(12).writeC(o.destroyState).writeH(o.objLife).writeT(o.specialUse).writeC(o.animId1).writeC(o.animId2);

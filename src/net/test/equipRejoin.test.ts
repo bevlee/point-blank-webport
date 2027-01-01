@@ -33,7 +33,7 @@ function setup() {
   const record = (slot: number) => net.onActions([{ slot, flags: 0, posRot: { x: 1, y: 0, z: 2, yaw: 0, pitch: 0, area: 0 }, hp: 100, actionState: { action: 0, value: 0, weaponFlag: 0 } }]);
   return { net, room, slots, asked, equipOf, seen, left, record };
 }
-const tick = () => new Promise((r) => setTimeout(r, 5));
+const tick = () => new Promise<void>(resolve => setImmediate(resolve));
 
 test("B learns A's new character when A leaves and re-enters with other equipment", async () => {
   const { net, room, slots, asked, equipOf, seen, left, record } = setup();
@@ -182,6 +182,20 @@ test("end fallback respects previews, ordered HP and new lives", () => {
     if (mode === "respawn") net.setRespawnCount(2);
     room.beforeBattleEnd();
     assert.deepEqual([kills, hp], mode === "respawn" ? [0, 0] : [1, 1]);
+    net.dispose();
+  }
+});
+
+test('room results cancel a racing EOF while genuine losses still reconnect', t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] });
+  for (const end of [false, true]) {
+    const { net, room } = setup();
+    let retries = 0;
+    net.startReconnect = () => retries++;
+    net.onLinkClosed('WebTransport datagrams ended');
+    if (end) room.beforeBattleEnd();
+    t.mock.timers.tick(500);
+    assert.equal(retries, end ? 0 : 1);
     net.dispose();
   }
 });

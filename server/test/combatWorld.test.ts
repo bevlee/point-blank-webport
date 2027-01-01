@@ -289,3 +289,21 @@ test('rewind uses historical crouch and drops history on respawn', async () => {
         assert.ok(f.core.rooms[0].players[1].life < 100);
     } finally { f.movement.dispose(); }
 });
+
+test('spectator masks reuse living teammates only within the current frame', () => {
+  const players = [0,1,2,3].map(slot => ({slot, team: slot%2, dead: slot === 2, client: 'p'+slot, track:{last:{p:[slot,0,0]}}}));
+  const room = {players, roomType:4};
+  let rays = 0, clear = true;
+  const visibility = new MatchVisibility({rooms:[room]} as unknown as MatchCore,
+    {props:{clear:()=>{rays++;return clear;}}, state:()=>null} as unknown as PlayerMovement, () => null);
+  const masks = new Map<number,number>();
+  const expected = visibility.mask(2);
+  visibility.frameMask(0,masks);
+  const before = rays;
+  assert.equal(visibility.frameMask(2,masks),expected);
+  assert.equal(rays,before);
+  clear = false;
+  assert.equal(visibility.frameMask(2,new Map()),5);
+  room.roomType = 24;
+  assert.equal(visibility.frameMask(2,new Map()),4);
+});

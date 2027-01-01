@@ -67,6 +67,24 @@ export class MatchVisibility {
         }
         return false;
     }
+    // A dead teammate spectates the union of living teammates' sight lines.
+    // Share only within this synchronous publish, including bot observers.
+    frameMask(receiver: number, masks: Map<number, number>): number {
+        const cached = masks.get(receiver);
+        if (cached !== undefined) return cached;
+        const room = this.core.rooms[0], player = room?.players[receiver];
+        let mask = 0;
+        if (room && player?.dead && room.roomType !== 24 && this.movement.props) {
+            mask = 1 << receiver;
+            for (const ally of room.players) {
+                if (!ally.client || ally.team !== player.team) continue;
+                mask |= 1 << ally.slot;
+                if (!ally.dead) mask |= this.frameMask(ally.slot, masks);
+            }
+        } else mask = this.mask(receiver);
+        masks.set(receiver, mask);
+        return mask;
+    }
     mask(receiver: number): number {
         let mask = 0;
         for (let i = 0; i < 18; i++)

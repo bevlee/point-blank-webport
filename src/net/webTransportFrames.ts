@@ -64,3 +64,32 @@ export function decodeMatchControl(bytes: Uint8Array): MatchControl {
   if (value.t === 'close' && 'code' in value && Number.isInteger(value.code) && typeof value.code === 'number' && 'reason' in value && typeof value.reason === 'string') return { t: 'close', code: value.code, reason: value.reason };
   throw new Error('invalid match control');
 }
+
+// Zero sequence + zero preview id marks a bundle of independently sequenced
+// datagrams. A lost bundle never blocks the next frame.
+export function bundleDatagrams(packets: readonly Uint8Array[]): Uint8Array {
+  if (packets.length === 1) return packets[0];
+  const out = new Uint8Array(8 + packets.reduce((n, p) => n + 2 + p.length, 0));
+  const view = new DataView(out.buffer);
+  let at = 8;
+  for (const packet of packets) {
+    view.setUint16(at, packet.length);
+    out.set(packet, at + 2);
+    at += 2 + packet.length;
+  }
+  return out;
+}
+
+export function unpackDatagrams(data: Uint8Array): Uint8Array[] {
+  const view = new DataView(data.buffer, data.byteOffset, data.length);
+  const packets: Uint8Array[] = [];
+  for (let at = 8; at < data.length;) {
+    if (at + 2 > data.length) return [];
+    const n = view.getUint16(at);
+    at += 2;
+    if (n < 5 || at + n > data.length || !view.getUint32(at)) return [];
+    packets.push(data.subarray(at, at + n));
+    at += n;
+  }
+  return packets;
+}

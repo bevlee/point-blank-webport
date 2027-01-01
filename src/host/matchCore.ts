@@ -866,10 +866,15 @@ export class MatchCore {
   // ---------------------------------------------------------------- 3
 
   private visibleActions(bytes:Uint8Array,receiver:number,sender:number):Uint8Array {
-    if(!this.visible)return bytes;const parts:Uint8Array[]=[];let size=0;
+    if(!this.visible)return bytes;
+    let senderVisible: boolean | undefined;
+    const parts:Uint8Array[]=[];let size=0;
     for(let at=0;at+5<=bytes.length;){const view=new DataView(bytes.buffer,bytes.byteOffset+at,bytes.length-at),n=view.getUint16(0,true),slot=view.getUint16(2,true),sub=bytes[at+4];if(n<5||at+n>bytes.length)break;
       const own=slot===receiver;
-      let allowed=sub===Sub.User&&slot<18?(own||this.visible(receiver,slot)):this.visible(receiver,sender);
+      const target = sub === Sub.User && slot < 18 ? slot : sender;
+      let allowed = target === receiver || (target === sender
+        ? (senderVisible ??= this.visible(receiver, sender))
+        : this.visible(receiver, target));
       if(allowed&&!own&&sub===Sub.User){
         const action=decodeActions(bytes.subarray(at,at+n))[0];
         if(action?.hits?.some(h=>h.objectType===ObjectType.User&&!this.visible?.(receiver,h.victimSlot)))allowed=false;
@@ -877,6 +882,7 @@ export class MatchCore {
       }
       if(allowed){const part=bytes.subarray(at,at+n);parts.push(part);size+=n;}at+=n;
     }
+    if (size === bytes.length) return bytes;
     const out=new Uint8Array(size);let at=0;for(const p of parts){out.set(p,at);at+=p.length;}return out;
   }
 
@@ -893,19 +899,19 @@ export class MatchCore {
     if (room.startTime === 0) { this.stats.dropped++; return; }
     const res = this.writePlayerActionData(p.withoutEnd!, room, p.time, p);
     const encode = (actions: Uint8Array) => this.baseWriteCode(4, actions, room.botMode ? p.slot : 255, this.duration(room.startTime), p.round, p.respawn, p.roundNumber, p.accountId);
-    // (h) one datagram per set of life values the receiver may read (its own slot's, or all of them while it watches)
-    const variants = new Map<string, Uint8Array>();
+    // Reuse the common wire packet only when the receiver's visibility filter
+    // kept every record and no private HP values were restored.
+    let common: Uint8Array | undefined;
     const codeFor = (rx: PlayerModel): Uint8Array => {
-      const real = res.hp.filter((h) => h.slot === rx.slot || rx.dead);
-      const key = `${rx.slot}:`+real.map((h) => h.at).join(",");
-      let c = variants.get(key);
-      if (!c) {
-        const actions = real.length ? res.actions.slice() : res.actions;
-        if (real.length) { const dv = new DataView(actions.buffer, actions.byteOffset, actions.byteLength); for (const h of real) dv.setUint16(h.at, h.real, true); }
-        // Include the receiver in the cache key because each recipient sees a different set of records.
-        variants.set(key, (c = encode(this.visibleActions(actions,rx.slot,p.slot))));
+      let actions = res.actions;
+      for (const h of res.hp) {
+        if (h.slot !== rx.slot && !rx.dead) continue;
+        if (actions === res.actions) actions = actions.slice();
+        new DataView(actions.buffer, actions.byteOffset, actions.byteLength).setUint16(h.at, h.real, true);
       }
-      return c;
+      const filtered = this.visibleActions(actions, rx.slot, p.slot);
+      if (filtered === res.actions) return common ??= encode(filtered);
+      return encode(filtered);
     };
     const flag1 = !room.botMode && ded !== 255;
     for (const player2 of room.players) {

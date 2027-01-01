@@ -300,6 +300,7 @@ export class PbBattleNet implements NetAdapter {
   private localDeathDelivered = false;
   private readonly serverHpCbs = new Set<(e: ServerHpEvent) => void>();
   private reconnecting = false;
+  private battleEnded = false;
   private disposed = false;
   private readonly lifetime = new AbortController();
 
@@ -340,6 +341,8 @@ export class PbBattleNet implements NetAdapter {
       // Game sends the score before ENDBATTLE. Match can close before its richer
       // HP/death packet arrives. A preview alone does not update the victim's HP.
       const flushDeath = () => {
+        this.battleEnded = true;
+        this.lifetime.abort();
         const event = this.pendingLocalDeath;
         if (!event) return;
         this.pendingLocalDeath = null;
@@ -434,8 +437,11 @@ export class PbBattleNet implements NetAdapter {
 
   /** A dropped server link reconnects without moving the match simulation. */
   private onLinkClosed(why: string): void {
-    if (this.disposed || this.reconnecting || !this.room || why.startsWith("1001")) return; // 1001 = match over
-    this.startReconnect(why);
+    if (this.disposed || this.battleEnded || this.reconnecting || !this.room || why.startsWith("1001")) return; // 1001 = match over
+    // A transport EOF can race both the close code and the room result.
+    setTimeout(() => {
+      if (!this.disposed && !this.battleEnded && !this.reconnecting && !this.link.connected) this.startReconnect(why);
+    }, 400);
   }
 
   /** Server-hosted match: the server is the host, so a dropped link is only ours. Link again with the same ticket; the server
@@ -447,10 +453,10 @@ export class PbBattleNet implements NetAdapter {
     console.warn(`[match] link to the server lost (${why}); reconnecting`);
     const deadline = Date.now() + 60000;
     const attempt = async (): Promise<void> => {
-      while (!this.disposed && Date.now() < deadline) {
+      while (!this.disposed && !this.battleEnded && Date.now() < deadline) {
         try {
           const t = await connectMatch(this.link.serverUrl, this.link.session, { signal: this.lifetime.signal });
-          if (this.disposed) { t.close(); return; }
+          if (this.disposed || this.battleEnded) { t.close(); return; }
           await this.link.reopen(() => t);
           console.warn("[match] back on the server match");
           return;

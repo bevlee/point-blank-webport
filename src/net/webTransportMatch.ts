@@ -1,7 +1,7 @@
 import { MatchSequence } from './matchSequence.ts';
 import type { MatchTransport } from './matchTransport.ts';
 import type { MatchSession } from './matchUdpLink.ts';
-import { decodeMatchControl, encodeMatchFrame, MAX_MATCH_PACKET, readMatchFrames } from './webTransportFrames.ts';
+import { unpackDatagrams, decodeMatchControl, encodeMatchFrame, MAX_MATCH_PACKET, readMatchFrames } from './webTransportFrames.ts';
 
 export interface MatchWebTransportSession {
   ready: Promise<void>;
@@ -66,7 +66,7 @@ export class WebTransportMatch implements MatchTransport {
       transport.reliable = stream.writable.getWriter();
       transport.datagram = transport.session.datagrams.writable.getWriter();
       const frames = readMatchFrames(stream.readable);
-      await transport.reliable.write(encodeMatchFrame({ kind: 'control', data: new TextEncoder().encode(JSON.stringify({ t: 'auth', ticket: session.signalTicket, protocol: 'pb-match-v2', remotePoses: true, killPreview: true })) }));
+      await transport.reliable.write(encodeMatchFrame({ kind: 'control', data: new TextEncoder().encode(JSON.stringify({ t: 'auth', ticket: session.signalTicket, protocol: 'pb-match-v2', remotePoses: true, killPreview: true, bundles: true })) }));
       const first = await frames.next();
       if (first.done || first.value.kind !== 'control') throw new Error('WebTransport authentication failed');
       const message = decodeMatchControl(first.value.data);
@@ -84,7 +84,7 @@ export class WebTransportMatch implements MatchTransport {
     } finally {
       clearTimeout(timer);
       opts.signal?.removeEventListener('abort', abort);
-      void transport.session.closed.then(info => transport.finish(info.reason ?? 'WebTransport closed'), error => transport.fail(error));
+      void transport.session.closed.then(info => transport.finish(info.closeCode ? `${info.closeCode} ${info.reason ?? ''}` : info.reason ?? 'WebTransport closed'), error => transport.fail(error));
     }
   }
 
@@ -140,6 +140,13 @@ export class WebTransportMatch implements MatchTransport {
           const view = new DataView(value.buffer, value.byteOffset, value.byteLength);
           if (view.getUint32(0) === 0) {
             const id = view.getUint32(4);
+            if (id === 0) {
+              for (const wire of unpackDatagrams(value)) {
+                const packet = this.sequence.decode(wire, false);
+                if (!this.done && packet) this.onmessage?.(packet.data, false, packet.staleState);
+              }
+              continue;
+            }
             if (id > this.streamSequence && !this.previews.has(id) && this.previews.size < 64 && !this.done) {
               if (this.onKillPreview?.(value.slice(8))) this.previews.add(id);
             }

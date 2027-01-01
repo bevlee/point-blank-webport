@@ -2,7 +2,7 @@ import { readFileSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { Http3Server, type WebTransportSession } from '@fails-components/webtransport';
 import { admitMatchPeer, type MatchPeerLink } from './serverMatch.ts';
-import { encodeMatchFrame, readMatchFrames, killPreview } from '../../../src/net/webTransportFrames.ts';
+import { bundleDatagrams, encodeMatchFrame, readMatchFrames, killPreview } from '../../../src/net/webTransportFrames.ts';
 import { encodeRemotePoses, MAX_REMOTE_POSES_BYTES } from '../../../src/net/remotePoses.ts';
 import { MOVE_STATE, type MovementState } from '../../../src/net/movement.ts';
 import { MovementQueue } from './movementQueue.ts';
@@ -106,14 +106,42 @@ async function serveSession(session: WebTransportSession, url: URL, log: (messag
     // All visible poses are published synchronously in a simulation tick.
     // Coalesce catch-up ticks and retain one pending batch alongside the local correction.
     const remote = new Map<number, MovementState>();
+    const limit = session.datagrams.maxDatagramSize;
+    const bundle = claims.bundles === true && claims.remotePoses === true;
+    let correction: Uint8Array | undefined;
+    let scheduled = false;
+    const scheduleFrame = () => {
+      if (scheduled) return;
+      scheduled = true;
+      queueMicrotask(() => {
+        scheduled = false;
+        if (done) return;
+        const poses = remote.size ? sequence.encode(encodeRemotePoses([...remote.values()], performance.now())) : null;
+        remote.clear();
+        if (correction && poses && correction.length + poses.length + 12 <= limit) {
+          snapshots.send(18, bundleDatagrams([correction, poses]));
+        } else {
+          if (correction) snapshots.send(correction[5], correction);
+          if (poses) snapshots.send(18, poses);
+        }
+        correction = undefined;
+      });
+    };
+    // Batch small presentation packets separately. Never hold reliable events,
+    // clock replies or movement behind a presentation burst.
+    let pending: Uint8Array[] = [], size = 8;
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    const flush = () => {
+      clearTimeout(flushTimer);
+      flushTimer = undefined;
+      if (!done && pending.length && (datagrams.desiredSize ?? 0) > 0)
+        void datagrams.write(bundleDatagrams(pending)).catch(() => close(1011, 'WRITE_FAILED'));
+      pending = [];
+      size = 8;
+    };
     const sendRemote = (state: MovementState): void => {
       if (done) return;
-      if (!remote.size) queueMicrotask(() => {
-        if (done) return;
-        const batch = encodeRemotePoses([...remote.values()], performance.now());
-        remote.clear();
-        snapshots.send(18, sequence.encode(batch));
-      });
+      scheduleFrame();
       remote.set(state.slot, state);
     };
     link = admitMatchPeer(url.searchParams.get('room') ?? '', Number(url.searchParams.get('slot')), claims.ticket, {
@@ -124,7 +152,16 @@ async function serveSession(session: WebTransportSession, url: URL, log: (messag
         if (done) return;
         const wire = sequence.encode(data);
         if (!reliable && wire.length <= session.datagrams.maxDatagramSize) {
-          if (data[0] === MOVE_STATE) snapshots.send(data[1], wire);
+          if (bundle && data[0] === MOVE_STATE && data[1] === Number(url.searchParams.get('slot'))) {
+            correction = wire;
+            scheduleFrame();
+          } else if (data[0] === MOVE_STATE) snapshots.send(data[1], wire);
+          else if (bundle && data[0] === 4 && wire.length + 10 <= limit) {
+            if (size + 2 + wire.length > limit) flush();
+            pending.push(wire);
+            size += 2 + wire.length;
+            flushTimer ??= setTimeout(flush, 32);
+          }
           else if ((datagrams.desiredSize ?? 0) > 0) void datagrams.write(wire).catch(() => close(1011, 'WRITE_FAILED'));
           return;
         }

@@ -200,13 +200,14 @@ class HostedMatch {
   }
   publishVisibility():void {
     if(!this.visibility)return;
+    const masks = new Map<number, number>();
     let protectedSlots = 0;
     const now = Date.now();
     for (const player of this.core.rooms[0]?.players ?? []) {
       if (player?.client && !player.dead && player.protectedUntil > now) protectedSlots |= 1 << player.slot;
     }
     for (const p of this.peers.values()) {
-      const visible = this.visibility.mask(p.slot);
+      const visible = this.visibility.frameMask(p.slot, masks);
       const protectedMask = visible & protectedSlots;
       const old = this.visibilityMasks.get(p.id);
       if (old?.visible !== visible)

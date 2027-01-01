@@ -65,7 +65,7 @@ test('authenticates before open and routes reliable events and replaceable datag
     assert.equal(new URL(connectedUrl).searchParams.get('room'), '1-2');
     assert.equal(new URL(connectedUrl).searchParams.get('slot'), '3');
     assert.equal(connectedUrl.includes('battle-ticket'), false);
-    assert.deepEqual(JSON.parse(new TextDecoder().decode(peer.writes[0].subarray(5))), { t: 'auth', ticket: 'battle-ticket', protocol: 'pb-match-v2', remotePoses: true, killPreview: true });
+    assert.deepEqual(JSON.parse(new TextDecoder().decode(peer.writes[0].subarray(5))), { t: 'auth', ticket: 'battle-ticket', protocol: 'pb-match-v2', remotePoses: true, killPreview: true, bundles: true });
     transport.send(new Uint8Array([1, 2]), false);
     transport.send(new Uint8Array([3, 4]), true);
     await setImmediate();
@@ -199,4 +199,19 @@ test('kill previews never suppress ordered state, duplicate notifications or unr
     assert.deepEqual(kills, [2, 1, 3, 4]);
     assert.deepEqual(messages, [0, 1, 2, 3, 4]);
   } finally { transport.close(); }
+});
+
+test('a bundled correction and remote poses retain separate sequence checks', async () => {
+  const { bundleDatagrams, unpackDatagrams } = await import('../webTransportFrames.ts');
+  const { REMOTE_POSES } = await import('../remotePoses.ts');
+  const peer = new Endpoint(), transport = await WebTransportMatch.connect('https://match.example/wt', session, { create: () => peer });
+  const sender = new MatchSequence(), seen: number[] = [];
+  transport.onmessage = bytes => seen.push(bytes[0]);
+  const frame = bundleDatagrams([sender.encode(Uint8Array.of(MOVE_STATE, 3)), sender.encode(Uint8Array.of(REMOTE_POSES))]);
+  assert.deepEqual(unpackDatagrams(frame.slice(0,-1)), []);
+  peer.pushDatagram(frame);
+  peer.pushDatagram(frame);
+  await setImmediate();
+  assert.deepEqual(seen, [MOVE_STATE, REMOTE_POSES]);
+  transport.close();
 });

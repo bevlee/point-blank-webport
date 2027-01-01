@@ -5,6 +5,8 @@ import { Vector3 } from "three";
 import { ServerArsenal } from "./serverArsenal.ts";
 import { CombatWeapons } from "./combatWeapons.ts";
 import { CombatWorld } from "./combatWorld.ts";
+import { CLOCK_OP, clockReply } from "../../../src/net/combatTiming.ts";
+import { shotRewind } from "./shotRewind.ts";
 import { COMBAT_INPUT,decodeCombatRequest,encodeCombatState,encodeCombatEvent } from "../../../src/net/combat.ts";
 import { encodePropState } from "../../../src/net/propState.ts";
 import { weaponMovement } from "./movementWeapons.ts";
@@ -141,7 +143,7 @@ class HostedMatch {
           hold: !!p?.c4Time && Date.now() - p.c4Last < 250, weapon: this.combat?.current(slot) || p?.weaponId || p?.equip?.wpnPrimary || p?.equip?.wpnSecondary || p?.equip?.wpnMelee || matchData().defaultLoadout?.primary || 0 };
       },
       damage: (slot, amount) => this.core.movementDamage(slot, amount),
-      position: (slot, feet) => this.core.setMovementPosition(slot, feet),
+      position: (slot, feet, crouching) => this.core.setMovementPosition(slot, feet, crouching),
       send: (s, bytes) => { this.armCombat(s.slot,s.generation);this.publishVisibility();for (const p of this.peers.values()) if(this.visibility?.canSee(p.slot,s.slot))p.connection.send(bytes, false); },
       failed: error => { log(`match ${key}: movement unavailable: ${error instanceof Error ? error.message : String(error)}`); queueMicrotask(() => { opts.onMovementError?.(); matchEnd(uid, seed, 'MOVEMENT_UNAVAILABLE'); }); },
     });
@@ -381,7 +383,8 @@ export function handleMatch(ws: WebSocket, url: URL, log: (msg: string) => void)
     ws.send(JSON.stringify({ t: "ready" }));
     // round trip: a WebSocket ping's pong (browsers answer them in the network stack), smoothed
     let pingAt = 0;
-    const pinger = setInterval(() => { if (ws.readyState === ws.OPEN) { pingAt = performance.now(); ws.ping(); } }, RTT_PING_MS);
+    const ping = () => { if (ws.readyState === ws.OPEN) { pingAt = performance.now(); ws.ping(); } };
+    const pinger = setInterval(ping, RTT_PING_MS);
     pinger.unref?.();
     ws.on("pong", () => {
       if (!pingAt) return;
@@ -389,6 +392,7 @@ export function handleMatch(ws: WebSocket, url: URL, log: (msg: string) => void)
       pingAt = 0;
       rtt = rtt === undefined ? sample : rtt * 0.75 + sample * 0.25;
     });
+    ping();
     ws.on("close", () => clearInterval(pinger));
     ws.on("message", (raw: RawData, isBinary: boolean) => {
       if (!isBinary) return;
@@ -423,7 +427,19 @@ export function admitMatchPeer(key: string, slot: number, ticket: unknown, conne
       if (d.length > 1 && d[1] !== slot) return;
       if (d[0] !== 65 && matchHooks.controls && !matchHooks.controls(key, slot, claims.playerId)) return;
       // web-only movement trace (src/net/moveTrace.ts): measured by the shadow, never seen by the core
-      if(d[0]===COMBAT_INPUT){if(registered){const req=decodeCombatRequest(d);if(req&&req.slot===slot)m.combat?.receive(req,performance.now());}return;}
+      if (d[0] === CLOCK_OP) {
+        if (registered && d.length === 6) connection.send(clockReply(d, performance.now()), true);
+        return;
+      }
+      if (d[0] === COMBAT_INPUT) {
+        const req = registered && decodeCombatRequest(d);
+        if (req && req.slot === slot) {
+          const at = performance.now(), a = req.action;
+          const rewind = a.kind === "fire" ? shotRewind(at, connection.rttMs?.(), a.firedAt, a.bufferMs) : undefined;
+          m.combat?.receive(req, at, rewind);
+        }
+        return;
+      }
       if (d[0] === MOVE_INPUT) { if (registered) m.movement.receive(slot, d); return; }
       if (d[0] === MOVE_TRACE_OP) { m.moveShadow?.handle(slot, d); return; }
       if(d.length<17 || readHeader(d).accountId!==Number(claims.playerId&255n))return;

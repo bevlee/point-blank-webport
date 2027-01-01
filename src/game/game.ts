@@ -2801,6 +2801,7 @@ export class Game implements BotHost {
       `FPS ${h.fps} · ${this.levelName}\n` +
         `pos ${myFeet.x.toFixed(1)} ${myFeet.y.toFixed(1)} ${myFeet.z.toFixed(1)} ${this.player.isGrounded() ? "G" : "air"}${this.player.isSilent() ? " silent" : ""}\n` +
         `nav ${this.nav?.size ?? 0} · bots ${bots}/${this.bots.length} · net ${this.net.mode}` +
+        (this.net.combatTiming ? "\n" + this.net.combatTiming() : "") +
         (this.bomb ? this.bombDebug(myFeet) : "")
     );
   }

@@ -55,6 +55,8 @@ export class CombatWorld {
     private blasting = false;
     private readonly projectiles = new Map<number, Projectile>();
     private readonly strikes: {
+        shotSeq?: number;
+        rewindMs?: number;
         at: number;
         slot: number;
         generation: number | undefined;
@@ -68,19 +70,29 @@ export class CombatWorld {
     private nextId = 0;
     private tickNumber = 0;
     constructor(core: MatchCore, movement: PlayerMovement, emit: (e: CombatEvent, reliable: boolean) => void, rtt: (slot: number) => number) { this.core = core; this.movement = movement; this.emit = emit; this.rtt = rtt; }
-    private feet(slot: number, rewind = 0): Vector3 | null {
+    private feet(slot: number): Vector3 | null {
+        return this.pose(slot, Date.now())?.feet ?? null;
+    }
+    private pose(slot: number, at: number) {
         const p = this.core.rooms[0]?.players[slot];
         if (!p)
             return null;
         const samples = p.track.history;
         if (!samples.length)
             return null;
-        const at = Date.now() - rewind;
-        let best = samples[0];
-        for (const s of samples)
-            if (Math.abs(s.at - at) < Math.abs(best.at - at))
-                best = s;
-        return new Vector3(...best.p);
+        const sample = (s: typeof samples[number], feet = new Vector3(...s.p)) =>
+            ({ feet, crouch: s.crouching ?? this.crouch(slot) });
+        // Position history resets on respawn. Do not interpolate across long gaps or teleports.
+        for (let i = samples.length - 1; i > 0; --i) {
+            const a = samples[i - 1], b = samples[i];
+            if (at >= b.at) return sample(b);
+            if (at < a.at) continue;
+            const start = new Vector3(...a.p), end = new Vector3(...b.p);
+            const t = (at - a.at) / (b.at - a.at);
+            if (b.at - a.at > 150 || start.distanceToSquared(end) > 9) return t < .5 ? sample(a) : sample(b);
+            return sample(a, start.lerp(end, t));
+        }
+        return sample(samples[0]);
     }
     private crouch(slot: number): boolean { return !!((this.movement.state(slot)?.state[6] ?? 0) & 2); }
     eye(slot: number): Vector3 | null {
@@ -90,25 +102,26 @@ export class CombatWorld {
         return f;
     }
     private direction(yaw: number, pitch: number): Vector3 { return new Vector3(-Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)); }
-    fire(slot: number, w: CombatWeapon, yaw: number, pitch: number, heavy: boolean, spread: number, fx: PbItemEffects, title: CombatBonuses): void {
+    fire(slot: number, w: CombatWeapon, yaw: number, pitch: number, heavy: boolean, spread: number, fx: PbItemEffects, title: CombatBonuses, shotSeq?: number, rewindMs?: number): void {
         if (w.family === 'KNIFE') {
             const p = this.core.rooms[0]?.players[slot];
             if (p)
                 p.protectedUntil = 0;
             for (const hit of heavy ? w.melee.heavy : w.melee.light)
-                this.strikes.push({ at: this.elapsed + hit.at, slot, generation: this.movement.state(slot)?.generation, w: { ...w, pellets: 1, melee: { ...w.melee, damage: hit.damage, heavyDamage: hit.damage } }, yaw, pitch, heavy, fx, title });
+                this.strikes.push({ shotSeq, rewindMs, at: this.elapsed + hit.at, slot, generation: this.movement.state(slot)?.generation, w: { ...w, pellets: 1, melee: { ...w.melee, damage: hit.damage, heavyDamage: hit.damage } }, yaw, pitch, heavy, fx, title });
             return;
         }
-        this.resolveFire(slot, w, yaw, pitch, heavy, spread, fx, title);
+        this.resolveFire(slot, w, yaw, pitch, heavy, spread, fx, title, shotSeq, rewindMs);
     }
-    private resolveFire(slot: number, w: CombatWeapon, yaw: number, pitch: number, heavy: boolean, spread: number, fx: PbItemEffects, title: CombatBonuses): void {
+    private resolveFire(slot: number, w: CombatWeapon, yaw: number, pitch: number, heavy: boolean, spread: number, fx: PbItemEffects, title: CombatBonuses, shotSeq?: number, rewindMs?: number): void {
         const origin = this.eye(slot), scene = this.movement.props;
         if (!origin || !scene)
             return;
         const shooter = this.core.rooms[0]?.players[slot];
         if (shooter)
             shooter.protectedUntil = 0;
-        const forward = this.direction(yaw, pitch), range = (w.family === 'KNIFE' && !(heavy && w.thrownMelee) ? Math.min(3, w.range) : w.range) + title.range, rewind = Math.min(250, Math.max(0, this.rtt(slot) / 2));
+        const forward = this.direction(yaw, pitch), range = (w.family === 'KNIFE' && !(heavy && w.thrownMelee) ? Math.min(3, w.range) : w.range) + title.range, rewind = Math.min(250, Math.max(0, rewindMs ?? this.rtt(slot)));
+        const viewAt = Date.now() - rewind;
         for (let pellet = 0; pellet < w.pellets; pellet++) {
             const angle = spread * Math.PI / 180 * Math.sqrt(this.core.random()), az = this.core.random() * Math.PI * 2;
             const right = new Vector3(Math.cos(yaw), 0, -Math.sin(yaw)), up = new Vector3().crossVectors(right, forward);
@@ -134,10 +147,10 @@ export class CombatWorld {
                 for (const p of this.core.rooms[0]?.players ?? []) {
                     if (p.slot === slot || p.dead || !p.client)
                         continue;
-                    const f = this.feet(p.slot, rewind);
-                    if (!f)
+                    const pose = this.pose(p.slot, viewAt);
+                    if (!pose)
                         continue;
-                    const crouch = this.crouch(p.slot);
+                    const { feet: f, crouch } = pose;
                     const h = new RAPIER.Ball(.22).castRay(ray, { x: f.x, y: f.y + (crouch ? 1 : 1.6), z: f.z }, rotation, limit, true);
                     const body = new RAPIER.Capsule(crouch ? .18 : .38, .32).castRay(ray, { x: f.x, y: f.y + (crouch ? .5 : .85), z: f.z }, rotation, limit, true);
                     const head = h >= travelled && h < limit && !(body >= travelled && body < h);
@@ -150,7 +163,7 @@ export class CombatWorld {
                     targets.splice(1);
                 for (const target of targets) {
                     const thickness = crossed && terrain && target.distance > entry ? wallDamageThickness(terrain.thickness) : 0;
-                    this.hitCharacter(slot, target.slot, w, heavy, target.head, target.distance, range, thickness, fx, title);
+                    this.hitCharacter(slot, target.slot, w, heavy, target.head, target.distance, range, thickness, fx, title, dir, shotSeq);
                     end = origin.clone().addScaledVector(dir, target.distance);
                 }
                 if (crossed && first)
@@ -179,7 +192,7 @@ export class CombatWorld {
         const wall = thickness > 0 && thickness < 100 ? 1 - thickness * .01 : 1;
         return Math.trunc(Math.max(1, base * (head ? 1.5 : 1) * (1 + (fx.bulletDamageUp ?? 0)) * (head ? 1 : rate * wall) + .5));
     }
-    private hitCharacter(slot: number, victim: number, w: CombatWeapon, heavy: boolean, head: boolean, distance: number, range: number, thickness: number, fx: PbItemEffects, title: CombatBonuses): void {
+    private hitCharacter(slot: number, victim: number, w: CombatWeapon, heavy: boolean, head: boolean, distance: number, range: number, thickness: number, fx: PbItemEffects, title: CombatBonuses, dir: Vector3, shotSeq?: number): void {
         const room = this.core.rooms[0], target = room?.players[victim], attacker = room?.players[slot];
         if (!target || target.immortal || target.protectedUntil > Date.now() || room?.roomType !== 24 && attacker?.team === target.team)
             return;
@@ -190,7 +203,7 @@ export class CombatWorld {
         }
         const dealt = blocked ? 0 : this.core.serverHit(slot, victim, w.id, this.bulletDamage(w, heavy, head, distance, range, thickness, fx, title), head);
         if (dealt > 0 || blocked)
-            this.emit({ kind: 'hit', slot, victim, damage: dealt, head, killed: !!target?.dead }, true);
+            this.emit({ kind: 'hit', slot, victim, ...(shotSeq ? { shotSeq } : {}), damage: dealt, head, killed: !!target?.dead }, true);
     }
     private hitProp(slot: number, w: CombatWeapon, handle: number, distance: number, range: number, fx: PbItemEffects, title: CombatBonuses): boolean {
         const scene = this.movement.props, owner = scene?.owner(handle);
@@ -246,7 +259,7 @@ export class CombatWorld {
             this.strikes.splice(i, 1);
             const player = this.core.rooms[0]?.players[hit.slot];
             if (player && !player.dead && weaponBase(player.weaponId) === hit.w.id && this.movement.state(hit.slot)?.generation === hit.generation)
-                this.resolveFire(hit.slot, hit.w, hit.yaw, hit.pitch, hit.heavy, 0, hit.fx, hit.title);
+                this.resolveFire(hit.slot, hit.w, hit.yaw, hit.pitch, hit.heavy, 0, hit.fx, hit.title, hit.shotSeq, hit.rewindMs);
         }
         for (let i = this.clouds.length - 1; i >= 0; i--)
             if (this.clouds[i].until < this.elapsed)

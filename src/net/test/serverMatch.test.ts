@@ -80,7 +80,7 @@ test("the server's zone caps use the client's balance (head / torso / limb)", ()
   assert.deepEqual({ ...ZONE_MULTIPLIER }, { head: ZoneMultiplier.head, torso: ZoneMultiplier.torso, limb: ZoneMultiplier.limb });
 });
 
-test("server-hosted match: the server applies damage, declares the kill, Server.Game scores it", async () => {
+test("server-hosted match: the server applies damage, declares the kill, Server.Game scores it", async t => {
   const httpServer = http.createServer();
   const stopMatch = listenMatch(httpServer);
   await new Promise<void>((r) => httpServer.listen(0, "127.0.0.1", () => r()));
@@ -112,6 +112,7 @@ test("server-hosted match: the server applies damage, declares the kill, Server.
   await Promise.all([A.connect(), B.connect(), C.connect()]);
   assert.ok(A.link.connected && B.link.connected && C.link.connected, "REGISTER 65 -> CONNECT 66 for every slot over /match");
   assert.equal(B.serverAuthoritative, true);
+  await until("server clock negotiated", 2000, () => A.link.clock.stamp(performance.now()) !== undefined);
 
   // ---- Server.Game RESPAWN_ACK -> RespawnSync (what respawnSlot sends)
   const weapons = { primary: WEAPON, secondary: 202022, melee: 301001, explosive: 407001, special: 0 };
@@ -137,6 +138,8 @@ test("server-hosted match: the server applies damage, declares the kill, Server.
     await sleep(200);assert.equal(matchLife(uid,seed,1)?.life,100,"client hit claim is ignored");
     // Spawn protection is server time. Fire intents contain aim, never a victim, origin or damage.
     await sleep(4100);
+    // Fix spread for this headshot fixture without changing live weapon behavior.
+    t.mock.method(matchCoreOf(uid, seed)!, "random", () => 0);
     A.sendCombat({kind:"fire",yaw:Math.PI/2,pitch:0,heavy:false});
     await until("first server ray hit",2000,()=>hpB.find(e=>e.hp<100));
     assert.ok((matchLife(uid,seed,1)?.life??100)<100);

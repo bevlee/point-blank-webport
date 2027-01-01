@@ -1,3 +1,4 @@
+import { MotionBuffer } from "./combatTiming.ts";
 import {encodeCombatRequest,type CombatAction,type CombatState,type CombatEvent} from "./combat.ts";
 import type { PropState } from "./propState.ts";
 import type { MovementState } from "./movement";
@@ -127,7 +128,7 @@ export interface BattleNetOptions {
   roster: RosterEntry[];
   serverUrl?: string;
   sendHz?: number; // default 25
-  interpDelayMs?: number; // default 100
+  interpDelayMs?: number; // optional fixed override for tests
   /** TCP room session: enables kill reporting (DEATH_REQ/ACK) and auto RESPAWN_REQ. */
   room?: RoomClient;
 }
@@ -263,7 +264,25 @@ export class PbBattleNet implements NetAdapter {
   private lastWeaponAt = 0;
   private ticker: ReturnType<typeof setInterval> | null = null;
   private sendIntervalMs: number;
-  private interpDelayMs: number;
+  private motionBuffer = new MotionBuffer();
+  private fixedDelay?: number;
+  private get interpDelayMs(): number { return this.fixedDelay ?? this.motionBuffer.delay; }
+  private shotTimes = new Map<number, number>();
+  private hitMs?: number;
+  private killMs?: number;
+  private deathMs?: number;
+  private lastDeath = new Map<string, number>();
+  private lethalShot = new Map<string, number>();
+  deathFrame(id: string): void {
+    const now = performance.now();
+    this.lastDeath.set(id, now);
+    const start = this.lethalShot.get(id);
+    if (start !== undefined && now - start < 2000) this.deathMs = Math.round(now - start);
+    this.lethalShot.delete(id);
+  }
+  combatTiming(): string {
+    return `buffer ${Math.round(this.interpDelayMs)} ms · hit ${this.hitMs ?? "–"} ms · kill ${this.killMs ?? "–"} ms · death frame ${this.deathMs ?? "–"} ms`;
+  }
   private room: RoomClient | null;
   /** puts back the room hooks this battle wrapped (RoomClient outlives the match) */
   private restoreRoomHooks: (() => void) | null = null;
@@ -293,7 +312,7 @@ export class PbBattleNet implements NetAdapter {
     loadWeaponNames();
     for (const r of opts.roster) this.roster.set(r.slot, r);
     this.sendIntervalMs = 1000 / (opts.sendHz ?? 25);
-    this.interpDelayMs = opts.interpDelayMs ?? 100;
+    this.fixedDelay = opts.interpDelayMs;
     this.link.onActions = (actions) => this.onActions(actions);
     this.room = opts.room ?? null;
     if (this.room) {
@@ -343,11 +362,27 @@ export class PbBattleNet implements NetAdapter {
     };
     this.link.onCombat = s=>{
       const old=this.combatState;if(old&&(s.generation<old.generation||s.generation===old.generation&&s.revision<=old.revision))return;
-      if(old?.generation!==s.generation){this.combatPending=[];this.combatSeq=s.ack;}
+      if(old?.generation!==s.generation){this.shotTimes.clear();this.combatPending=[];this.combatSeq=s.ack;}
       this.combatPending=this.combatPending.filter(p=>p.seq>s.ack);this.combatSeq=Math.max(this.combatSeq,s.ack);this.combatState=s;
       for(const cb of this.combatCbs)cb(this.projectCombat(s));
     };
-    this.link.onCombatEvent = e=>{for(const cb of this.combatEventCbs)cb(e);};
+    this.link.onCombatEvent = e => {
+      if (e.kind === 'hit') {
+        if (e.killed) this.confirmDeath(e.victim);
+        const start = e.shotSeq && this.shotTimes.get(e.shotSeq);
+        if (start !== undefined) {
+          this.hitMs = Math.round(performance.now() - start);
+          if (e.killed) {
+            this.killMs = this.hitMs;
+            const id = slotId(e.victim), frame = this.lastDeath.get(id);
+            this.deathMs = undefined;
+            if (frame !== undefined && frame >= start) this.deathMs = Math.round(frame - start);
+            else this.lethalShot.set(id, start);
+          }
+        }
+      }
+      for (const cb of this.combatEventCbs) cb(e);
+    };
     this.link.onProps = s => {
       const old=this.propState;if(old&&(s.round<old.round||s.round===old.round&&s.revision<=old.revision))return;
       this.propState=s;for(const cb of this.propStateCbs)cb(s);
@@ -356,8 +391,9 @@ export class PbBattleNet implements NetAdapter {
       if(s.slot!==this.link.session.slot&&!(this.visibilityMask&(1<<s.slot)))return;
       const previous = this.movementStates.get(s.slot);
       if (previous && (s.generation < previous.generation || s.generation === previous.generation && s.tick <= previous.tick)) return;
+      if (previous && s.generation !== previous.generation) this.deathUntil.delete(s.slot);
       this.movementStates.set(s.slot, s);
-      if (s.slot === this.link.session.slot) { for (const cb of this.movementCbs) cb(s); }
+      if (s.slot === this.link.session.slot) { this.motionBuffer.sample(performance.now(), previous ? s.tick - previous.tick : 3); for (const cb of this.movementCbs) cb(s); }
       else {
         const flags = s.state[6], crouch = !!(flags & 2), moving = Math.hypot(s.state[3], s.state[5]) > .1;
         const previousAction = this.movementActions.get(s.slot);
@@ -384,6 +420,7 @@ export class PbBattleNet implements NetAdapter {
    *  re-arms the slot from its last RESPAWN (serverMatch.ts attach). 4003 (kicked) / 4004 (left the battle) end it for good. */
   private startReconnect(why: string): void {
     if (/^400[345] /.test(why)) { console.warn(`[match] link closed for good: ${why}`); return; }
+    this.motionBuffer = new MotionBuffer();
     this.reconnecting = true;this.combatPending=[];this.combatState=null;
     console.warn(`[match] link to the server lost (${why}); reconnecting`);
     const deadline = Date.now() + 60000;
@@ -441,10 +478,22 @@ export class PbBattleNet implements NetAdapter {
   private combatEventCbs=new Set<(e:CombatEvent)=>void>();
   onCombat(cb:(s:CombatState)=>void):()=>void{this.combatCbs.add(cb);if(this.combatState)cb(this.projectCombat(this.combatState));return()=>this.combatCbs.delete(cb);}
   onCombatEvent(cb:(e:CombatEvent)=>void):()=>void{this.combatEventCbs.add(cb);return()=>this.combatEventCbs.delete(cb);}
-  sendCombat(action:CombatAction):void{
+  sendCombat(action:CombatAction):number | undefined{
     const s=this.combatState;if(!s||this.combatPending.length>=128)return;
     const seq=++this.combatSeq;this.combatPending.push({seq,action});
+    if (action.kind === 'fire') {
+      const now = performance.now();
+      const firedAt = this.link.clock.stamp(now);
+      action = { kind: 'fire', yaw: action.yaw, pitch: action.pitch, heavy: action.heavy };
+      if (firedAt !== undefined) {
+        action.firedAt = firedAt;
+        action.bufferMs = Math.max(20, Math.min(120, Math.round(this.interpDelayMs)));
+      }
+      this.shotTimes.set(seq, now);
+      if (this.shotTimes.size > 128) this.shotTimes.delete(this.shotTimes.keys().next().value!);
+    }
     this.link.sendRaw(encodeCombatRequest({slot:this.link.session.slot,generation:s.generation,seq,action}),true);
+    return seq;
   }
   private projectCombat(s:CombatState):CombatState{
     const out={...s,items:s.items.map(i=>({...i}))};
@@ -603,6 +652,20 @@ export class PbBattleNet implements NetAdapter {
   onRemoteKill(cb: (e: KillEvent) => void): () => void { this.killCbs.add(cb); return () => this.killCbs.delete(cb); }
   onRemoteLeave(cb: (id: string) => void): () => void { this.leaveCbs.add(cb); return () => this.leaveCbs.delete(cb); }
 
+  // The kill can beat an older position/HP packet across transports. Discard pre-kill
+  // samples and briefly reject stale HP. A new spawn generation takes precedence.
+  private deathUntil = new Map<number, number>();
+  private confirmDeath(slot: number): void {
+    if (slot === this.link.session.slot) return;
+    const buf = this.buffers.get(slot);
+    const last = buf?.at(-1);
+    if (buf && last?.s.alive) {
+      buf.length = 0;
+      buf.push({ at: Date.now(), s: { ...last.s, alive: false, hp: 0 } });
+    }
+    this.deathUntil.set(slot, Date.now() + 500);
+  }
+
   /** last kill emitted per victim (ms): the same death arrives twice, see emitKill */
   private lastKillAt = new Map<string, number>();
 
@@ -616,6 +679,7 @@ export class PbBattleNet implements NetAdapter {
     const now = Date.now(), last = this.lastKillAt.get(e.victimId) ?? -Infinity;
     if (now - last < 1500) return;
     this.lastKillAt.set(e.victimId, now);
+    this.confirmDeath(Number(e.victimId.slice(4)));
     for (const cb of this.killCbs) cb(e);
   }
 
@@ -715,12 +779,14 @@ export class PbBattleNet implements NetAdapter {
         }
       }
       if (a.slot !== this.link.session.slot) this.dropsAndRadio(a);
+      if (a.posRot && now < (this.deathUntil.get(a.slot) ?? 0) && a.hp !== 0) a.hp = 0;
       if (a.slot !== this.link.session.slot && a.posRot && a.hp !== undefined) this.checkKillMark(a);
       if (!a.posRot || a.slot === this.link.session.slot) continue;
       const prev = this.latest(a.slot);
       const r = this.rosterEntry(a.slot);
       const act = a.actionState?.action ?? 0;
       const hp = a.hp ?? prev?.hp ?? 100;
+      if (!hp && prev?.alive) this.deathUntil.set(a.slot, now + 500);
       const alive = hp > 0;
       const torso = TORSO_NAMES[(act >> TORSO_SHIFT) & TORSO_MASK] ?? "idle";
       const moving = (act & FLAG_MOVING) !== 0;
@@ -763,6 +829,8 @@ export class PbBattleNet implements NetAdapter {
       // equipment) or never reached us, so ask the server for what the slot wears now (3666 -> 3667 -> onRespawnAck)
       if (!this.buffers.has(a.slot) && !s.bot) this.room?.requestEquip?.(a.slot);
       const buf = this.buffers.get(a.slot) ?? [];
+      // Interpolate motion within a life only. Never blend through death or respawn.
+      if (prev && prev.alive !== alive) buf.length = 0;
       buf.push({ at: now, s });
       while (buf.length > 32) buf.shift();
       this.buffers.set(a.slot, buf);
@@ -846,6 +914,7 @@ export class PbBattleNet implements NetAdapter {
       const serverLeft = !bot && st !== undefined && st < SLOT_LOAD;
       const silent = now - (this.lastSeen.get(slot) ?? 0) > (bot ? BOT_SILENT_MS : 5000);
       if (serverLeft || (silent && (!this.room || bot))) {
+        this.deathUntil.delete(slot);
         this.buffers.delete(slot);
         this.lastSeen.delete(slot);
         for (const cb of this.leaveCbs) cb(slotId(slot));
@@ -875,13 +944,22 @@ export function interpolate(buf: { at: number; s: PlayerState }[], at: number): 
   while (i > 0 && buf[i - 1].at > at) i--;
   const b = buf[i];
   const a = i > 0 ? buf[i - 1] : b;
-  if (a === b) {
+  if (a === b || at >= b.at) {
     const ex = Math.min(150, Math.max(0, at - b.at)) / 1000;
-    return { ...b.s, pos: [b.s.pos[0] + b.s.vel[0] * ex, b.s.pos[1] + b.s.vel[1] * ex, b.s.pos[2] + b.s.vel[2] * ex] };
-  }
-  if (at >= b.at) {
-    const ex = Math.min(150, at - b.at) / 1000;
-    return { ...b.s, pos: [b.s.pos[0] + b.s.vel[0] * ex, b.s.pos[1] + b.s.vel[1] * ex, b.s.pos[2] + b.s.vel[2] * ex] };
+    if (!ex || !b.s.alive || a.s.alive !== b.s.alive) return b.s;
+    let v = b.s.vel;
+    // Queued snapshots can arrive in the same millisecond. Their last pair's
+    // apparent velocity would fling the player across the map during the next gap.
+    // Use a wider sample only for bursts, preserving the server's interpolation delay.
+    if (a !== b && b.at - a.at < 16) {
+      let j = i - 1;
+      while (j > 0 && b.at - buf[j].at < 50 && buf[j - 1].s.alive === b.s.alive) j--;
+      const start = buf[j];
+      const dt = (b.at - start.at) / 1000;
+      if (dt < 0.016 || dt > 0.25) return b.s;
+      v = [(b.s.pos[0] - start.s.pos[0]) / dt, (b.s.pos[1] - start.s.pos[1]) / dt, (b.s.pos[2] - start.s.pos[2]) / dt];
+    }
+    return { ...b.s, pos: [b.s.pos[0] + v[0] * ex, b.s.pos[1] + v[1] * ex, b.s.pos[2] + v[2] * ex] };
   }
   const t = Math.min(1, Math.max(0, (at - a.at) / Math.max(1, b.at - a.at)));
   return {

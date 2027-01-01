@@ -41,7 +41,7 @@ export interface ArsenalHost {
     allowed(slot: number): boolean;
     state(s: CombatState): void;
     equipped(slot: number, weapon: number): void;
-    fire(slot: number, w: CombatWeapon, yaw: number, pitch: number, heavy: boolean, spread: number, fx: PbItemEffects, title: CombatBonuses): void;
+    fire(slot: number, w: CombatWeapon, yaw: number, pitch: number, heavy: boolean, spread: number, fx: PbItemEffects, title: CombatBonuses, shotSeq?: number, rewindMs?: number): void;
     canThrow?(slot: number): boolean;
     throw(slot: number, w: CombatWeapon, yaw: number, pitch: number, fx: PbItemEffects, title: CombatBonuses): void;
     trigger(slot: number): void;
@@ -82,7 +82,7 @@ export class ServerArsenal {
         this.host.equipped(slot, weapon);
         this.publish(slot, seat);
     }
-    receive(r: CombatRequest, now: number): boolean {
+    receive(r: CombatRequest, now: number, rewindMs?: number): boolean {
         const s = this.seats.get(r.slot);
         if (!s || s.generation !== r.generation || r.seq <= s.ack || r.seq > s.ack + 4096)
             return false;
@@ -145,7 +145,7 @@ export class ServerArsenal {
                         else if (w.id === 412001)
                             this.host.trigger(r.slot);
                         else
-                            this.host.fire(r.slot, w.cost > 1 && rounds < w.cost ? { ...w, pellets: w.pellets / w.cost * rounds } : w, a.yaw, a.pitch, a.heavy, spread, s.effects, s.title);
+                            this.host.fire(r.slot, w.cost > 1 && rounds < w.cost ? { ...w, pellets: w.pellets / w.cost * rounds } : w, a.yaw, a.pitch, a.heavy, spread, s.effects, s.title, r.seq, rewindMs);
                         accepted = true;
                     }
                 }

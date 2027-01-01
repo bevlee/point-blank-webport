@@ -1,3 +1,4 @@
+import { CLOCK_OP } from './combatTiming.ts';
 import {COMBAT_EVENT} from "./combat.ts";
 import { MOVE_INPUT, MOVE_STATE } from "./movement.ts";
 import { MOVE_TRACE_OP } from './moveTrace.ts';
@@ -7,6 +8,7 @@ import { MAX_MATCH_PACKET } from './webTransportFrames.ts';
 export class MatchSequence {
   private sent = 0;
   private newest = 0;
+  private newestClock = 0;
   private newestTrace = 0;
   private newestMovementInput = 0;
   private newestMovementState = 0;
@@ -27,6 +29,11 @@ export class MatchSequence {
       const input = wire[4] === MOVE_INPUT;
       if (seq <= (input ? this.newestMovementInput : this.newestMovementState)) return null;
       if (input) this.newestMovementInput = seq; else this.newestMovementState = seq;
+      return { data: wire.slice(4), staleState: false };
+    }
+    if (wire[4] === CLOCK_OP) {
+      if (seq <= this.newestClock) return null;
+      this.newestClock = seq;
       return { data: wire.slice(4), staleState: false };
     }
     if (wire[4] === MOVE_TRACE_OP) {

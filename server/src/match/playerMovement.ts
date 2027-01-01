@@ -21,7 +21,7 @@ export interface MovementHost {
   propExplosion?(p: PhysicsProp, slot: number, weapon: number): void;
   weaponMovement(id: number): MovementState["moveNormal"];
   life(slot: number): MovementLife;
-  position(slot: number, feet: [number, number, number]): void;
+  position(slot: number, feet: [number, number, number], crouching: boolean): void;
   damage(slot: number, amount: number): void;
   send(s: MovementState, bytes: Uint8Array): void;
   failed(error: unknown): void;
@@ -101,7 +101,7 @@ export class PlayerMovement {
         if (life.running && sim.feet(true).y < (this.geo?.bounds.min[1] ?? -1000) - 10) this.host.damage(slot, PB_CHARA.hp);
       } else seat.queue.clear();
       const f = sim.feet(true);
-      this.host.position(slot, [f.x, f.y, f.z]);
+      this.host.position(slot, [f.x, f.y, f.z], seat.sim.crouching);
       if (this.tickNumber % 3 === 0) this.publish(slot, seat);
       sim.collider.setEnabled(false);
     }
@@ -117,7 +117,7 @@ export class PlayerMovement {
     const s: MovementState = { slot, generation: seat.generation, respawn: seat.respawn, tick: this.tickNumber, ack: seat.ack,
       yaw: seat.yaw, pitch: seat.pitch, active: life.alive && life.running, hold: life.hold, state: seat.sim.exportState(), title: { ...seat.sim.titleMove }, moveNormal: this.host.weaponMovement(life.weapon) };
     seat.last = s;
-    const f = seat.sim.feet(true); this.host.position(slot, [f.x, f.y, f.z]);
+    const f = seat.sim.feet(true); this.host.position(slot, [f.x, f.y, f.z], seat.sim.crouching);
     this.host.send(s, encodeMovementState(s));
   }
   geometryProps(): PhysicsProp[] { return this.geo?.movementProps.objects ?? []; }

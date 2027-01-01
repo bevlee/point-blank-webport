@@ -1,6 +1,8 @@
 import type { Actor, KillInfo, Team } from "./types";
 
 export interface MatchConfig {
+  /** Online death effects can arrive after the corresponding team score. */
+  serverScore?: boolean;
   /** TDM: kill limit; BOMB: rounds;
    * DESTROY: rounds, the server ends each one by a bar at 0 or the clock;
    * ANNIHILATION / ACE: rounds the server ends by a side wiped (Annihilation) or a kill (Ace), no objectives */
@@ -157,12 +159,12 @@ export class Match {
         if (info.headshot) k.headshots++;
       }
       this.life.set(info.killer.id, (this.life.get(info.killer.id) ?? 0) + 1);
-      if (this.phase === "live" && this.cfg.mode === "TDM") this.score[info.killer.team]++;
+      if (!this.cfg.serverScore && this.phase === "live" && this.cfg.mode === "TDM") this.score[info.killer.team]++;
     }
     this.feed.push(info);
     if (this.feed.length > 30) this.feed.shift();
     this.killCbs.forEach((cb) => cb(info));
-    if (this.phase === "live" && this.cfg.mode === "TDM" && Math.max(...this.score) >= this.cfg.killLimit) this.end();
+    if (!this.cfg.serverScore && this.phase === "live" && this.cfg.mode === "TDM" && Math.max(...this.score) >= this.cfg.killLimit) this.end();
   }
 
   /** BOMB: the round is over for `winner` (null = draw). Server-ts sends the counts (5155); offline the caller counts. */

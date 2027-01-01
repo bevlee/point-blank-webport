@@ -40,6 +40,8 @@ export class NameTags {
   private cam = new THREE.Vector3();
   private target: Actor | null = null;
   private timer = 0;
+  private width = 0;
+  private height = 0;
   /** HUD option "show ally nick" (g_d80ba8+0xbc) */
   showAllies = true;
 
@@ -50,6 +52,7 @@ export class NameTags {
 
   /** pickEnemy: the enemy under the crosshair within weapon reach (world-occluded), or null. gm: a GM observing (both teams). */
   update(dt: number, camera: THREE.PerspectiveCamera, me: Actor, actors: Iterable<Actor>, show: boolean, pickEnemy: () => Actor | null, gm: GmNicks | null = null): void {
+    if (show) { this.width = viewW(); this.height = viewH(); }
     let n = 0;
     if (show && gm) {
       this.target = null;
@@ -99,7 +102,7 @@ export class NameTags {
     if (el.dataset.bg !== bg) { el.dataset.bg = bg; el.style.background = bg; el.style.width = el.style.height = wh; }
     const d = Math.trunc(dist);
     // transform moves the tag on the compositor: left/top rewrites forced a layout pass for every name, every frame
-    const sx = (this.v.x * 0.5 + 0.5) * viewW(), sy = (-this.v.y * 0.5 + 0.5) * viewH();
+    const sx = (this.v.x * 0.5 + 0.5) * this.width, sy = (-this.v.y * 0.5 + 0.5) * this.height;
     // normal 0x74fc60: lifted by trunc(distance) px; GM 0x74fe00: no lift; badge: 24x24 at (x - 12, y - 10)
     const x = Math.round((cell ? sx - 12 : sx) * 10) / 10;
     const y = Math.round((cell ? sy - 10 : gm ? sy : sy - (d > 9000 ? 0 : d)) * 10) / 10;

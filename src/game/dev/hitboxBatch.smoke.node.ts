@@ -1,11 +1,11 @@
-// Node smoke: HitColliders.sync's batched refresh (visual root updateWorldMatrix(true, true) once + boneHitboxWorld(..., false))
+// Node smoke: HitColliders.sync's batched refresh (cached hitbox paths + boneHitboxWorld(..., false))
 // gives the SAME hitbox transforms as the old per-hitbox updateWorldMatrix(true, false), on a posed real character skeleton.
 //
 //   npx esbuild src/game/dev/hitboxBatch.smoke.node.ts --bundle --platform=node --format=esm --outfile=<tmp>/hbb.mjs && node <tmp>/hbb.mjs
 import fs from "node:fs";
 import path from "node:path";
 import * as THREE from "three";
-import { boneHitboxWorld, getBoneHitboxes } from "../charModel";
+import { hitboxTransforms, boneHitboxWorld, getBoneHitboxes } from "../charModel";
 
 interface GlbNode { name?: string; translation?: number[]; rotation?: number[]; scale?: number[]; matrix?: number[]; children?: number[] }
 function parseGLB(buf: Buffer): { nodes: GlbNode[]; roots: number[] } {
@@ -36,6 +36,8 @@ const actor = new THREE.Group(); // like CharVisual.root: moved / rotated every 
 actor.add(scene);
 const hbs = getBoneHitboxes(actor);
 
+const paths = hitboxTransforms(actor, hbs);
+if (!paths.length) throw new Error("empty hitbox paths");
 let seed = 7;
 const rnd = () => ((seed = (seed * 1664525 + 1013904223) >>> 0) / 2 ** 32) - 0.5;
 let fails = 0, worst = 0;
@@ -46,7 +48,7 @@ for (let frame = 0; frame < 50; frame++) {
   const a = hbs.map(() => ({ c: new THREE.Vector3(), q: new THREE.Quaternion() }));
   for (let i = 0; i < hbs.length; i++) boneHitboxWorld(hbs[i], a[i].c, a[i].q); // old path
   actor.traverse((o) => o.matrixWorld.identity()); // forget the old result
-  actor.updateWorldMatrix(true, true); // new path: once
+  for (const node of paths) node.updateWorldMatrix(node === actor, false);
   for (let i = 0; i < hbs.length; i++) {
     const c = new THREE.Vector3(), q = new THREE.Quaternion();
     boneHitboxWorld(hbs[i], c, q, undefined, false);

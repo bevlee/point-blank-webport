@@ -413,7 +413,7 @@ export class Game implements BotHost {
     this.levelName = d.levelName;
     this.net = d.net ?? new LocalNetAdapter();
     this.hud = new Hud();
-    this.match = new Match({ ...matchConfigFromUrl(), ...d.match });
+    this.match = new Match({ ...matchConfigFromUrl(), ...d.match, serverScore: !!this.net.serverAuthoritative });
     this.onMatchEnd = d.onMatchEnd ?? null;
     this.onLeave = d.onLeave ?? null;
     this.respawnCut = d.itemEffects?.respawnCut ?? 0;

@@ -161,6 +161,9 @@ export class PbHud {
   private xhExpand = new Map<number, number>();
   private xhLen: number = CROSSHAIR.len;
   private hitT = -1;
+  private viewportWidth = 1;
+  private viewportHeight = 1;
+  private staticFx: string | null = null;
   /** screen blood (layout.ts SCREEN_BLOOD): its own canvas, first in the DOM so it sits UNDER the HUD scenes the
    *  way the client draws it; the fx canvas above holds the crosshair / hit marker / damage arcs. */
   private bloodCv: HTMLCanvasElement;
@@ -400,8 +403,11 @@ export class PbHud {
   /** Window size -> design box + anchors. Called every frame (cheap when unchanged). */
   private fit(): boolean {
     const W = this.root.clientWidth || viewW(), H = this.root.clientHeight || viewH();
+    this.viewportWidth = W;
+    this.viewportHeight = H;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     if (this.fx.width !== Math.round(W * dpr) || this.fx.height !== Math.round(H * dpr)) {
+      this.staticFx = null;
       this.fx.width = this.bloodCv.width = Math.round(W * dpr);
       this.fx.height = this.bloodCv.height = Math.round(H * dpr);
     }
@@ -459,7 +465,7 @@ export class PbHud {
     const y0 = stageY0(d.stageType ?? 0);
     if (this.bannerY0 !== y0) { this.bannerY0 = y0; this.banner.style.top = `${130 + y0}px`; }
     if (this.ready) {
-      const W = this.root.clientWidth || viewW(), H = this.root.clientHeight || viewH();
+      const W = this.viewportWidth, H = this.viewportHeight;
       const live = !d.final && d.phase !== "ended";
       // Cross exe panels (window px). Kill cam, round result and minimap have no decoded Cross position yet: not drawn.
       this.chara.render(d, W, H, live && !d.dead && !d.showBoard && !d.observing);
@@ -556,7 +562,7 @@ export class PbHud {
     this.blood += dt; // seconds since the trigger (Cross 0x746c80: alpha = cos(t / 2) for pi s)
     const tex = this.bloodTex, g = this.bloodG;
     if (!tex) { this.blood = -1; return; }
-    const dpr = this.bloodCv.width / Math.max(1, this.root.clientWidth || viewW());
+    const dpr = this.bloodCv.width / Math.max(1, this.viewportWidth);
     const W = this.bloodCv.width / dpr, H = this.bloodCv.height / dpr;
     g.setTransform(1, 0, 0, 1, 0, 0);
     g.clearRect(0, 0, this.bloodCv.width, this.bloodCv.height);
@@ -575,7 +581,13 @@ export class PbHud {
   }
 
   private drawFx(dt: number, spreadDeg: number | null): void {
-    const g = this.g, dpr = this.fx.width / Math.max(1, this.root.clientWidth || viewW());
+    // Retain the crosshair pixels between frames when no transient effect needs advancing.
+    const key = this.hitT < 0 && !this.arcs.length && !this.grenades.length
+      ? [this.viewportWidth, this.viewportHeight, spreadDeg, this.xhLen, this.crosshairType, ...this.crosshairColor].join("/")
+      : null;
+    if (key !== null && key === this.staticFx) return;
+    this.staticFx = key;
+    const g = this.g, dpr = this.fx.width / Math.max(1, this.viewportWidth);
     const W = this.fx.width / dpr, H = this.fx.height / dpr;
     g.setTransform(1, 0, 0, 1, 0, 0);
     g.clearRect(0, 0, this.fx.width, this.fx.height);

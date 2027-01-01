@@ -1,6 +1,6 @@
 import type RAPIER from "@dimforge/rapier3d-compat";
 import * as THREE from "three";
-import { boneHitboxWorld, getBoneHitboxes, hitboxGameZone, type BoneHitbox } from "./charModel";
+import { hitboxTransforms, boneHitboxWorld, getBoneHitboxes, hitboxGameZone, type BoneHitbox } from "./charModel";
 import { HITBOX_CROUCH, HITBOX_STAND, type ZoneShape } from "./hitbox";
 import { HITBOX_COLLISION_GROUPS, type Actor, type HitZone } from "./types";
 
@@ -21,6 +21,7 @@ interface BoneEntry {
   actor: Actor;
   cols: RAPIER.Collider[];
   hbs: BoneHitbox[];
+  transforms: THREE.Object3D[];
   enabled: boolean;
 }
 
@@ -73,7 +74,7 @@ export class HitColliders {
         this.byHandle.set(c.handle, { actor, zone: toHitZone(hitboxGameZone(hb.zone)) });
         return c;
       });
-      this.entries.set(actor.id, { kind: "bones", actor, cols, hbs, enabled: true });
+      this.entries.set(actor.id, { kind: "bones", actor, cols, hbs, transforms: hitboxTransforms(actor.visualRoot, hbs), enabled: true });
       return;
     }
     const body = this.world.createRigidBody(this.R.RigidBodyDesc.kinematicPositionBased().setTranslation(0, -1000, 0));
@@ -124,8 +125,7 @@ export class HitColliders {
       }
       if (!on) continue;
       if (e.kind === "bones") {
-        // one matrix refresh of the visual's whole hierarchy per actor (was: ancestors of every hitbox bone)
-        e.actor.visualRoot?.updateWorldMatrix(true, true);
+        for (const node of e.transforms) node.updateWorldMatrix(node === e.actor.visualRoot, false);
         const t = this._t, r = this._r;
         for (let i = 0; i < e.hbs.length; i++) {
           boneHitboxWorld(e.hbs[i], this._c, this._q, undefined, false);

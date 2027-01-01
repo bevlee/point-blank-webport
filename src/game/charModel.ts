@@ -725,6 +725,18 @@ export function debugCharVisuals(): CharVisual[] {
 }
 if (animLog && typeof window !== "undefined") (window as unknown as { __pbChars: () => CharVisual[] }).__pbChars = debugCharVisuals;
 
+export function hitboxTransforms(root: THREE.Object3D | undefined, hbs: BoneHitbox[]): THREE.Object3D[] {
+  // Cache the parent-first paths. Weapons and decorative bones do not affect hitboxes.
+  const paths = new Set<THREE.Object3D>();
+  const include = (node: THREE.Object3D): void => {
+    if (paths.has(node)) return;
+    if (node.parent && node !== root) include(node.parent);
+    paths.add(node);
+  };
+  for (const hb of hbs) include(hb.bone);
+  return [...paths];
+}
+
 /**
  * Per-bone hitboxes of an original character (20 on swat_male: Head, Neck, Spine1-3, Root, clavicles, arms, hands,
  * thighs, calves, feet). `model` = CharVisual.root / CharVisual.model or any object containing the skeleton.

@@ -23,6 +23,7 @@ export interface MovementHost {
   life(slot: number): MovementLife;
   position(slot: number, feet: [number, number, number], crouching: boolean): void;
   damage(slot: number, amount: number): void;
+  beginFrame?(): void;
   send(s: MovementState, bytes: Uint8Array): void;
   failed(error: unknown): void;
 }
@@ -64,7 +65,10 @@ export class PlayerMovement {
     const seat: Seat = { sim, generation: ++this.generation, respawn: s.respawn, ack: 0, yaw: spawn.yaw, pitch: 0, queue: new Map(), last: null };
     this.seats.set(s.slot, seat);
     this.commit(sim);
-    this.publish(s.slot, seat);
+    const f = sim.feet(true); this.host.position(s.slot, [f.x, f.y, f.z], sim.crouching);
+    const state = this.snapshot(s.slot, seat);
+    this.host.beginFrame?.();
+    this.send(state);
     sim.collider.setEnabled(false);
   }
   receive(slot: number, bytes: Uint8Array): boolean {
@@ -84,6 +88,7 @@ export class PlayerMovement {
   private step(): void {
     if (!this.world) return;
     this.tickNumber++;
+    const frame: MovementState[] | null = this.tickNumber % 3 === 0 ? [] : null;
     for (const [slot, seat] of this.seats) {
       const life = this.host.life(slot);
       const seq = Math.min(...seat.queue.keys());
@@ -102,8 +107,13 @@ export class PlayerMovement {
       } else seat.queue.clear();
       const f = sim.feet(true);
       this.host.position(slot, [f.x, f.y, f.z], seat.sim.crouching);
-      if (this.tickNumber % 3 === 0) this.publish(slot, seat);
+      frame?.push(this.snapshot(slot, seat));
       sim.collider.setEnabled(false);
+    }
+    // Every receiver must see the same tick's positions and crouch states.
+    if (frame?.length) {
+      this.host.beginFrame?.();
+      for (const state of frame) this.send(state);
     }
   }
   private commit(sim: MoveSim): void {
@@ -112,12 +122,14 @@ export class PlayerMovement {
     sim.body.setTranslation(sim.body.nextTranslation(), true);
     world.propagateModifiedBodyPositionsToColliders(); world.queryPipeline.update(world.colliders);
   }
-  private publish(slot: number, seat: Seat): void {
+  private snapshot(slot: number, seat: Seat): MovementState {
     const life = this.host.life(slot);
     const s: MovementState = { slot, generation: seat.generation, respawn: seat.respawn, tick: this.tickNumber, ack: seat.ack,
       yaw: seat.yaw, pitch: seat.pitch, active: life.alive && life.running, hold: life.hold, state: seat.sim.exportState(), title: { ...seat.sim.titleMove }, moveNormal: this.host.weaponMovement(life.weapon) };
     seat.last = s;
-    const f = seat.sim.feet(true); this.host.position(slot, [f.x, f.y, f.z], seat.sim.crouching);
+    return s;
+  }
+  private send(s: MovementState): void {
     this.host.send(s, encodeMovementState(s));
   }
   geometryProps(): PhysicsProp[] { return this.geo?.movementProps.objects ?? []; }

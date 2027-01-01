@@ -145,11 +145,12 @@ class HostedMatch {
       },
       damage: (slot, amount) => this.core.movementDamage(slot, amount),
       position: (slot, feet, crouching) => this.core.setMovementPosition(slot, feet, crouching),
+      beginFrame: () => this.publishVisibility(),
       send: (s, bytes) => {
         this.armCombat(s.slot, s.generation);
-        this.publishVisibility();
         for (const p of this.peers.values()) {
-          if (!this.visibility?.canSee(p.slot, s.slot)) continue;
+          const mask = this.visibilityMasks.get(p.id);
+          if (!mask || !(mask.visible & (1 << s.slot))) continue;
           if (p.slot !== s.slot && p.connection.sendRemote) p.connection.sendRemote(s);
           else p.connection.send(bytes, false);
         }

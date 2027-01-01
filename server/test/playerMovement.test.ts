@@ -127,3 +127,31 @@ test('a client cannot evade the firing movement penalty by clearing its input fl
     assert.ok(slowed<normal*.65,'server combat state determines the movement penalty');
   } finally {f.m.dispose();}
 });
+
+test('a full room prepares visibility once per complete movement frame and immediately on spawn', async () => {
+  const slots = Array.from({length: 16}, (_, i) => i);
+  const frames: number[][] = [];
+  let spawning = true;
+  const movement = new PlayerMovement(Promise.resolve(geometry()), {
+    weaponMovement: () => null,
+    life: () => ({alive: true, running: true, hold: false, weapon: 702001}),
+    position() {}, damage() {}, failed(e) { throw e; },
+    beginFrame() {
+      if (!spawning) {
+        const ticks = slots.map(slot => movement.state(slot)?.tick);
+        assert.deepEqual(ticks, slots.map(() => (frames.length + 1) * 3));
+      }
+      frames.push([]);
+    },
+    send(state) { frames.at(-1)!.push(state.slot); },
+  }, 0);
+  try {
+    await movement.ready;
+    for (const slot of slots) movement.spawn({slot, respawn: 1, title: {move: 0, jump: 0, accel: 0, fall: 0}});
+    assert.deepEqual(frames, slots.map(slot => [slot]));
+    frames.length = 0;
+    spawning = false;
+    movement.advance(100);
+    assert.deepEqual(frames, [slots, slots]);
+  } finally { movement.dispose(); }
+});

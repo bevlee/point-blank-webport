@@ -69,6 +69,8 @@ test("a delayed burst does not amplify remote motion during the next gap", () =>
     pos: [x, 0, 0] as [number, number, number], vel: [vx, 0, 0] as [number, number, number],
   } });
   const burst = [snapshot(0, 0, 0), snapshot(99, 0.25, 2.5), snapshot(100, 0.5, 250)];
+  const pose = { sampledAt: 100, tick: 6, generation: 1, slot: 1, yaw: 0, pitch: 0, state: [0.5, 0, 0, 5, 0, 0, 1] };
+  assert.equal(interpolate([burst[1], { ...snapshot(100, 0.5, 5), pose }], 200).pos[0], 1);
   assert.equal(interpolate(burst, 200).pos[0], 1);
   assert.equal(interpolate(burst, 500).pos[0], 1.25);
   assert.equal(interpolate(burst.slice(1), 200).pos[0], 0.5);

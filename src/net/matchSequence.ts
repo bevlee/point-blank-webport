@@ -1,3 +1,4 @@
+import { REMOTE_POSES } from './remotePoses.ts';
 import { CLOCK_OP } from './combatTiming.ts';
 import {COMBAT_EVENT} from "./combat.ts";
 import { MOVE_INPUT, MOVE_STATE } from "./movement.ts";
@@ -8,6 +9,7 @@ import { MAX_MATCH_PACKET } from './webTransportFrames.ts';
 export class MatchSequence {
   private sent = 0;
   private newest = 0;
+  private newestPoses = 0;
   private newestClock = 0;
   private newestTrace = 0;
   private newestMovementInput = 0;
@@ -32,6 +34,11 @@ export class MatchSequence {
       if (!input && (wire.length < 6 || slot >= this.newestMovementState.length)) return null;
       if (seq <= (input ? this.newestMovementInput : this.newestMovementState[slot])) return null;
       if (input) this.newestMovementInput = seq; else this.newestMovementState[slot] = seq;
+      return { data: wire.slice(4), staleState: false };
+    }
+    if (wire[4] === REMOTE_POSES) {
+      if (seq <= this.newestPoses) return null;
+      this.newestPoses = seq;
       return { data: wire.slice(4), staleState: false };
     }
     if (wire[4] === CLOCK_OP) {

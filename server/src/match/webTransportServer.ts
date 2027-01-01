@@ -3,7 +3,8 @@ import { randomBytes } from 'node:crypto';
 import { Http3Server, type WebTransportSession } from '@fails-components/webtransport';
 import { admitMatchPeer, type MatchPeerLink } from './serverMatch.ts';
 import { encodeMatchFrame, readMatchFrames } from '../../../src/net/webTransportFrames.ts';
-import { MOVE_STATE } from '../../../src/net/movement.ts';
+import { encodeRemotePoses, MAX_REMOTE_POSES_BYTES } from '../../../src/net/remotePoses.ts';
+import { MOVE_STATE, type MovementState } from '../../../src/net/movement.ts';
 import { MovementQueue } from './movementQueue.ts';
 import { MatchSequence } from '../../../src/net/matchSequence.ts';
 
@@ -102,7 +103,21 @@ async function serveSession(session: WebTransportSession, url: URL, log: (messag
     const datagrams = session.datagrams.writable.getWriter();
     const snapshots = new MovementQueue(wire => datagrams.write(wire), () => close(1011, 'WRITE_FAILED'));
     movement = snapshots;
+    // All visible poses are published synchronously in a simulation tick.
+    // Coalesce catch-up ticks and retain one pending batch alongside the local correction.
+    const remote = new Map<number, MovementState>();
+    const sendRemote = (state: MovementState): void => {
+      if (done) return;
+      if (!remote.size) queueMicrotask(() => {
+        if (done) return;
+        const batch = encodeRemotePoses([...remote.values()], performance.now());
+        remote.clear();
+        snapshots.send(18, sequence.encode(batch));
+      });
+      remote.set(state.slot, state);
+    };
     link = admitMatchPeer(url.searchParams.get('room') ?? '', Number(url.searchParams.get('slot')), claims.ticket, {
+      sendRemote: claims.remotePoses === true && session.datagrams.maxDatagramSize >= MAX_REMOTE_POSES_BYTES + 4 ? sendRemote : undefined,
       kind: 'webtransport', rttMs: () => rtt,
       close,
       send(data, reliable) {

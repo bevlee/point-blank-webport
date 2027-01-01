@@ -53,8 +53,23 @@ export class ShotClock {
     this.samples.push({ at: now, rtt, offset: view.getUint32(6, true) + rtt / 2 - now });
   }
 
+  private best(now: number) {
+    let best: (typeof this.samples)[number] | undefined;
+    for (const s of this.samples) if (now - s.at < 12000 && (!best || s.rtt < best.rtt)) best = s;
+    return best;
+  }
+
+  rtt(now: number): number | undefined { return this.best(now)?.rtt; }
+
   stamp(now: number): number | undefined {
-    const best = this.samples.filter(s => now - s.at < 12000).sort((a, b) => a.rtt - b.rtt)[0];
+    const best = this.best(now);
     return best && (Math.round(now + best.offset) >>> 0);
   }
+}
+
+// Display the instant that will be tested at receipt, after the outbound half-trip.
+export function remoteViewDelay(rtt: number | undefined, buffer: number): number {
+  if (rtt === undefined) return 28;
+  const transit = Math.min(125, Math.max(0, rtt / 2));
+  return Math.min(250 - transit, transit + Math.min(50, Math.max(20, buffer)));
 }

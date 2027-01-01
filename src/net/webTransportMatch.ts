@@ -43,7 +43,8 @@ export class WebTransportMatch implements MatchTransport {
     const abort = () => cancel(new Error('match start cancelled'));
     opts.signal?.addEventListener('abort', abort, { once: true });
     if (opts.signal?.aborted) abort();
-    const timer = setTimeout(() => cancel(new Error('WebTransport connection timed out')), opts.timeoutMs ?? 1500);
+    const timeout = () => cancel(new Error('WebTransport connection timed out'));
+    let timer = setTimeout(timeout, opts.timeoutMs ?? 1500);
     const closed = transport.session.closed.then(info => {
       throw new Error(info.reason ?? 'WebTransport closed');
     });
@@ -51,12 +52,18 @@ export class WebTransportMatch implements MatchTransport {
       await transport.session.ready;
       if (transport.done) throw new Error('WebTransport closed');
       if (transport.session.reliability === 'reliable-only') throw new Error('WebTransport datagrams unavailable');
+      // A live QUIC session may still need a retransmission for auth on lossy links.
+      // Explicit deadlines still cover the entire attempt.
+      if (opts.timeoutMs === undefined) {
+        clearTimeout(timer);
+        timer = setTimeout(timeout, 1500);
+      }
       const stream = await transport.session.createBidirectionalStream();
       if (transport.done) throw new Error('WebTransport closed');
       transport.reliable = stream.writable.getWriter();
       transport.datagram = transport.session.datagrams.writable.getWriter();
       const frames = readMatchFrames(stream.readable);
-      await transport.reliable.write(encodeMatchFrame({ kind: 'control', data: new TextEncoder().encode(JSON.stringify({ t: 'auth', ticket: session.signalTicket, protocol: 'pb-match-v2' })) }));
+      await transport.reliable.write(encodeMatchFrame({ kind: 'control', data: new TextEncoder().encode(JSON.stringify({ t: 'auth', ticket: session.signalTicket, protocol: 'pb-match-v2', remotePoses: true })) }));
       const first = await frames.next();
       if (first.done || first.value.kind !== 'control') throw new Error('WebTransport authentication failed');
       const message = decodeMatchControl(first.value.data);

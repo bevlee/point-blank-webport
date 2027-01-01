@@ -2,6 +2,7 @@ import { CLOCK_OP, ShotClock } from "./combatTiming.ts";
 import {PROTECTION_STATE,decodeProtection,VISIBILITY_STATE,decodeVisibility,type VisibilityState} from "./visibility.ts";
 import {COMBAT_STATE,COMBAT_EVENT,decodeCombatState,decodeCombatEvent,type CombatState,type CombatEvent} from "./combat.ts";
 import { PROP_STATE, decodePropState, type PropState } from "./propState.ts";
+import { REMOTE_POSES, decodeRemotePoses, type RemotePose } from './remotePoses.ts';
 import { MOVE_STATE, decodeMovementState, type MovementState } from "./movement.ts";
 // Client side of the match link (Server.Match datagrams: register 65/66, game data, ping). The transport is the
 // server-hosted match over WebSocket.
@@ -36,7 +37,7 @@ export class MatchLink {
   onCombat: ((state:CombatState)=>void)|null=null;
   onCombatEvent: ((event:CombatEvent)=>void)|null=null;
   onProps: ((state: PropState) => void) | null = null;
-  onMovement: ((state: MovementState) => void) | null = null;
+  onMovement: ((state: MovementState | RemotePose) => void) | null = null;
   onClose: ((reason: string) => void) | null = null;
   /** set by PbBattleNet.connect() before open() (match server or guest link) */
   transport: MatchTransportFactory | null = null;
@@ -89,6 +90,10 @@ export class MatchLink {
         if(op===COMBAT_STATE){const s=decodeCombatState(data);if(s)this.onCombat?.(s);return;}
         if(op===COMBAT_EVENT){const e=decodeCombatEvent(data);if(e)this.onCombatEvent?.(e);return;}
         if (op === PROP_STATE) { const s=decodePropState(data);if(s)this.onProps?.(s);return; }
+        if (op === REMOTE_POSES) {
+          for (const pose of decodeRemotePoses(data)) if (pose.slot !== this.session.slot) this.onMovement?.(pose);
+          return;
+        }
         if (op === MOVE_STATE) { const s = decodeMovementState(data); if (s) this.onMovement?.(s); return; }
         if (op === MatchOp.CONNECT && !this.connected) {
           this.connected = true;

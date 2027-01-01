@@ -391,6 +391,8 @@ export class RoomClient {
   /** Whole 5138 (weapons, character, parts) of any slot: PbBattleNet uses the character for remote models. */
   onRespawnAck: ((ack: RespawnAck) => void) | null = null;
   onDeath: ((d: DeathInfo) => void) | null = null;
+  /** Flush match events before the results handler disposes the transport. */
+  beforeBattleEnd: (() => void) | null = null;
   onEndBattle: ((e: EndBattleInfo) => void) | null = null;
   /** Round modes (Bomb / Destroy): the server drives the rounds; the round counter follows 5153 (timerSync sends it back). */
   onRoundStart: ((e: RoundStartInfo) => void) | null = null;
@@ -569,6 +571,7 @@ export class RoomClient {
         r.skip(264);
         extra.clan = readEndBattleClan(r);
       } catch { /* short body: winner only */ }
+      this.beforeBattleEnd?.();
       this.onEndBattle?.({ winner, ...(this.lastRoundEnd ?? {}), ...extra });
       this.lastRoundEnd = null;
       this.endpoint = null;

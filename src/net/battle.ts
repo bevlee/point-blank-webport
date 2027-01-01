@@ -43,8 +43,8 @@ import { PB_CAPSULE } from "../gameplay/pbConfig.ts";
 //   KillEvent     -> victim (sendKill) marks its states with ActionState.value = killer+1 (|0x80 if
 //                    headshot) while dead; the KILLER's client sees it and sends BATTLE_DEATH_REQ
 //                    over TCP (the server only accepts kills reported by the killer). The Game server
-//                    broadcasts BATTLE_DEATH_ACK (score, kill goal) -> onRemoteKill everywhere except
-//                    on the victim, who already knows. Local alive-again -> BATTLE_RESPAWN_REQ.
+//                    broadcasts BATTLE_DEATH_ACK (score, kill goal), also a fallback for the victim
+//                    at match end. Local alive-again -> BATTLE_RESPAWN_REQ.
 // Remote states are buffered and exposed interpolated (INTERP_DELAY_MS behind) via onRemoteState,
 // fired from an internal 60 Hz ticker, so game code can just set actor transforms.
 // Transport: every player connects to the server match over WebSocket.
@@ -296,6 +296,8 @@ export class PbBattleNet implements NetAdapter {
   /** equipped character per slot from RESPAWN 5138 (PlayerState.chara) */
   private charas = new Map<number, number>();
   private equipAskAt = 0;
+  private pendingLocalDeath: KillEvent | null = null;
+  private localDeathDelivered = false;
   private readonly serverHpCbs = new Set<(e: ServerHpEvent) => void>();
   private reconnecting = false;
   private disposed = false;
@@ -329,11 +331,23 @@ export class PbBattleNet implements NetAdapter {
         prev?.(d);
         if (!live) return;
         for (const v of d.victims) {
-          if (slotId(v.slot) === this.localId) continue;
-          this.emitKill({ killerId: slotId(d.killerSlot), victimId: slotId(v.slot), weapon: weaponName(d.weaponId), headshot: v.headshot, t: Date.now() });
+          const event = { killerId: d.killerSlot < 18 ? slotId(d.killerSlot) : null, victimId: slotId(v.slot), weapon: weaponName(d.weaponId), headshot: v.headshot, t: Date.now() };
+          if (event.victimId !== this.localId) this.emitKill(event);
+          else if (!this.localDeathDelivered) this.pendingLocalDeath = event;
         }
       };
       room.onDeath = onDeath;
+      // Game sends the score before ENDBATTLE. Match can close before its richer
+      // HP/death packet arrives. A preview alone does not update the victim's HP.
+      const flushDeath = () => {
+        const event = this.pendingLocalDeath;
+        if (!event) return;
+        this.pendingLocalDeath = null;
+        this.localDeathDelivered = true;
+        for (const cb of this.serverHpCbs) cb({ hp: 0, death: { killerId: event.killerId, headshot: event.headshot } });
+        if (!this.lastKillAt.has(this.localId)) this.emitKill(event);
+      };
+      room.beforeBattleEnd = flushDeath;
       const prevAck = room.onRespawnAck;
       const onRespawnAck: NonNullable<RoomClient["onRespawnAck"]> = (a) => {
         prevAck?.(a);
@@ -347,6 +361,7 @@ export class PbBattleNet implements NetAdapter {
       // only put back what is still ours: a layer chained on top of these keeps its own link
       this.restoreRoomHooks = () => {
         live = false;
+        if (room.beforeBattleEnd === flushDeath) room.beforeBattleEnd = null;
         if (room.onDeath === onDeath) room.onDeath = prev;
         if (room.onRespawnAck === onRespawnAck) room.onRespawnAck = prevAck;
       };
@@ -468,6 +483,9 @@ export class PbBattleNet implements NetAdapter {
 
   /** Called after BATTLE_RESPAWN: header respawn counter must match Slot.SpawnsCount. */
   setRespawnCount(n: number): void {
+    this.pendingLocalDeath = null;
+    this.localDeathDelivered = false;
+    this.lastKillAt.delete(this.localId);
     this.link.respawn = n & 0xff;
   }
 
@@ -778,6 +796,10 @@ export class PbBattleNet implements NetAdapter {
       if (a.slot === me && a.hp !== undefined && (a.flags === Ev.HpSync || a.flags === (Ev.HpSync | Ev.GetWeaponForHost))) {
         const k = a.death?.killerSlot;
         const ev: ServerHpEvent = { hp: a.hp, ...(a.death ? { impact: a.death, death: { killerId: k === undefined || k >= 18 ? null : slotId(k), headshot: a.death.deathType === CHARA_DEATH_HEADSHOT } } : {}) };
+        if (ev.hp === 0 && ev.death) {
+          this.pendingLocalDeath = null;
+          this.localDeathDelivered = true;
+        }
         for (const cb of this.serverHpCbs) cb(ev);
       }
       if (a.slot === me && !a.death && !a.hits) continue;

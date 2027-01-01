@@ -154,3 +154,34 @@ test('a delayed ordered death updates local HP once without replaying a preview'
   assert.equal(kills, 1);
   net.dispose();
 });
+
+test("a final local death survives match shutdown before the ordered packet", () => {
+  const { net, room } = setup();
+  const events: string[] = [];
+  net.onRemoteKill((e: any) => events.push(e.killerId + ">" + e.victimId));
+  net.onServerHp((e: any) => events.push(e.hp + ":" + e.death.headshot));
+  room.onDeath({ killerSlot: 1, weaponId: 103004, victims: [{ slot: 0, headshot: true }] });
+  assert.deepEqual(events, []);
+  room.beforeBattleEnd();
+  room.beforeBattleEnd();
+  assert.deepEqual(events, ["0:true", "slot1>slot0"]);
+  net.dispose();
+  assert.equal(room.beforeBattleEnd, null);
+});
+
+test("end fallback respects previews, ordered HP and new lives", () => {
+  for (const mode of ["preview", "ordered", "respawn"]) {
+    const { net, room } = setup();
+    let kills = 0, hp = 0;
+    net.onRemoteKill(() => kills++);
+    net.onServerHp(() => hp++);
+    const death = { killerSlot: 1, weaponId: 103004, hitPart: 0, deathType: 0 };
+    if (mode === "preview") net.link.onKillPreview({ slot: 0, flags: 0, death });
+    room.onDeath({ ...death, victims: [{ slot: 0, headshot: false }] });
+    if (mode === "ordered") net.link.onActions([{ slot: 0, death, hp: 0, flags: Ev.HpSync }]);
+    if (mode === "respawn") net.setRespawnCount(2);
+    room.beforeBattleEnd();
+    assert.deepEqual([kills, hp], mode === "respawn" ? [0, 0] : [1, 1]);
+    net.dispose();
+  }
+});

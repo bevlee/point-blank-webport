@@ -71,3 +71,14 @@ test('a dropped snapshot is not a jitter spike', () => {
   for (let i = 1; i < 80; ++i) b.sample(i * 100, 6);
   assert.equal(b.delay, 28);
 });
+
+import { MatchSequence } from '../matchSequence.ts';
+
+test('a reliable clock probe cannot supersede a gameplay datagram', () => {
+  const seq = new MatchSequence();
+  const packet = seq.encode(Uint8Array.of(121, 0));
+  const probe = seq.encode(new ShotClock().probe(0, 5));
+  assert.ok(seq.decode(probe, true));
+  assert.equal(seq.decode(probe, true), null);
+  assert.ok(seq.decode(packet, false));
+});

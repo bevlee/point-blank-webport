@@ -1575,11 +1575,12 @@ export class MatchCore {
     return o.life;
   }
 
-  setMovementPosition(slot: number, p: V3): void {
+  setMovementPosition(slot: number, p: V3, crouching?: boolean): void {
     const player = this.rooms[0]?.players[slot];
     if (!player) return;
     player.position = half3(...p);
     player.track.accept(this.now(), p, false);
+    if (player.track.last) player.track.last.crouching = crouching;
   }
 
   private trackMove(room: RoomModel, player: PlayerModel, own: boolean, pk: PacketModel, p: V3): V3 | null {

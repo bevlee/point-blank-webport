@@ -43,7 +43,7 @@ export const EYE = { reach: 1.2, low: 0.2, high: 2.4 };
 /** more than this beyond the tolerance is no rounding or lag: a strike */
 export const GROSS_MISS = 4;
 
-export interface Sample { at: number; p: V3 }
+export interface Sample { at: number; p: V3; crouching?: boolean }
 
 export class PositionTrack {
   history: Sample[] = [];

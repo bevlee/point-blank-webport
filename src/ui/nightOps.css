@@ -1,0 +1,180 @@
+/* Night Ops. Amber marks actions and selection, mint marks availability. */
+:root {
+  --ops-base: #0c131b;
+  --ops-panel: #16222e;
+  --ops-field: #090f16;
+  --ops-hover: #233544;
+  --ops-edge: #384957;
+  --ops-ink: #f2f5f7;
+  --ops-muted: #acbdcb;
+  --ops-action: #ffb844;
+  --ops-ready: #61e3ca;
+}
+.pb-bot-settings {
+  position:absolute; left:227px; top:101px; width:223px; height:118px;
+  color:var(--ops-ink); font:13px Arial,sans-serif; pointer-events:auto;
+  background:var(--ops-base);
+}
+.pb-setting { display:flex; align-items:center; justify-content:space-between; height:38px; padding-left:5px }
+.pb-stepper {
+  display:grid; grid-template-columns:29px 1fr 29px; align-items:center; width:138px;
+  background:var(--ops-field); border:1px solid var(--ops-edge);
+  font:600 12px/1.2 system-ui,sans-serif; font-variant-numeric:tabular-nums; text-align:center;
+}
+.pb-stepper button {
+  background:var(--ops-hover); color:var(--ops-action); border:0; cursor:pointer;
+  height:30px; padding:0; font:600 18px/1 Arial,sans-serif;
+}
+.pb-stepper button:enabled:hover { background:var(--ops-action); color:var(--ops-field) }
+.pb-stepper button:disabled { color:var(--ops-muted); opacity:.45; cursor:default }
+.pb-stepper button:focus-visible { outline:2px solid var(--ops-action); outline-offset:-2px }
+.pb-stepper span { white-space:nowrap; letter-spacing:-.3px }
+.pb-match-rooms .match-full-filter input {
+  appearance:none; display:grid; place-items:center; border:1px solid var(--ops-muted);
+  background:var(--ops-field); cursor:pointer;
+}
+.pb-match-rooms .match-full-filter input:checked { background:var(--ops-action); border-color:var(--ops-action) }
+.pb-match-rooms .match-full-filter input:checked::before {
+  content:""; width:8px; height:4px; border:solid var(--ops-field); border-width:0 0 2px 2px;
+  transform:translateY(-1px) rotate(-45deg);
+}
+.pb-match-rooms .match-full-filter input:focus-visible { outline:2px solid var(--ops-action); outline-offset:3px }
+@media (forced-colors:active) {
+  .pb-match-rooms .match-full-filter input { appearance:auto }
+  .pb-stepper button { border:1px solid ButtonText }
+}
+
+/* Use 45° cuts for corners and an 18° lean for stripes and lettering. */
+:root {
+  --ops-cut: polygon(12px 0,100% 0,100% calc(100% - 12px),calc(100% - 12px) 100%,0 100%,0 12px);
+  --ops-bevel: polygon(8px 0,100% 0,100% calc(100% - 8px),calc(100% - 8px) 100%,0 100%,0 8px);
+  --ops-stripes: repeating-linear-gradient(108deg,transparent 0 4px,#ffbd50 4px 7px);
+  --ops-metal: linear-gradient(165deg,#334858 0%,#20303f 32%,#182735 70%,#111c27);
+  --ops-plate: linear-gradient(108deg,#364b5d,#253748 48%,#1c2b39);
+}
+.pb-match-rooms.pb-match-rooms:not(.match-chat-open),.pb-equipment.pb-equipment,.pb-player-dialog.pb-player-dialog,.pb-kit-view .kit-dialog {
+  background:
+    var(--ops-stripes) right 18px top 0 / 62px 6px no-repeat,
+    linear-gradient(90deg,#ffba42 0 16%,#546b79 16% 54%,transparent 54%) 0 0/100% 3px no-repeat,
+    radial-gradient(ellipse at 90% 0,#28516a69,transparent 58%),
+    repeating-linear-gradient(108deg,#e7f3ff04 0 1px,transparent 1px 5px),#0b121a;
+  border-radius:0;
+}
+.pb-match-rooms.pb-match-rooms:not(.match-chat-open),.pb-player-dialog.pb-player-dialog,.pb-kit-view .kit-dialog {
+  clip-path:var(--ops-cut);
+  border:1px solid #567180;
+  box-shadow:inset 0 0 0 5px #101b25,inset 0 0 0 6px #334757;
+}
+.pb-equipment.pb-equipment .eq-header,.pb-match-rooms.pb-match-rooms .match-header {
+  gap:12px; padding:0 0 12px 6px;
+}
+.pb-equipment .eq-header :is(.eq-nav,.eq-brand),.pb-match-rooms .match-header { white-space:nowrap }
+.pb-equipment.pb-equipment .eq-header button,.pb-match-rooms.pb-match-rooms .match-header button {
+  box-sizing:border-box; height:42px; padding:0 14px; font:700 14px/1 system-ui,sans-serif;
+}
+.pb-equipment .eq-header,.pb-match-rooms .match-header {
+  background:linear-gradient(108deg,#354c605e,transparent 63%);
+  border-bottom:1px solid #4e6678;
+}
+.pb-equipment .eq-header .eq-brand,.pb-match-rooms .match-header h2,.pb-player-dialog.pb-player-dialog h2,.pb-kit-view .kit-dialog-title {
+  font-style:italic; font-weight:950; letter-spacing:-.035em; text-shadow:2px 3px #060d16;
+}
+.pb-equipment .eq-header .eq-brand::before,.pb-match-rooms .match-header h2::before,.pb-gun-missions h2::before {
+  content:""; display:inline-block; width:15px; height:.8em; margin-right:9px;
+  background:linear-gradient(90deg,var(--ops-action) 45%,transparent 45% 63%,var(--ops-action) 63%);
+  transform:skewX(-18deg);
+}
+.pb-equipment.pb-equipment :is(.eq-panel,.ready-overview,.ready-equipment) {
+  background:var(--ops-stripes) right 16px top / 39px 4px no-repeat,
+    linear-gradient(135deg,#7490a2 0 9px,transparent 10px),
+    linear-gradient(315deg,#6a8397 0 9px,transparent 10px),var(--ops-metal);
+  border:1px solid #485e70; border-radius:0;
+  box-shadow:inset 0 1px #8298a440,inset 0 -4px #040a1044;
+}
+.pb-equipment.pb-equipment :is(.eq-row,.eq-slot,.eq-btn,.eq-mount,.eq-preset-tab),
+.pb-kit-view.pb-kit-view :is(.kit-card,.kit-button),
+.pb-match-rooms.pb-match-rooms :is(.match-header button,.match-row),
+.pb-player-dialog .pb-player-secondary,.pb-player-account .pb-player-secondary,
+.pb-bot-settings .pb-stepper button {
+  clip-path:var(--ops-bevel); border-radius:0; border-color:#4a6172;
+  background:var(--ops-plate); box-shadow:inset 0 1px #c5e7ff26,inset 0 -3px #050d1566;
+}
+.pb-equipment.pb-equipment :is(.eq-row,.eq-slot,.eq-mount),.pb-match-rooms.pb-match-rooms .match-row,.pb-kit-view.pb-kit-view .kit-card {
+  background:linear-gradient(108deg,#203343 0 21%,#182634 21.2%,#111d28 83%,#162634 83.2%);
+}
+.pb-match-rooms.pb-match-rooms .match-row[data-match-state] {border-left-color:var(--match-state)}
+.pb-equipment.pb-equipment button[aria-pressed=true],.pb-match-rooms.pb-match-rooms .match-row[aria-pressed=true],.pb-kit-view.pb-kit-view .kit-card[aria-pressed=true] {
+  border-color:var(--ops-action);
+  background:linear-gradient(108deg,#62441e 0,#392f25 28%,#1a2937 70%);
+  box-shadow:inset 4px 0 var(--ops-action),inset 0 1px #ffd48147;
+}
+.pb-match-rooms.pb-match-rooms .match-footer button:enabled,.pb-equipment.pb-equipment .eq-action:enabled,
+.pb-kit-view.pb-kit-view .kit-confirm:enabled,.pb-player-dialog .pb-player-action {
+  clip-path:var(--ops-bevel);
+  background:repeating-linear-gradient(108deg,#40240044 0 3px,transparent 3px 6px) right top/13px 100% no-repeat,
+    linear-gradient(108deg,#ffce67 0 18%,#ffbd45 18.5% 73%,#ffac25 73.5%);
+  border:1px solid #ffe1a1; border-radius:0; color:#10161b;
+  font-weight:900; text-transform:uppercase; letter-spacing:.045em;
+  box-shadow:inset 0 2px #ffebac99,inset 0 -4px #a45611a6;
+}
+.pb-match-rooms.pb-match-rooms .match-footer button {padding-inline:24px}
+:is(.pb-equipment,.pb-match-rooms,.pb-kit-view,.pb-player-dialog,.pb-bot-settings,.pb-player-account) :is(button,a,input,select):focus-visible {
+  outline:2px solid #fff; outline-offset:-4px;
+}
+@media(hover:hover) {
+  :is(.pb-equipment,.pb-match-rooms,.pb-kit-view,.pb-player-dialog,.pb-player-account) :is(button:enabled,a):hover {filter:brightness(1.19)}
+}
+@media(prefers-reduced-motion:no-preference) {
+  :is(.pb-equipment,.pb-match-rooms,.pb-kit-view,.pb-player-dialog,.pb-bot-settings) button:enabled:active {transform:translateY(1px)}
+}
+
+/* Light falls from the top left. Keep labels and hit areas still while the face sinks. */
+.pb-difficulty {
+  display:grid; grid-template-columns:1fr 1.18fr 1fr; gap:3px; padding:3px;
+  background:#070d14; box-shadow:inset 0 2px 4px #000b,0 1px #536c7b;
+}
+.pb-difficulty button {
+  min-width:0; padding:0; height:32px; color:var(--ops-ink); cursor:pointer;
+  border:1px solid #536c7b; font:700 12px system-ui,sans-serif;
+  background:linear-gradient(#344b60,#1b2b39); box-shadow:inset 0 1px #a9dbf644,inset 0 -3px #0c1722;
+}
+.pb-difficulty button[aria-pressed=true] {
+  color:#191308; border-color:#ffcf6a; background:linear-gradient(#ffdb86,#f4a325);
+  box-shadow:inset 0 2px #ffecb1,inset 0 -3px #ae600e;
+}
+.pb-difficulty button:disabled { opacity:.62; cursor:default }
+.pb-difficulty button:enabled:hover { border-color:white }
+.pb-difficulty button:focus-visible { outline:2px solid white; outline-offset:-3px }
+.pb-difficulty button[aria-pressed=true]:focus-visible { outline-color:#191308 }
+.pb-equipment.pb-equipment :is(.eq-panel,.ready-overview,.ready-equipment) {
+  box-shadow:inset 1px 2px #bde4ff42,inset -2px -5px #080e18a6,0 3px #060c12,0 9px 13px #02060c80;
+}
+.pb-equipment .eq-row .eq-art,.pb-kit-view .kit-card .kit-art,.pb-match-rooms .match-row .match-thumb {
+  box-shadow:inset 0 3px 7px #04080dd9,0 1px #b1ddf94a;
+}
+.pb-bot-settings .pb-stepper,.pb-equipment .ready-chat input,.pb-equipment input.eq-search {
+  box-shadow:inset 0 3px 5px #000b,0 1px #9fcbe84d;
+}
+.pb-match-rooms .match-footer,.pb-equipment .ready-actions {
+  filter:drop-shadow(0 4px 2px #0008);
+}
+:is(.pb-match-rooms,.pb-equipment,.pb-kit-view,.pb-player-dialog) :is(.match-footer button,.eq-action,.kit-confirm,.pb-player-action):enabled {
+  box-shadow:inset 0 2px #fff3bd,inset 0 -6px #98500e,inset 0 -8px #e48913,inset 2px 0 #ffe498;
+  text-shadow:0 1px #ffedaa85;
+}
+:is(.pb-match-rooms,.pb-equipment,.pb-kit-view,.pb-player-dialog,.pb-bot-settings) button:enabled:active {
+  box-shadow:inset 0 3px 5px #0006,inset 0 -1px #ffffff55;
+}
+@media(prefers-reduced-motion:no-preference) and (hover:hover) {
+  :is(.pb-match-rooms,.pb-equipment,.pb-kit-view,.pb-player-dialog,.pb-bot-settings) button:enabled {
+    transition:transform 110ms ease-out;
+  }
+  :is(.pb-match-rooms,.pb-equipment,.pb-kit-view,.pb-player-dialog,.pb-bot-settings) :is(.eq-action,.kit-confirm,.match-footer button,.pb-player-action,.pb-difficulty button):enabled:hover:not(:active) {
+    transform:translateY(-2px);
+  }
+}
+/* Fit the existing 223 × 118 room control area. */
+.pb-bot-settings .pb-setting { height:34px }
+.pb-bot-settings .pb-difficulty { gap:2px; padding:2px 3px }
+.pb-bot-settings .pb-difficulty button { height:28px }
+.pb-difficulty span { grid-column:1/-1; color:var(--ops-muted); text-align:center; font:11px/15px Arial,sans-serif }

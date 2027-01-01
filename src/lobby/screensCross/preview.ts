@@ -66,6 +66,11 @@ export class CrossPreview {
 
   paint(): void {
     const c = this.ctl;
+    // The opaque equipment panel owns the visible preview. Avoid rendering a second
+    // scene or fetching an unseen weapon for every shop selection behind it.
+    const covered = (c.page === "room" && !!c.roomScreen?.room.room) || (!!c.player && (c.page === "inventory" || c.page === "shop"));
+    this.view.setPaused(covered);
+    if (covered) return;
     if (c.page === "lobby" || c.page === "inventory") {
       this.showroom.setLook(0, true);
       void this.view.show(0, true).catch(() => {});

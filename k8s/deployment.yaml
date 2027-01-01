@@ -44,8 +44,13 @@ spec:
       containers:
         - name: backend
           image: docker.io/bevdev1/pb
-          ports: [{name: backend, containerPort: 8090}]
+          ports:
+            - {name: backend, containerPort: 8090}
+            - {name: webtransport, containerPort: 8443, protocol: UDP}
           env:
+            - {name: PB_WEBTRANSPORT_PORT, value: '8443'}
+            - {name: PB_WEBTRANSPORT_CERT, value: /tls/tls.crt}
+            - {name: PB_WEBTRANSPORT_KEY, value: /tls/tls.key}
             - name: PB_DB_URL
               valueFrom:
                 secretKeyRef: {name: pb-db, key: url}
@@ -73,6 +78,7 @@ spec:
             httpGet: {path: /health, port: backend}
             periodSeconds: 15
           volumeMounts:
+            - {name: webtransport-tls, mountPath: /tls, readOnly: true}
             - {name: backend-tmp, mountPath: /tmp}
             - {name: assets, mountPath: /game-assets, subPath: files, readOnly: true}
         - name: frontend
@@ -102,3 +108,5 @@ spec:
           emptyDir: {sizeLimit: 64Mi}
         - name: assets
           emptyDir: {sizeLimit: 3Gi}
+        - name: webtransport-tls
+          secret: {secretName: pb-webtransport-tls}

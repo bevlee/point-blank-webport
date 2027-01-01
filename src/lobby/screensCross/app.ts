@@ -1,3 +1,5 @@
+import { closeGunMissions } from "./pages/gunMissions.ts";
+import { stepper, difficultyPicker, botPresets, botDifficultyName } from "../../ui/fieldControls.ts";
 // Browser shell of the Point Blank Cross lobby: the Lobby2017 controller (core/controller.ts: state, stores and network,
 // no drawing) shown with the classic i3Gui windows of the Cross client (lobby/ui/i3Gui.ts). Pages: lobby (Ready_PhaseLobby lbRoomWin / lbInfoWin /
 // lbUserListWin / lbCreateWin), ready room (Ready_PhaseReadyRoom_New rrRoomWin), menu bar (Ready_MenuBar), join password
@@ -19,20 +21,19 @@ import { I3Gui, TEXT_FONT, cloneNode, guiFont, renameTree, type GNode, type Img 
 import type { PlayerStore } from "../state/PlayerStore.ts";
 import type { MissionClient } from "../../net/missionClient.ts";
 import type { MapId } from "../../config.ts";
-import { AI_COUNT_MAX, AI_LEVEL_MAX, Lobby2017, modeGroups, modeStageChoices, randomDefaultMaps, stageChoices } from "../core/controller.ts";
+import { loadStrings } from "../ui/i18n.ts";
+import { AI_ALLY_MAX, AI_COUNT_MAX, AI_LEVEL_MAX, Lobby2017, modeGroups, modeStageChoices, randomDefaultMaps, stageChoices } from "../core/controller.ts";
 import { CHAT_TABS, sortRooms, stageName, type Page } from "../core/model.ts";
 import { DEFAULT_KILLTIME, ROOM_MODES, conditionText, defaultKillTimeOf, killsText, modeIndex, modeLabel, modeText, roundsText, stepKillTime, timeText } from "../core/roomModes.ts";
 import { DEFAULT_WATCH, STAGE_PASSWORD, STAGE_RANDOM_MAP, WATCH, randomMapIds, randomMapMask, weaponChecksOf, weaponsFlagOf, type WeaponChecks } from "../core/roomRules.ts";
 import { WIRE_SLOT } from "../core/slotBadge.ts";
 import { T } from "../core/strings.ts";
 import { UI_CLICK_SELECT, UI_POPUP_CLOSE, UI_POPUP_OPEN, UI_SCROLL_IN, UI_SCROLL_OUT, playUiSound } from "../../ui/uiClick.ts";
-import { confirmMatchLoadout } from "../equipment/matchLoadout.ts";
-import { enforceRoomWeapons } from "../../game/respawnSelect.ts";
 import { MatchRooms } from "./pages/matchRooms.ts";
 import { CrossPages } from "./pages/index.ts";
-import { nickCss, setIcon } from "./pages/common.ts";
+import { nickCss, preloadWeaponStats, setIcon } from "./pages/common.ts";
 import { CROSS_SLIDE_WINDOWS, CrossStage, type CrossPhase, type CrossStep, type CrossTarget } from "./slide.ts";
-import { AI_GRADE_KEYS, CHAT_TAB, CLOCK_MODES, CROSS_CLICK, CROSS_HIDDEN, CROSS_PACKS, CROSS_SOUND, CROSS_TEXT, CROSS_WINDOWS, LEVEL_ICON, MAP_SHAPE, PC_CAFE_SHAPE, RECORD_WIN, ROOM_SELECT_SOUND, ROUND_WIN_MODES, SORT_COLUMN, LIST_MODE, infoMode, ANNOUNCE_SPEED, GAUGE_LEVELS, expBar, gaugeState, SPECIAL_WAR, STAGE_SHAPE, modeTag } from "./crossMap.ts";
+import { CHAT_TAB, CLOCK_MODES, CROSS_CLICK, CROSS_HIDDEN, CROSS_PACKS, CROSS_SOUND, CROSS_TEXT, CROSS_WINDOWS, LEVEL_ICON, MAP_SHAPE, PC_CAFE_SHAPE, RECORD_WIN, ROOM_SELECT_SOUND, ROUND_WIN_MODES, SORT_COLUMN, LIST_MODE, infoMode, ANNOUNCE_SPEED, GAUGE_LEVELS, expBar, gaugeState, SPECIAL_WAR, STAGE_SHAPE, modeTag } from "./crossMap.ts";
 import { mapFromRoomMapId, mapIndexEntry } from "../../config.ts";
 import { NICK_COLORS } from "../../game/battleChatModel.ts";
 import { markAtlas, paintMark } from "./clanMarkView.ts";
@@ -71,6 +72,14 @@ export interface LobbyScreenCrossOptions {
 }
 
 type Pack = { root: GNode };
+
+/** The account request and static layout are independent. All reads share in-flight requests. */
+export function loadMenuLayout() {
+  return Promise.all([
+    Promise.all(CROSS_PACKS.map((p) => jsonOnce<Pack>(`${BASE}/${p}.json`))),
+    loadStrings().catch(() => ({})),
+  ]);
+}
 
 /** localStorage "pbweb.gw" only in the Vite dev build, as the 2017 shell */
 function savedServerUrl(): string {
@@ -116,7 +125,8 @@ export class LobbyScreenCross {
   private roomAdd: RoomInfoAdd | null = null;
   private roomAddFor = -1;
   private roomAddPending = false;
-  private optionWindow: ClassicOptionWindow | null = null;
+  private optionWindow?: Promise<ClassicOptionWindow>;
+  private openingOptions = false;
   /** inventory / shop / profile pages and the 3D character (pages/) */
   private matchRooms: MatchRooms | null = null;
   private pages: CrossPages | null = null;
@@ -138,6 +148,8 @@ export class LobbyScreenCross {
   /** lbSpecialWarWin open (0x831520(1) / (0)) */
   private specialWar = false;
   private mapTop = 0;
+  private botPanel?: HTMLDivElement;
+  private botFields = new Map<"botCount" | "botAllies" | "aiLevel", ReturnType<typeof stepper>>();
   private diffPopup = false;
   private mapRows: HTMLElement[] = [];
   private diffRows: HTMLElement[] = [];
@@ -166,7 +178,9 @@ export class LobbyScreenCross {
   private slideShown = new Map<CrossPhase | CrossStep, HTMLElement[]>();
   /** windows the page logic showed but a hidden slide (state 1) took off: drawn again when that slide starts moving */
   private slideHidden = new Set<HTMLElement>();
-  private slideLoop = false;
+  private slideInputWired = false;
+  private slideFrame = 0;
+  private slideTime?: number;
   private readonly reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
   private equipmentShown = false;
   private roomInviteOpen = () => {};
@@ -199,30 +213,40 @@ export class LobbyScreenCross {
       username: opts.session.username,
       token: opts.session.token,
       render: () => { this.paint(); this.syncBgm(); },
-      onBattle: (net, room) => { this.bgm?.pause(); opts.onBattle(net, room); },
+      onBattle: (net, room) => { closeGunMissions(); this.bgm?.pause(); opts.onBattle(net, room); },
       onLocalPlay: (map, bots) => { this.bgm?.pause(); opts.onLocalPlay(map, bots); },
       onOptions: () => { void this.openOptions(); },
-      onSelectLoadout: async () => {
-        const store = this.ctl.loadouts, room = this.ctl.roomScreen?.room;
-        if (!store || !room) return false;
-        return confirmMatchLoadout({ store, map: stageName(room.room?.mapId ?? 0), team: room.mySlot % 2 === 0 ? 'Red team' : 'Blue team',
-          resolveKit: index => {
-            const k = store.kit(index), slots = ['primary','secondary','melee','grenade','special'] as const;
-            const pairs = enforceRoomWeapons(slots.map(s => ({ itemId: k[s] })), this.ctl.player?.items() ?? [], room.room?.weaponsFlag ?? 0x1ff, { itemId: 0 }, room.room?.stage);
-            return { primary: pairs[0].itemId, secondary: pairs[1].itemId, melee: pairs[2].itemId, grenade: pairs[3].itemId, special: pairs[4].itemId };
-          }, apply: index => this.ctl.selectLoadout(index) });
-      },
       onExit: () => { this.bgm?.pause(); this.ctl.dispose(); clearSession(); allowLeave(); location.reload(); },
     });
     for (const ev of ["pointerdown", "keydown", "wheel"]) window.addEventListener(ev, () => this.ctl.touch(), { capture: true, passive: true });
-    void this.boot();
+    void this.boot().catch((error) => {
+      // A failed UI pack must not leave a logged-in session polling behind a blank screen.
+      this.ctl.dispose();
+      this.bgm?.pause();
+      console.error("[lobby] startup failed", error);
+      const retry = document.createElement("button");
+      retry.textContent = "Lobby failed to load. Retry";
+      retry.onclick = () => location.reload();
+      this.host.replaceChildren(retry);
+    });
     this.startBgm();
   }
 
   private async openOptions(): Promise<void> {
     // the Cross client's own Popup_Option (same controls as the Blackout window; Cross atlases + exe text attributes)
-    this.optionWindow ??= await ClassicOptionWindow.create(document.body);
-    this.optionWindow.open();
+    if (this.openingOptions) return;
+    this.openingOptions = true;
+    const page = this.ctl.page;
+    try {
+      const options = await (this.optionWindow ??= ClassicOptionWindow.create(document.body));
+      if (this.ctl.page === page) options.open();
+    } catch (error) {
+      this.optionWindow = undefined;
+      console.warn("[cross] options", error);
+      if (this.ctl.page === page) this.ctl.say("Could not load options. Please try again.", true);
+    } finally {
+      this.openingOptions = false;
+    }
   }
 
   /**
@@ -273,15 +297,16 @@ export class LobbyScreenCross {
   }
 
   private async boot(): Promise<void> {
-    const [packs, strings] = await Promise.all([
-      Promise.all(CROSS_PACKS.map((p) => jsonOnce<Pack>(`${BASE}/${p}.json`))),
-      jsonOnce<Record<string, string>>(`${BASE}/strings.json`).catch(() => ({})),
-    ]);
+    // paint() is a no-op before build, so authentication and the UI can load together.
+    const started = this.ctl.start();
+    const [packs, strings] = await loadMenuLayout();
     this.strings = strings;
     this.stage.design.style.visibility = "hidden"; // every window is visible until the first paint: no stacked flash on load
     this.build(Object.fromEntries(CROSS_PACKS.map((p, i) => [p, packs[i]])));
     this.stage.fit();
-    await this.ctl.start();
+    this.ctl.draw();
+    await started;
+    if (this.ctl.page === "lobby") void preloadWeaponStats();
   }
 
   /** text of a STR key (strings.json, the {col:...} colour tags dropped), the fallback without it */
@@ -458,6 +483,26 @@ export class LobbyScreenCross {
     if (win) {
       win.el.style.left = `${win.node.x + ((1024 - win.node.w) >> 1) - 292}px`;
       win.el.style.top = `${win.node.y + ((768 - win.node.h) >> 1) - 207}px`;
+      // In bot rooms the weapon rules are fixed. Use that section for the team controls.
+      const panel = this.botPanel = document.createElement("div");
+      panel.className = "pb-bot-settings";
+      for (const [key, title, min, max] of [
+        ["botCount", "Enemy bots", 1, AI_COUNT_MAX],
+        ["botAllies", "Allied bots", 0, AI_ALLY_MAX],
+        ["aiLevel", "Difficulty", 1, AI_LEVEL_MAX],
+      ] as const) {
+        const change = (value: number) => {
+          const cr = c.create;
+          if (!cr || cr.busy || !ROOM_MODES[cr.mode].ai) return;
+          cr[key] = value;
+          c.draw();
+        };
+        const field = key === "aiLevel" ? difficultyPicker(change) : stepper(title, min, max, String, change);
+        this.botFields.set(key, field);
+        panel.append(field.row);
+      }
+      panel.hidden = true;
+      win.el.append(panel);
     }
     this.inputs.title = gui.edit("lbCreateTitleValue", { maxLength: 30, onInput: (v) => c.input("roomName", v) });
     this.inputs.pwd = gui.edit("lbCreatePasswordValue", { maxLength: 4, onInput: (v) => c.input("roomPassword", v) });
@@ -655,7 +700,7 @@ export class LobbyScreenCross {
     const room = () => { const r = this.ctl.roomScreen?.room; return r?.isLeader && (r.room?.state ?? 1) <= 1 && !this.ctl.busy ? r : null; };
     const ai = (count: number, level: number) => {
       const r = room();
-      if (r?.ai) r.changeRoomInfo({ ai: { count: Math.max(1, Math.min(AI_COUNT_MAX, count)), level: Math.max(1, Math.min(AI_LEVEL_MAX, level)) } });
+      if (r?.ai) r.changeRoomInfo({ ai: { count: Math.max(1, Math.min(AI_COUNT_MAX, count)), level: Math.max(1, Math.min(AI_LEVEL_MAX, level)), allies: r.ai.allies } });
     };
     const time = (d: number) => {
       const r = room();
@@ -802,10 +847,10 @@ export class LobbyScreenCross {
       gui.button("rrTrainingDifficultyCombo", () => { this.diffPopup = !this.diffPopup; this.paint(); }, leader),
     );
     const diff = gui.get("rrTrainingDifficultyPopup");
-    this.diffRows = this.popupRows("rrTrainingDifficultyPopup", diff ? Math.floor(diff.node.h / AI_LEVEL_MAX) : MAP_POPUP_ROW_H, 120, (i) => {
+    this.diffRows = this.popupRows("rrTrainingDifficultyPopup", diff ? Math.floor(diff.node.h / botPresets.length) : MAP_POPUP_ROW_H, 120, (i) => {
       this.diffPopup = false;
       const a = room()?.ai;
-      if (a && i < AI_LEVEL_MAX) ai(a.count, i + 1);
+      if (a && botPresets[i]) ai(a.count, botPresets[i].level);
       this.paint();
     });
   }
@@ -1015,7 +1060,7 @@ export class LobbyScreenCross {
     this.stage.design.style.visibility = "";
     this.slideHidden.clear(); // the shows / hides below are the page logic; applySlides re-hides what is still slid out
     const page: Page = c.page;
-    const loading = c.loading ?? (c.loadingRooms && page === "lobby" && !c.roomScreen ? T.loadingRooms : null);
+    const loading = c.loading;
     const chrome = c.chrome();
     const lobbyChat = page === "lobby" && !!this.matchRooms?.showChat;
     for (const w of ["lbUserListWin", "lbRoomWin"]) gui.show(w, lobbyChat);
@@ -1051,8 +1096,9 @@ export class LobbyScreenCross {
     this.rankIcon("mbRankMark", chrome.nickname ? chrome.rank : null);
     if (lobbyChat) this.paintLobby();
     this.matchRooms?.paint();
-    if (page === "room") this.paintRoom();
-    if (lobbyChat || page === "room") this.paintChat(lobbyChat ? "lb" : "rr");
+    // ReadyRoomPage owns the visible teams and chat. The inspection popup is separate.
+    if (page === "room" && c.inspect) this.paintRecord();
+    if (lobbyChat) this.paintChat("lb");
     this.paintCreate();
     this.paintPopups(loading);
     this.pages?.paint();
@@ -1072,6 +1118,8 @@ export class LobbyScreenCross {
   }
 
   private slideWindows(k: CrossPhase | CrossStep): HTMLElement[] {
+    // EquipmentPage replaces these classic windows, so a lookup can never succeed.
+    if (k === "inventory" || k === "shop") return [];
     const names = CROSS_SLIDE_WINDOWS[k].names;
     let els = this.slideEls.get(k);
     if (els?.length === names.length) return els;
@@ -1106,8 +1154,21 @@ export class LobbyScreenCross {
       const d = g.axis === "x" ? s.x : s.y, tr = d ? `translate${g.axis.toUpperCase()}(${d}px)` : "";
       for (const el of els) if (el.style.transform !== tr) el.style.transform = tr;
     }
-    if (this.slideLoop) return;
-    this.slideLoop = true;
+    if (!this.slideInputWired) this.wireSlideInput();
+    if (this.slideFrame) return;
+    if (!fx.animating) { this.slideTime = undefined; return; }
+    const last = this.slideTime ?? performance.now();
+    this.slideFrame = requestAnimationFrame(now => {
+      this.slideFrame = 0;
+      this.slideTime = now;
+      fx.frame(Math.max(0, now - last) / 1000, this.stage.el.clientWidth || 1024, this.stage.el.clientHeight || 768);
+      this.applySlides();
+    });
+  }
+
+  private wireSlideInput(): void {
+    this.slideInputWired = true;
+    const fx = this.slideFx;
     // a phase takes no notify while disabled (from its exit start to its entrance end), a hidden root none either
     const block = (e: Event) => {
       for (const k of Object.keys(CROSS_SLIDE_WINDOWS) as (CrossPhase | CrossStep)[]) {
@@ -1115,21 +1176,14 @@ export class LobbyScreenCross {
       }
     };
     for (const ev of ["pointerdown", "pointerup", "click", "dblclick", "wheel"]) this.stage.el.addEventListener(ev, block, { capture: true });
-    let last = performance.now();
-    const step = (now: number) => {
-      fx.frame((now - last) / 1000, this.stage.el.clientWidth || 1024, this.stage.el.clientHeight || 768);
-      last = now;
-      this.applySlides();
-      requestAnimationFrame(step);
-    };
-    requestAnimationFrame(step);
   }
 
   /** CPopupBase::OnOpenPopup 0x870ae0: PlaySound(2) UI_PopUp_Open when it was disabled; OnClosePopup 0x870b30: PlaySound(3)
    * UI_PopUp_Close when it was enabled. No slide or fade: SetEnable(1 / 0) at once. CMessageBox (0x753000..) plays nothing. */
   private popupSounds(): void {
     for (const n of ["lbJoinWin", "RandomMapWin", "shopBuyPopup", "UserInfoPopup"]) {
-      const el = this.stage.design.querySelector<HTMLElement>(`[data-name="${n}"]`), on = !!el && el.style.display !== "none";
+      const el = this.gui?.get(n)?.el;
+      const on = n === "shopBuyPopup" ? !!this.ctl.buy : !!el && el.style.display !== "none";
       if (on === this.popupsOpen.has(n)) continue;
       if (on) this.popupsOpen.add(n); else this.popupsOpen.delete(n);
       playUiSound(on ? UI_POPUP_OPEN : UI_POPUP_CLOSE);
@@ -1338,13 +1392,18 @@ export class LobbyScreenCross {
     const md = ROOM_MODES[cr.mode], kt = cr.killTime, w = cr.weapons;
     if (this.inputs.pwd) this.inputs.pwd.disabled = !cr.passwordOn;
     gui.paintCheck("lbPasswordCheck", cr.passwordOn);
-    gui.setText("rrCreateModeValue", modeText(md));
+    gui.setText("rrCreateModeValue", md.ai ? "Bot match" : modeText(md));
+    gui.show("lbCreateLimit", !md.ai);
+    gui.show("lbCreateTeamBalance", !md.ai);
+    gui.show("rrCheckRandomMap", !md.ai);
+    if (this.botPanel) this.botPanel.hidden = !md.ai;
+    if (md.ai) for (const [key, field] of this.botFields) field.update(cr[key], cr.busy);
     gui.setText("rrCreateTypeValue", md.rounds ? roundsText(kt) : killsText(kt));
     gui.setText("rrCreateTimeValue", timeText(kt));
     gui.setText("rrCreateMap", cr.map?.name ?? "");
     // while the random map is on the map combo is hidden (0x8387c6)
     gui.paintCheck("rrCheckRandomMap", cr.randomMap);
-    gui.show("rrCreateMapCombo", !cr.randomMap);
+    gui.show("rrCreateMapCombo", !!md.ai || !cr.randomMap);
     // RandomMapWin (OnOpenPopup 0x8b11d0): MapCheck i + MapName i (stage name) for the mode's maps, the rest hidden
     const rm = cr.rm;
     gui.show("RandomMapWin", !!rm);
@@ -1530,9 +1589,8 @@ export class LobbyScreenCross {
     if (ai) {
       gui.setText("rrTrainingTimeValue", timeText(kt));
       gui.setText("rrTrainingEnemyValue", String(ai.count));
-      const grades = AI_GRADE_KEYS.map((k, i) => this.str(k, `${i + 1}`));
-      gui.setText("rrTrainingDifficultyValue", grades[ai.level - 1] ?? "");
-      if (this.diffPopup) this.fillRows(this.diffRows, grades, 0, ai.level - 1);
+      gui.setText("rrTrainingDifficultyValue", botDifficultyName(ai.level));
+      if (this.diffPopup) this.fillRows(this.diffRows, botPresets.map(p => p.name), 0, botPresets.findIndex(p => p.level === ai.level));
     }
   }
 

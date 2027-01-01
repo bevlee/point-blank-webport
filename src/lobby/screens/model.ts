@@ -127,7 +127,7 @@ export function inventoryItems(p: PlayerStore, ui: MenuUi): InventoryItem[] {
 /** Head..Beret (9-17): cosmetic slots the original lets stay empty. Weapon slots (0-4) and Chara (8) always keep one item equipped. */
 export const isUnequippableSlot = (slot: number): boolean => slot >= EquipSlot.Head && slot <= EquipSlot.Beret;
 
-function equipState(p: PlayerStore, it: InventoryItem | undefined, team: number): { label: string; enabled: boolean; unequip?: number } {
+export function equipState(p: PlayerStore, it: InventoryItem | undefined, team: number): { label: string; enabled: boolean; unequip?: number } {
   if (!it) return { label: S.equip, enabled: false };
   const slot = equipSlotOf(it.itemId);
   if (slot === null) return { label: S.equip, enabled: false };

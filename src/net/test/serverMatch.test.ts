@@ -112,6 +112,7 @@ test("server-hosted match: the server applies damage, declares the kill, Server.
   await Promise.all([A.connect(), B.connect(), C.connect()]);
   assert.ok(A.link.connected && B.link.connected && C.link.connected, "REGISTER 65 -> CONNECT 66 for every slot over /match");
   assert.equal(B.serverAuthoritative, true);
+  await until("server clock negotiated", 2000, () => A.link.clock.stamp(performance.now()) !== undefined);
 
   // ---- Server.Game RESPAWN_ACK -> RespawnSync (what respawnSlot sends)
   const weapons = { primary: WEAPON, secondary: 202022, melee: 301001, explosive: 407001, special: 0 };

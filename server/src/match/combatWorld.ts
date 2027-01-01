@@ -56,7 +56,7 @@ export class CombatWorld {
     private readonly projectiles = new Map<number, Projectile>();
     private readonly strikes: {
         shotSeq?: number;
-        bufferMs?: number;
+        rewindMs?: number;
         at: number;
         slot: number;
         generation: number | undefined;
@@ -98,25 +98,25 @@ export class CombatWorld {
         return f;
     }
     private direction(yaw: number, pitch: number): Vector3 { return new Vector3(-Math.sin(yaw) * Math.cos(pitch), Math.sin(pitch), -Math.cos(yaw) * Math.cos(pitch)); }
-    fire(slot: number, w: CombatWeapon, yaw: number, pitch: number, heavy: boolean, spread: number, fx: PbItemEffects, title: CombatBonuses, shotSeq?: number, bufferMs = 100): void {
+    fire(slot: number, w: CombatWeapon, yaw: number, pitch: number, heavy: boolean, spread: number, fx: PbItemEffects, title: CombatBonuses, shotSeq?: number, rewindMs?: number): void {
         if (w.family === 'KNIFE') {
             const p = this.core.rooms[0]?.players[slot];
             if (p)
                 p.protectedUntil = 0;
             for (const hit of heavy ? w.melee.heavy : w.melee.light)
-                this.strikes.push({ shotSeq, bufferMs, at: this.elapsed + hit.at, slot, generation: this.movement.state(slot)?.generation, w: { ...w, pellets: 1, melee: { ...w.melee, damage: hit.damage, heavyDamage: hit.damage } }, yaw, pitch, heavy, fx, title });
+                this.strikes.push({ shotSeq, rewindMs, at: this.elapsed + hit.at, slot, generation: this.movement.state(slot)?.generation, w: { ...w, pellets: 1, melee: { ...w.melee, damage: hit.damage, heavyDamage: hit.damage } }, yaw, pitch, heavy, fx, title });
             return;
         }
-        this.resolveFire(slot, w, yaw, pitch, heavy, spread, fx, title, shotSeq, bufferMs);
+        this.resolveFire(slot, w, yaw, pitch, heavy, spread, fx, title, shotSeq, rewindMs);
     }
-    private resolveFire(slot: number, w: CombatWeapon, yaw: number, pitch: number, heavy: boolean, spread: number, fx: PbItemEffects, title: CombatBonuses, shotSeq?: number, bufferMs = 100): void {
+    private resolveFire(slot: number, w: CombatWeapon, yaw: number, pitch: number, heavy: boolean, spread: number, fx: PbItemEffects, title: CombatBonuses, shotSeq?: number, rewindMs?: number): void {
         const origin = this.eye(slot), scene = this.movement.props;
         if (!origin || !scene)
             return;
         const shooter = this.core.rooms[0]?.players[slot];
         if (shooter)
             shooter.protectedUntil = 0;
-        const forward = this.direction(yaw, pitch), range = (w.family === 'KNIFE' && !(heavy && w.thrownMelee) ? Math.min(3, w.range) : w.range) + title.range, rewind = Math.min(250, Math.max(0, this.rtt(slot)) + Math.min(120, Math.max(20, bufferMs)));
+        const forward = this.direction(yaw, pitch), range = (w.family === 'KNIFE' && !(heavy && w.thrownMelee) ? Math.min(3, w.range) : w.range) + title.range, rewind = Math.min(250, Math.max(0, rewindMs ?? this.rtt(slot)));
         for (let pellet = 0; pellet < w.pellets; pellet++) {
             const angle = spread * Math.PI / 180 * Math.sqrt(this.core.random()), az = this.core.random() * Math.PI * 2;
             const right = new Vector3(Math.cos(yaw), 0, -Math.sin(yaw)), up = new Vector3().crossVectors(right, forward);
@@ -254,7 +254,7 @@ export class CombatWorld {
             this.strikes.splice(i, 1);
             const player = this.core.rooms[0]?.players[hit.slot];
             if (player && !player.dead && weaponBase(player.weaponId) === hit.w.id && this.movement.state(hit.slot)?.generation === hit.generation)
-                this.resolveFire(hit.slot, hit.w, hit.yaw, hit.pitch, hit.heavy, 0, hit.fx, hit.title, hit.shotSeq, hit.bufferMs);
+                this.resolveFire(hit.slot, hit.w, hit.yaw, hit.pitch, hit.heavy, 0, hit.fx, hit.title, hit.shotSeq, hit.rewindMs);
         }
         for (let i = this.clouds.length - 1; i >= 0; i--)
             if (this.clouds[i].until < this.elapsed)

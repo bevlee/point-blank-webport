@@ -6,9 +6,17 @@ import path from 'node:path';
 import { MatchCore, type MatchData } from '../../src/host/matchCore.ts';
 import { MapGeometry } from '../../src/host/mapGeometry.ts';
 import { buildGameData, buildHandshake, encodeUserAction, decodeServerGameData, decodeActions } from '../../src/net/matchUdp.ts';
-import { ServerBots, type BotBattleState } from '../src/match/serverBots.ts';
+import { botAim, ServerBots, type BotBattleState } from '../src/match/serverBots.ts';
 import { BotNavigation } from '../src/match/botNavigation.ts';
 import { setMapGeometrySource } from '../src/match/mapAssets.ts';
+
+test('close-range accuracy, reaction and burst length scale with difficulty', () => {
+  const beginner = botAim(1, 2, 45), expert = botAim(10, 2, 1.5);
+  assert.ok(beginner.accuracy < .30 && beginner.reaction >= 1 && beginner.shots < 4);
+  assert.ok(expert.accuracy > .75 && expert.accuracy < .9);
+  assert.ok(expert.reaction < beginner.reaction && expert.pause < beginner.pause);
+  assert.ok(botAim(1, 25, 45).accuracy < beginner.accuracy);
+});
 
 function graph(): Uint8Array {
   const b = new Uint8Array(128), d = new DataView(b.buffer);
@@ -54,7 +62,19 @@ test('server bots move, shoot, take authoritative damage, respawn, pause, yield 
       core.receive('human',buildGameData({slot:0,accountId:1,time:(now-(now-5000))/1000,round:1,roundNumber:1,respawn:1,unk1:0},encodeUserAction(0,{posRot:{x:seat!.pos[0]+2,y:seat!.pos[1],z:seat!.pos[2],yaw:0,pitch:0,area:0},...(hits?{hits}: {})}),key));
     }
     human();
-    for(let i=0;i<35 && core.rooms[0].players[0].life===100;i++){now+=100;human();bots.tick(now);}
+    const humanPlayer = core.rooms[0].players[0];
+    while (now + 100 < humanPlayer.protectedUntil) {
+      now += 100; human(); bots.tick(now);
+      assert.equal(seat.target, -1, 'no tracking a protected opponent');
+      assert.equal(seat.ammo, 30, 'no pre-firing during protection');
+      assert.ok(seat.pos[0] >= 1.5, 'patrol stays out of the opposing spawn');
+    }
+    now = humanPlayer.protectedUntil;
+    human(); bots.tick(now);
+    assert.equal(seat.target, 0);
+    assert.equal(seat.ammo, 30);
+    assert.ok(seat.fireAt >= now + seat.reaction*1000, 'reaction begins after protection ends');
+    for(let i=0;i<20 && humanPlayer.life===100;i++){now+=100;human();bots.tick(now);}
     assert.ok(core.rooms[0].players[0].life<100,'server bot shoots and server applies human damage');
     const hp = player.life;
     now+=120; human([{start:[seat.pos[0]+2,seat.pos[1]+1.6,seat.pos[2]],end:[seat.pos[0],seat.pos[1]+1.2,seat.pos[2]],victimSlot:15,damage:27,part:1,objectType:1,weaponId:103004}]);
@@ -106,7 +126,7 @@ test('hosted bot kills reach Game scoring and leader header impersonation is ref
     // A forged header would re-register the bot under the leader's peer in the previous implementation.
     link.receive(buildHandshake(65,15,215,{uniqueRoomId:uid,roomSeed:seed}));
     let human=matchLife(uid,seed,0);
-    for(let i=0;i<30&&!human?.dead;i++) {
+    for(let i=0;i<120&&!human?.dead;i++) {
       now+=200;const pos=botState();assert.ok(pos);
       link.receive(buildGameData({slot:0,accountId:100,time:i*.2,round:1,roundNumber:1,respawn:1,unk1:0},encodeUserAction(0,{posRot:{x:pos.x+2,y:pos.y,z:pos.z,yaw:0,pitch:0,area:0}}),{uniqueRoomId:uid,roomSeed:seed}));
       await wait();human=matchLife(uid,seed,0);

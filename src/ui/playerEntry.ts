@@ -1,3 +1,4 @@
+import { claimSessionTab } from "../net/sessionTab.ts";
 import { openPlayerSession, tokenToBytes, type PlayerIdentity, type PlayerSessionResult } from "../net/accountApi.ts";
 import type { AccountSession } from "./accountScreen.ts";
 import "./playerEntry.css";
@@ -64,6 +65,7 @@ function chooseName(auth: PlayerIdentity["auth"], guestOnly: boolean): Promise<P
     const input = document.createElement("input");
     input.id = "pb-player-name"; input.name = "name"; input.required = true; input.minLength = 3; input.maxLength = 16;
     input.autocomplete = "off"; input.placeholder = "Your player name";
+    form.noValidate = true;
     const error = document.createElement("p"); error.id = "pb-player-name-error"; error.className = "pb-player-error";
     error.setAttribute("role", "alert"); input.setAttribute("aria-describedby", error.id);
     const submit = document.createElement("button"); submit.type = "submit"; submit.className = "pb-player-action"; submit.textContent = "Start playing";
@@ -75,6 +77,11 @@ function chooseName(auth: PlayerIdentity["auth"], guestOnly: boolean): Promise<P
     legacyLink(modal);
     form.addEventListener("submit", event => {
       event.preventDefault(); if (submit.disabled) return;
+      if (input.value.trim().length < 3) {
+        error.textContent = "Enter at least 3 characters.";
+        input.focus();
+        return;
+      }
       error.textContent = ""; input.disabled = true; submit.disabled = true; submit.textContent = "Checking name…";
       void openPlayerSession({ guestOnly, name: input.value.trim() }).then(result => {
         if (result.kind === "choose-name") throw new Error("Choose a player name to continue.");
@@ -105,14 +112,26 @@ function retrySession(error: unknown): Promise<{ result: PlayerSessionResult; gu
   });
 }
 
-export async function enterPlayerSession(): Promise<AccountSession> {
+export async function enterPlayerSession(onClaim?: () => void): Promise<AccountSession> {
   const url = new URL(location.href);
   if (url.searchParams.get("account") === "local") {
     await (await import("./accountScreen.ts")).showAccountScreen();
     url.searchParams.delete("account"); history.replaceState(null, "", url);
   }
   const loading = dialog("Opening Point Blank", "Please wait…");
+  loading.classList.add("pb-connecting");
+  loading.setAttribute("aria-live", "polite");
   loading.addEventListener("cancel", event => event.preventDefault()); loading.showModal();
+  // The first login assigns a player ID. Keep the same lock before and after that change.
+  await claimSessionTab("browser", () => {
+    loading.querySelector("h2")!.textContent = "Point Blank is open in another tab";
+    loading.querySelector("p")!.textContent = "Return to that tab to play, or close it to continue here automatically.";
+    legacyLink(loading);
+  });
+  loading.querySelector("h2")!.textContent = "Opening Point Blank";
+  loading.querySelector("p")!.textContent = "Please wait…";
+  loading.querySelector("button")?.remove();
+  onClaim?.();
   let opened: { result: PlayerSessionResult; guestOnly: boolean };
   try { opened = { result: await openPlayerSession(), guestOnly: false }; }
   catch (error) { loading.close(); opened = await retrySession(error); }

@@ -28,6 +28,10 @@ RUN cd node_modules/@fails-components/webtransport-transport-http3-quiche \
     && node build.js extract-thirdparty \
     && ../../.bin/cmake-js rebuild -O build_linux_arm64 --CDnapi_build_version=6 --parallel 2
 
+# Reuse only the missing static assets from the verified production image.
+# Keep this digest available until the mounted asset archive includes them.
+FROM docker.io/bevdev1/pb@sha256:3e06b6e875874e5eb5953f7bcf3c4182620520a7bfa50541e574ea72cce4c402 AS asset-repair
+
 FROM node:22-bookworm-slim
 RUN apt-get update && apt-get install -y --no-install-recommends libicu72 && rm -rf /var/lib/apt/lists/*
 COPY deploy/install-nginx-debian.sh /tmp/install-nginx-debian.sh
@@ -43,6 +47,8 @@ COPY src ./src
 COPY server/src ./server/src
 COPY server/runtime ./server/runtime
 COPY --from=frontend-build /app/dist ./dist
+COPY --from=asset-repair /app/dist/assets/ ./dist/assets/
+COPY --from=asset-repair /app/dist/hit-fx/ ./dist/hit-fx/
 COPY deploy/kubernetes-nginx.conf ./deploy/kubernetes-nginx.conf
 COPY deploy/bootstrap-assets.mjs ./deploy/bootstrap-assets.mjs
 USER node

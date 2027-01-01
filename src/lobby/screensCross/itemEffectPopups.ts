@@ -48,41 +48,26 @@ export function inspectorText(e: InspectorEquip, nick: string): string {
 No equipment.`;
 }
 
-/** dialog with a native select of the room's players; resolves to the slot index or null (cancel) */
+/** Pick a player directly. Native dialog retains keyboard focus and Escape handling. */
 function pickSlot(ctx: PageCtx, title: string, rows: { slot: number; label: string }[]): Promise<number | null> {
-  return new Promise((done) => {
-    const back = document.createElement("div");
-    back.style.cssText = "position:fixed;inset:0;display:flex;align-items:center;justify-content:center;background:rgba(0,0,0,.45);z-index:70";
-    const panel = document.createElement("div");
-    panel.style.cssText = "background:#1d2530;color:#fff;padding:16px;min-width:260px;font:14px Arial,sans-serif;border:1px solid #567";
-    const head = document.createElement("div");
-    head.textContent = title;
-    head.style.marginBottom = "10px";
-    const sel = document.createElement("select");
-    sel.style.cssText = "width:100%;font:14px Arial,sans-serif";
-    for (const r of rows) {
-      const o = document.createElement("option");
-      o.value = String(r.slot);
-      o.textContent = r.label;
-      sel.appendChild(o);
+  return new Promise(done => {
+    const panel = document.createElement("dialog");
+    panel.className = "pb-player-dialog";
+    panel.setAttribute("aria-label", title);
+    const heading = document.createElement("h2");
+    heading.textContent = title;
+    panel.append(heading);
+    for (const row of [...rows, { slot: null, label: ctx.str("STBL_IDX_CLAN_BUTTON_CANCEL", "Cancel") }]) {
+      const button = document.createElement("button");
+      button.type = "button";
+      button.className = "pb-player-secondary";
+      button.textContent = row.label;
+      button.onclick = () => panel.close(row.slot === null ? "" : String(row.slot));
+      panel.append(button);
     }
-    const row = document.createElement("div");
-    row.style.cssText = "display:flex;gap:8px;justify-content:flex-end;margin-top:12px";
-    const close = (v: number | null) => { back.remove(); done(v); };
-    const mk = (label: string, fn: () => void) => {
-      const b = document.createElement("button");
-      b.textContent = label;
-      b.style.cssText = "min-width:72px;padding:4px 8px;font:13px Arial,sans-serif";
-      b.addEventListener("click", fn);
-      return b;
-    };
-    row.append(
-      mk(ctx.str("STBL_IDX_CLAN_BUTTON_OK", "OK"), () => close(Number(sel.value))),
-      mk(ctx.str("STBL_IDX_CLAN_BUTTON_CANCEL", "Cancel"), () => close(null)),
-    );
-    panel.append(head, sel, row);
-    back.appendChild(panel);
-    document.body.appendChild(back);
+    panel.onclose = () => { panel.remove(); done(panel.returnValue ? Number(panel.returnValue) : null); };
+    document.body.append(panel);
+    panel.showModal();
   });
 }
 

@@ -1,7 +1,5 @@
 import { startCacheGuard } from "./cacheProbe.ts";
 
-const WARNED = "pb-cache-warned";
-
 export function installAssetCache(): void {
   const base = import.meta.env.VITE_ASSET_BASE;
   if (!import.meta.env.PROD || !("serviceWorker" in navigator)) return;
@@ -10,14 +8,8 @@ export function installAssetCache(): void {
     ? `/asset-worker.js?v=${encodeURIComponent(new URL(import.meta.url).pathname)}`
     : `/sw.js?base=${encodeURIComponent(origin)}`;
   navigator.serviceWorker.register(script, { updateViaCache: "none" }).catch((e) => console.warn("[cache] service worker failed:", e));
-  // persist(): Chrome decides alone; Firefox asks the player, so wait for the first click
-  addEventListener("pointerdown", () => { void navigator.storage?.persist?.().catch(() => false); }, { once: true });
-  let warned = false;
-  try { warned = sessionStorage.getItem(WARNED) === "1"; } catch { /* storage blocked */ }
-  if (warned) return;
+  // Use ordinary, evictable Cache Storage. Requesting persistence can prompt on first click.
   startCacheGuard((reasons) => {
-    console.warn("[cache] browser does not keep the assets:", reasons.join(", "));
-    try { sessionStorage.setItem(WARNED, "1"); } catch { /* storage blocked */ }
-    void import("../game/cacheNotice.ts").then((m) => m.showCacheNotice(document.getElementById("app") ?? document.body));
+    console.warn("[cache] browser may discard game assets:", reasons.join(", "));
   });
 }

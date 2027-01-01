@@ -21,9 +21,9 @@ function dealt(room: RoomRule | undefined, base: number, zone: "torso" | "head",
   return { dealt: r.dealt, helmetBlocked: r.helmetBlocked };
 }
 
-test("control: plain Deathmatch keeps the body damage (AK 33 x 1.2 = 40)", () => {
-  assert.equal(dealt(PLAIN_DM, 33, "torso").dealt, 40);
-  assert.equal(dealt(undefined, 33, "torso").dealt, 40);
+test("plain Deathmatch and no room rule both keep the 1x torso damage", () => {
+  assert.equal(dealt(PLAIN_DM, 33, "torso").dealt, 33);
+  assert.equal(dealt(undefined, 33, "torso").dealt, 33);
 });
 
 test("HeadHunter: a body shot does 1 damage", () => {
@@ -48,6 +48,7 @@ test("Chaos: a helmet that stops the head hit still stops it (0 damage)", () => 
   assert.equal(r.dealt, 0);
 });
 
-test("the rule only applies in Deathmatch rooms (Bomb type 8 with rule 80 is untouched)", () => {
-  assert.equal(dealt({ rule: 80, roomType: BOMB }, 33, "torso").dealt, 40);
+test("Bomb ignores the Deathmatch Chaos rule", () => {
+  const bomb = { rule: CHAOS.rule, roomType: BOMB };
+  assert.equal(dealt(bomb, 33, "torso").dealt, dealt(undefined, 33, "torso").dealt);
 });

@@ -1510,8 +1510,10 @@ export class WeaponSystem {
           const behind = wall !== null && dist > wall.dist;
           const dmg = this.bulletDamage(def, zone, dist, !!c.target.hasHelmet, def.params.damage, behind ? wall!.thickness : 0, helmetRate(c.target));
           // ExpHu01_1 sprays back at the shooter (emitDir +Y = local axis); worldShot uses -dir too
-          this.effects.blood(p, dir);
-          this.audio.hitAt("Human", p); // WM_Hit_Human_1..3 (Sound_Weapon_Common)
+          if (!this.serverOwned) {
+            this.effects.blood(p, dir);
+            this.audio.hitAt("Human", p); // WM_Hit_Human_1..3 (Sound_Weapon_Common)
+          }
           this.emit(this.hitL, { weapon: def, kind: "bullet", target: c.target, collider: c.collider, point: p, normal: c.normal,
             distance: dist, zone, headshot: zone === "head", damage: Math.round(dmg), penetrated: behind ? 1 : 0, origin: origin.clone(), shot });
           end = p;
@@ -1643,8 +1645,10 @@ export class WeaponSystem {
     if (hit && target) {
       const dmg = this.bulletDamage(def, target.hitzone, 0, !!target.hasHelmet, (second ? m?.damageB2 : undefined) ?? m?.damageB ?? def.params.damage, 0, helmetRate(target));
       this.effects.setWeapon(def.id, def.family);
-      this.effects.blood(end, fwd);
-      this.audio.knifeHit(target.hitzone === "head" ? "Head" : "Human", end);
+      if (!this.serverOwned) {
+        this.effects.blood(end, fwd);
+        this.audio.knifeHit(target.hitzone === "head" ? "Head" : "Human", end);
+      }
       this.emit(this.hitL, { weapon: def, kind: "melee", target, collider: hit.collider, point: end, normal: fwd.clone().negate(),
         distance: hit.timeOfImpact, zone: target.hitzone, headshot: target.hitzone === "head", damage: Math.round(dmg), penetrated: 0, origin });
     } else if (hit) {
@@ -1717,8 +1721,10 @@ export class WeaponSystem {
       const base = (heavy ? (second ? m?.damageB2 : undefined) ?? m?.damageB : (second ? m?.damageA2 : undefined) ?? m?.damageA)
         ?? def.params.damage;
       const dmg = this.bulletDamage(def, zone, 0, !!best.target.hasHelmet, base, 0, helmetRate(best.target));
-      this.effects.blood(pt, best.dir);
-      this.audio.knifeHit(zone === "head" ? "Head" : "Human", pt);
+      if (!this.serverOwned) {
+        this.effects.blood(pt, best.dir);
+        this.audio.knifeHit(zone === "head" ? "Head" : "Human", pt);
+      }
       this.emit(this.hitL, { weapon: def, kind: "melee", target: best.target, collider: best.hit.collider, point: pt, normal: n,
         distance: best.hit.timeOfImpact, zone, headshot: zone === "head", damage: Math.round(dmg), penetrated: 0, origin });
     } else {
@@ -2151,6 +2157,8 @@ export class WeaponSystem {
     this.effects.tracer(muzzle, to);
     if (!hit) return;
     if (hit.actor) {
+      // Replicated aim is approximate. Only a confirmed hit may play human impact effects.
+      if (this.serverOwned) return;
       this.effects.blood(to, dir);
       this.audio.hitAt("Human", to); // WM_Hit_Human_* (Sound_Weapon_Common)
     } else {

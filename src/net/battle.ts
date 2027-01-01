@@ -668,6 +668,12 @@ export class PbBattleNet implements NetAdapter {
 
   /** last kill emitted per victim (ms): the same death arrives twice, see emitKill */
   private lastKillAt = new Map<string, number>();
+  private missingImpact = new Set<string>();
+  private impactCbs = new Set<(e: KillEvent) => void>();
+  onLateImpact(cb: (e: KillEvent) => void): () => void {
+    this.impactCbs.add(cb);
+    return () => this.impactCbs.delete(cb);
+  }
 
   /**
    * One kill to the game. The same death reaches us twice: the UDP death record (EVENTS_ACTION) and the Game server's
@@ -677,7 +683,15 @@ export class PbBattleNet implements NetAdapter {
    */
   emitKill(e: KillEvent): void {
     const now = Date.now(), last = this.lastKillAt.get(e.victimId) ?? -Infinity;
-    if (now - last < 1500) return;
+    if (now - last < 1500) {
+      // The room ACK may beat the richer match packet. Never score a second kill.
+      if (e.impact && this.missingImpact.delete(e.victimId)) {
+        for (const cb of this.impactCbs) cb(e);
+      }
+      return;
+    }
+    if (e.impact) this.missingImpact.delete(e.victimId);
+    else this.missingImpact.add(e.victimId);
     this.lastKillAt.set(e.victimId, now);
     this.confirmDeath(Number(e.victimId.slice(4)));
     for (const cb of this.killCbs) cb(e);
@@ -705,6 +719,8 @@ export class PbBattleNet implements NetAdapter {
     this.hitCbs.clear();
     this.serverHpCbs.clear();
     this.killCbs.clear();
+    this.impactCbs.clear();
+    this.missingImpact.clear();
     this.leaveCbs.clear();
     this.dropCbs.clear();
     this.pickupCbs.clear();

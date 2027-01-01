@@ -167,6 +167,7 @@ export interface NetAdapter {
   /** true: the server owns HP and deaths of players (server-hosted match): a remote hit on us is only drawn, onServerHp decides */
   readonly serverAuthoritative?: boolean;
   onServerHp?(cb: (e: ServerHpEvent) => void): () => void;
+  onLateImpact?(cb: (e: KillEvent) => void): () => void;
   onRemoteKill(cb: (e: KillEvent) => void): () => void;
   onRemoteLeave(cb: (id: string) => void): () => void;
   /** Weapons for the next BATTLE_RESPAWN_REQ: [primary, secondary, melee, throw, special] (respawnSelect.ts). */

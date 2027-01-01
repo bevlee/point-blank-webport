@@ -121,3 +121,18 @@ test("death bypasses interpolation, rejects stale life and allows a fresh respaw
   net.tick();
   assert.equal(seen.at(-1)?.alive, false);
 });
+
+test("a late impact enriches a room death once without awarding a second kill", () => {
+  const { net } = setup();
+  let kills = 0, late = 0;
+  net.onRemoteKill(() => kills++);
+  net.onLateImpact(() => late++);
+  const ack = { victimId: "slot1", killerId: "slot0", weapon: "", headshot: false, t: Date.now() };
+  const rich = { ...ack, impact: { weaponId: 1, blast: true, dir: [1, 0, 0] } };
+  net.emitKill(ack);
+  net.emitKill(rich);
+  net.emitKill(rich);
+  assert.equal(late, 1);
+  assert.equal(kills, 1);
+  net.dispose();
+});

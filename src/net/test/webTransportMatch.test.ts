@@ -1,3 +1,4 @@
+import { MOVE_STATE } from '../movement.ts';
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { setImmediate } from 'node:timers/promises';
@@ -153,4 +154,15 @@ test('late state is dropped while late reliable events survive with stale-state 
   assert.deepEqual(receiver.decode(event, true), { data: new Uint8Array([10]), staleState: true });
   assert.equal(receiver.decode(event, true), null);
   assert.equal(receiver.decode(newState, false), null);
+});
+
+test('reordered movement snapshots supersede only snapshots of the same player', () => {
+  const sender = new MatchSequence(), receiver = new MatchSequence();
+  const snapshot = (slot: number) => sender.encode(Uint8Array.of(MOVE_STATE, slot));
+  const old = snapshot(0), current = snapshot(0), other = snapshot(15);
+  assert.ok(receiver.decode(other, false));
+  assert.ok(receiver.decode(current, false));
+  assert.equal(receiver.decode(old, false), null);
+  assert.equal(receiver.decode(other, false), null);
+  assert.equal(receiver.decode(snapshot(18), false), null);
 });

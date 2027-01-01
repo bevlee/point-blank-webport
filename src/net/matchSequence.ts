@@ -11,7 +11,7 @@ export class MatchSequence {
   private newestClock = 0;
   private newestTrace = 0;
   private newestMovementInput = 0;
-  private newestMovementState = 0;
+  private readonly newestMovementState = new Uint32Array(18);
   private newestCombatEvent=0;
   private reliable = 0;
   encode(data: Uint8Array): Uint8Array {
@@ -27,8 +27,11 @@ export class MatchSequence {
     if(wire[4]===COMBAT_EVENT){if(!reliable&&seq<=this.newestCombatEvent)return null;this.newestCombatEvent=Math.max(seq,this.newestCombatEvent);return {data:wire.slice(4),staleState:false};}
     if (wire[4] === MOVE_INPUT || wire[4] === MOVE_STATE) {
       const input = wire[4] === MOVE_INPUT;
-      if (seq <= (input ? this.newestMovementInput : this.newestMovementState)) return null;
-      if (input) this.newestMovementInput = seq; else this.newestMovementState = seq;
+      // Snapshots for different players can arrive out of order within one tick.
+      const slot = wire[5];
+      if (!input && (wire.length < 6 || slot >= this.newestMovementState.length)) return null;
+      if (seq <= (input ? this.newestMovementInput : this.newestMovementState[slot])) return null;
+      if (input) this.newestMovementInput = seq; else this.newestMovementState[slot] = seq;
       return { data: wire.slice(4), staleState: false };
     }
     if (wire[4] === CLOCK_OP) {

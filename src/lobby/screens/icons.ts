@@ -4,6 +4,7 @@
 // head / beret / mask 135x78, cash item 90x65 with Count = item_cash_A and Perido = item_cash_B, 1 px gutter 0x7a5290), so it
 // is painted as a sprite. Ids the index has no cell for get a neutral card with the item class name (.pbui-noicon) [RECRIADO],
 // never another item's picture.
+import { jsonOnce } from "../../jsonOnce.ts";
 import { UI_BASE, keepImage } from "../ui/assets.ts";
 import { setIconNames } from "../state/itemNames.ts";
 import { localizeIconArtwork } from "./iconArtworkEnglish.ts";
@@ -30,8 +31,7 @@ let crossLoad: Promise<CrossIconIndex> | null = null;
 
 /** loads the Cross index once (1.3 MB); resolves to an empty index when it is not exported */
 export function loadCrossIcons(): Promise<CrossIconIndex> {
-  return (crossLoad ??= fetch(`${UI_BASE}/cross/icons/index.json`)
-    .then((r) => (r.ok ? (r.json() as Promise<CrossIconIndex>) : Promise.reject(new Error(`HTTP ${r.status}`))))
+  return (crossLoad ??= jsonOnce<CrossIconIndex>(`${UI_BASE}/cross/icons/index.json`)
     .catch((e) => { console.warn("[icons] cross", e); return { atlases: {}, icons: {}, goods: {}, maps: {}, cards: {}, cardSets: {}, byName: {} }; })
     .then((j) => {
       console.info(`[icons] cross:${Object.keys(j.icons).length} goods:${Object.keys(j.goods).length}`);
@@ -42,9 +42,11 @@ export function loadCrossIcons(): Promise<CrossIconIndex> {
 /** the Cross index once loaded (null before) */
 export const crossIcons = (): CrossIconIndex | null => cross;
 
+let iconNamesReady: Promise<void> | undefined;
+
 /** Loads the Cross index once and names the items by its pef keys (itemNames level 4). */
 export function loadIconIndex(): Promise<void> {
-  return loadCrossIcons().then((ix) => {
+  return iconNamesReady ??= loadCrossIcons().then((ix) => {
     const names: Record<string, string> = {};
     for (const [id, v] of Object.entries(ix.icons)) if (v.name) names[id] = v.name;
     setIconNames(names);

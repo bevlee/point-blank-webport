@@ -2,7 +2,6 @@
 // parts from layout.ts (the Node composer dev/cross-hud.node.ts draws the same panels to PNG). Layout:
 //   #pbhud (window px)
 //   ├─ .pbhud-box  design box 768 px high, (W/s) px wide, scale s = H/768: kill feed, kill banners, result window
-//   ├─ .pbhud-ks   window px: kill stars + crest (CChainKills, absolute screen px in the exe)
 //   └─ canvas      window px (DPR): crosshair, hit marker, damage arcs (Crosshair_Cross draws in render-target px)
 import { FONTS, UI_BASE, keepImage } from "../../lobby/ui/assets.ts";
 import { emPx, textCss } from "./hudText.ts";
@@ -16,7 +15,7 @@ import {
   minimapTransform, missionPanelBox, type CrosshairType, type KillIcons, type MinimapInfo, type RGBA, type Rect,
 } from "./layout.ts";
 import { ChainBanners, killSheetFile, markSprite, type KillMarkDef } from "./killmarks.ts";
-import { KillStars, MAX_STARS, starCell } from "./killStars.ts";
+import { MatchMedals, medalAtlas, medalCss } from "./medals.ts";
 import { getSettings, onSettings, sfxGain, type GameSettings } from "../../gameplay/settings.ts";
 import { soundInfo } from "../../gameplay/soundMix.ts";
 import { jsonOnce } from "../../jsonOnce.ts";
@@ -46,11 +45,6 @@ const CSS = `
 #pbhud .pbhud-chainbanner{position:absolute;background-repeat:no-repeat;pointer-events:none;display:none}
 #pbhud .pbhud-cd{position:absolute;inset:0;pointer-events:none;display:none}
 #pbhud .pbhud-cd>i{position:absolute;background-repeat:no-repeat;display:none}
-#pbhud .pbhud-ks{position:absolute;inset:0;pointer-events:none}
-#pbhud .pbhud-ks>div{position:absolute;display:none}
-#pbhud .pbhud-kcrest{background-size:100% 100%;background-repeat:no-repeat}
-#pbhud .pbhud-kstar{background-repeat:no-repeat}
-#pbhud .pbhud-ktxt{width:52px;height:60px;align-items:flex-end;justify-content:center;font:${emPx("Gunplay", 25).toFixed(2)}px ${FONTS.hudNumber};color:rgb(200,200,200)}
 #pbhud .pbhud-mission{position:absolute;left:0;top:0;display:none}
 #pbhud .pbhud-mission>*{position:absolute;display:block;background-repeat:no-repeat}
 #pbhud .pbhud-mission>.tx{white-space:pre;color:#fff}
@@ -86,11 +80,9 @@ async function json<T>(url: string, fallback: T): Promise<T> {
   try { return await jsonOnce<T>(url); } catch { return fallback; } // one parse per url: icons/index.json is 3.7 MB, also read by the T menu
 }
 
-/** decoded HUD art of the match preload, held so the CSS backgrounds that show it later paint from the memory cache */
-const hudArt: HTMLImageElement[] = [];
 /**
  * Match preload (game/matchPreload.ts): the HUD sheets PbHud.load reads, the art that is only a CSS background until its
- * first use (kill crest, kill_message banners, observer frame) and the kill list pages of the match's
+ * first use (medals, kill_message banners, observer frame) and the kill list pages of the match's
  * weapons, plus the announcer clips into the HTTP cache. Each of these was fetched on its first use (first kill).
  */
 export async function preloadHudArt(weaponIds: number[], map: string): Promise<void> {
@@ -103,12 +95,14 @@ export async function preloadHudArt(weaponIds: number[], map: string): Promise<v
     if (k) pages.add(k.png);
   }
   const minimap = radarOf(index, map)?.png; // PbHud.loadMinimap
-  if (minimap) void img(`${CROSS_HUD}/${minimap}`).then((i) => { hudArt.push(i); }, () => {});
-  const files = ["Hud.png", "Hud2.png", MISSION_PANEL.sheet, "blood.png", "kill_mark_HistoryBG.png", "kill_message.png", "kill_message1.png", ...pages];
+  const files = ["Hud.png", "Hud2.png", MISSION_PANEL.sheet, "blood.png", "kill_message.png", "kill_message1.png", ...pages];
   await Promise.all([
+    keepImage(medalAtlas, true),
     // PbHud.load: the Cross icon index and the patente cells
     jsonOnce<IconIndex>(`${CROSS}/icons/index.json`).catch(() => null), keepImage(`${CROSS}/atlas/interface_level_icon.png`, true),
-    ...files.map((f) => img(`${CROSS_HUD}/hud/${f}`).then((i) => { hudArt.push(i); }, () => {})),
+    minimap && keepImage(`${CROSS_HUD}/${minimap}`),
+    ...CROSS_HUD_ATLASES.map((url) => keepImage(url, true)),
+    ...files.map((f) => keepImage(`${CROSS_HUD}/hud/${f}`)),
   ]);
 }
 
@@ -179,6 +173,7 @@ export class PbHud {
   private noticeText = "";
   private noticeLeft = 0;
   private bannerY0 = -1;
+  private medals: MatchMedals;
   private killBanner: HTMLDivElement;
   private killBannerT = -1;
   private killBannerLife = 0;
@@ -191,12 +186,6 @@ export class PbHud {
   private missionKey = "";
   /** text measure of the wrap (canvas in the panel font) */
   private missionFont: CanvasRenderingContext2D | null = null;
-  /** kill stars + crest of CChainKills (killStars.ts): the layer, the crest, 9 star cells and their numbers */
-  private kstars = new KillStars();
-  private kLayer: HTMLDivElement;
-  private kcrest: HTMLDivElement;
-  private kspr: HTMLDivElement[] = [];
-  private ktxt: HTMLDivElement[] = [];
   private announceFiles: Record<string, string> | null = null;
   private announceAudio = new Map<string, HTMLAudioElement>();
   private unsubAnnounceVolume: (() => void) | null = null;
@@ -213,7 +202,7 @@ export class PbHud {
     if (!document.getElementById("pbhud-css")) {
       const st = document.createElement("style");
       st.id = "pbhud-css";
-      st.textContent = CSS;
+      st.textContent = CSS + medalCss;
       document.head.appendChild(st);
     }
     this.root = document.createElement("div");
@@ -235,24 +224,6 @@ export class PbHud {
     this.chainBanner.className = "pbhud-chainbanner";
     this.mission = document.createElement("div");
     this.mission.className = "pbhud-mission";
-    this.kLayer = document.createElement("div");
-    this.kLayer.className = "pbhud-ks";
-    this.kcrest = document.createElement("div");
-    this.kcrest.className = "pbhud-kcrest";
-    this.kcrest.style.backgroundImage = `url(${CROSS_HUD}/hud/kill_mark_HistoryBG.png)`;
-    this.kLayer.appendChild(this.kcrest);
-    for (let i = 0; i < MAX_STARS; i++) {
-      const el = document.createElement("div");
-      el.className = "pbhud-kstar";
-      this.kspr.push(el);
-      this.kLayer.appendChild(el);
-    }
-    for (let i = 0; i < MAX_STARS; i++) {
-      const t = document.createElement("div");
-      t.className = "pbhud-ktxt";
-      this.ktxt.push(t);
-      this.kLayer.appendChild(t);
-    }
     this.dbg = document.createElement("div");
     this.dbg.className = "pbhud-dbg";
     this.flash = document.createElement("div");
@@ -281,6 +252,7 @@ export class PbHud {
     this.undecoded = document.createElement("div");
     this.undecoded.style.display = "none";
     this.root.append(this.bloodCv, this.box, this.fx, this.dbg, this.flash);
+    this.medals = new MatchMedals(this.root, getSettings().medalLayout);
     host.appendChild(this.root);
     this.fit();
     void this.load();
@@ -318,8 +290,6 @@ export class PbHud {
     this.undecoded.append(this.killBanner);
     // CChallengeBoard (layout.ts MISSION_PANEL) and the mission notice (+0x2a0) are absolute window px: on the root, not the design box
     this.fx.before(this.mission, this.banner);
-    // CChainKills sizes and slots are absolute screen px too (52 x 56 at W - (52n + 183), H - 65; only the birth uses sx/sy)
-    this.fx.before(this.kLayer);
     this.box.append(this.undecoded, this.feedLayer, this.chainBanner);
     // end screen: Cross Result_BG; its confirm button is the only click target (the HUD ignores the mouse)
     const resultTree = crossHud ? crossResultTree(crossHud.root) : undefined;
@@ -360,27 +330,23 @@ export class PbHud {
     void a.play().catch(() => {});
   }
 
-  /**
-   * Own kill: every mark in `marks` (src/game/pbHud/killmarks.ts, already in announcement order: this kill's shot
-   * descriptor(s), then the multi-kill combo tier, then the no-death chain tier) gets its own kill_message.i3i
-   * sprite (or caption fallback, e.g. revenge's flavoured STR_INGAME_HUD_REVENGE_* text) and voice line, shown one
-   * after another 0.6s apart — CChainKills::_PushKillMessage pushes one banner per event, not a single winner.
-   */
   killMark(marks: KillMarkDef[]): void {
-    let delay = 0;
-    for (const m of marks) {
-      setTimeout(() => {
-        if (markSprite(m)) this.spriteMark(m, false);
-        else if (m.caption && getSettings().textEffect) { // Option > Game: Efeito de texto
+    // Commit medals synchronously so a death cannot move an award into the next life.
+    marks.forEach((m, index) => {
+      const medal = this.medals.award(m.id, getSettings().textEffect);
+      const announce = () => {
+        if (!medal && markSprite(m)) this.spriteMark(m, false);
+        else if (!medal && m.caption && getSettings().textEffect) {
           this.killBanner.textContent = m.caption;
           this.killBanner.classList.add("on");
           this.killBannerT = 0;
           this.killBannerLife = m.duration;
         }
         this.playAnnounce(m.sound);
-      }, delay * 1000);
-      delay += 0.6;
-    }
+      };
+      if (index) setTimeout(announce, index * 600);
+      else announce();
+    });
   }
 
   /**
@@ -407,41 +373,18 @@ export class PbHud {
     if (this.killBannerT >= this.killBannerLife) { this.killBannerT = -1; this.killBanner.classList.remove("on"); }
   }
 
-  /** a kill star (killStars.ts): `kind` = Hud.i3i cell from killmarks.ts starVariant */
-  addKillStar(kind: number): void {
-    this.kstars.add(kind);
+  resetMatchMedals(): void {
+    this.medals.resetMatch();
   }
 
-  /** another victim of the shot behind the newest star: its number goes up; false when there is no star */
-  bumpKillStar(): boolean {
-    return this.kstars.bumpLast();
-  }
-
-  /** own death / new round: the stars and the crest go away (CChainKills::_ResetStars 0x7bb150) */
-  resetKillStars(): void {
-    this.kstars.reset();
+  resetMedalLife(alive: boolean): void {
+    this.medals.resetLife(alive);
   }
 
   /** ItemClass (1 primary .. 4 explosive) and ClassType (6 shotgun) of a weapon by name; 0 when unknown */
   weaponClassOf(name: string): { itemClass: number; classType: number } {
     const id = this.weaponIds.get(name.toLowerCase());
     return id === undefined ? { itemClass: 0, classType: 0 } : { itemClass: Math.trunc(id / 100000), classType: Math.trunc((id % 100000) / 1000) };
-  }
-
-  /** CChainKills::_UpdateStars: the crest + stars of killStars.ts drawn with the real Hud.i3i / kill_mark_HistoryBG.i3i cells */
-  private tickKillStars(dt: number): void {
-    const f = this.kstars.update(dt, this.dw * this.scale, 768 * this.scale);
-    const hud = `url(${CROSS_HUD}/hud/Hud.png)`;
-    const cr = this.kcrest;
-    if (f.crest) cr.style.cssText = `display:block;left:${f.crest.x}px;top:${f.crest.y}px;width:${f.crest.w}px;height:${f.crest.h}px;opacity:${f.crest.alpha / 255}`;
-    else cr.style.display = "none";
-    for (let i = 0; i < MAX_STARS; i++) {
-      const el = this.kspr[i], tx = this.ktxt[i], v = f.stars[i];
-      if (!v) { el.style.display = "none"; tx.style.display = "none"; continue; }
-      const c = starCell(v.kind), kx = v.w / c.w, ky = v.h / c.h;
-      el.style.cssText = `display:block;left:${v.x}px;top:${v.y}px;width:${v.w}px;height:${v.h}px;opacity:${v.alpha / 255};background-image:${hud};background-size:${1024 * kx}px ${512 * ky}px;background-position:${-c.x * kx}px ${-c.y * ky}px`;
-      if (v.count > 1) { tx.textContent = String(v.count); tx.style.cssText = `display:flex;left:${v.x}px;top:${v.y}px`; } else tx.style.display = "none";
-    }
   }
 
   /** item icon (cross/icons/index.json) as CSS: its cell of the Cross atlas, scaled into a w x h box (contain), centred. null = none. */
@@ -539,8 +482,9 @@ export class PbHud {
       this.box.style.visibility = "";
     }
     this.tickFeed(dt);
+    this.medals.update(d.showBoard || !!d.final || d.phase === "ended", getSettings().medalLayout,
+      d.dead || !!d.observing, y0 + (d.bomb ? 124 : 78));
     this.tickKillBanner(dt);
-    this.tickKillStars(dt);
     this.revenge.tick(dt);
     this.drawFx(dt, fx.crosshair ? fx.spreadDeg : null);
     this.drawBlood(dt);

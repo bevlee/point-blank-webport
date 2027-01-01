@@ -6,7 +6,7 @@
 import type { RoomClient } from "../net/roomClient.ts";
 
 export interface BattlePrep {
-  run(room: RoomClient): Promise<void>;
+  run(room: RoomClient, signal?: AbortSignal): Promise<void>;
   /** the battle did not start after run(): drop what it built */
   discard(): void;
 }
@@ -21,9 +21,9 @@ export function setBattlePrep(p: BattlePrep | null): void {
  * Runs the registered prepare, waiting `capMs` at most: past it the handshake goes on (a slow download must not hold the
  * other players at PRESTART / STARTBATTLE) and the startGame after RESPAWN awaits the rest. Never rejects.
  */
-export async function runBattlePrep(room: RoomClient, capMs: number): Promise<void> {
+export async function runBattlePrep(room: RoomClient, capMs: number, signal?: AbortSignal): Promise<void> {
   if (!prep) return;
-  const p = prep.run(room).catch((e) => console.warn("[battle] match preload failed", e));
+  const p = prep.run(room, signal).catch((e) => console.warn("[battle] match preload failed", e));
   let t: ReturnType<typeof setTimeout> | undefined;
   await Promise.race([p, new Promise<void>((r) => { t = setTimeout(r, capMs); })]);
   clearTimeout(t);

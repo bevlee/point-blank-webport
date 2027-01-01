@@ -33,7 +33,9 @@ export class LoadoutStore extends Observable<'change'> {
   }
   kit(index = this.data.active): EquipmentKit {
     const preset = this.data.presets[index] ?? this.data.presets[0];
-    return availableKit(preset.kit, new Set(this.player.items().map(i => i.itemId)), this.player.weaponLoadout());
+    const owned = new Set<number>();
+    for (const item of this.player.state.inventory.values()) owned.add(item.itemId);
+    return availableKit(preset.kit, owned, this.player.weaponLoadout());
   }
   async save(next: SavedLoadouts): Promise<void> {
     if (this.busy || this.status !== 'ready') throw new Error('Wait for your loadouts to finish loading or saving.');

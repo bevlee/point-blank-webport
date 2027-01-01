@@ -23,7 +23,8 @@
     "test:match": "node --test src/host/test/matchCore.test.ts src/host/test/crossRules.test.ts src/host/test/hitGeometry.test.ts src/host/test/mission.test.ts src/net/test/serverMatch.test.ts",
     "test:movement": "node --test server/test/moveShadow.test.ts server/test/playerMovement.test.ts src/net/test/moveTrace.test.ts",
     "test:movement:browser": "node scripts/dev/test-move-shadow-browser.mjs",
-    "test:movement:authority:browser": "node scripts/dev/test-player-movement-browser.mjs"
+    "test:movement:authority:browser": "node scripts/dev/test-player-movement-browser.mjs",
+    "test:menus": "node --experimental-transform-types src/lobby/core/test/menuLatency.smoke.mjs && node --experimental-transform-types src/lobby/core/test/menuScreens.smoke.mjs"
   },
   "dependencies": {
     "@dimforge/rapier3d-compat": "^0.14.0",
@@ -33,6 +34,7 @@
     "@types/node": "^22.20.4",
     "@types/three": "^0.169.0",
     "ffmpeg-static": "^5.3.0",
+    "happy-dom": "^21.0.4",
     "typescript": "^5.6.3",
     "vite": "^8.3.5"
   }

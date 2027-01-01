@@ -51,7 +51,7 @@ const BLOOD_HD: Record<string, number> = { "tex/tex_blood_1.png": 128, "tex/tex_
 const BLOOD_STRETCH = 1.5, BLOOD_MAX_LEN = 0.6;
 export function fxTexture(rel: string): THREE.Texture {
   const key = rel;
-  if (BLOOD_HD[rel]) rel = rel.replace("tex/", "tex/hd/");
+
   let t = texCache.get(key);
   if (!t) texCache.set(key, (t = texLoader(fxUrl(rel))));
   return t;
@@ -926,6 +926,25 @@ const SHELL_FX: Partial<Record<Family, string>> = {
   HG: "Bul_Hg_MK23", AR: "Bul_Ar_M4A1", MG: "Bul_Ar_M4A1", SMG: "Bul_Smg_MP5K", SR: "Bul_Sr_HKPSG1", SG: "Bul_Sg_870MCS",
 };
 
+let spray: THREE.DataTexture | undefined;
+function sprayTexture(): THREE.DataTexture {
+  if (spray) return spray;
+  const pixels = new Uint8Array(64 * 64 * 4);
+  for (let i = 0; i < 110; ++i) {
+    const angle = Math.random() * Math.PI * 2, r = 28 * Math.random() ** 2;
+    const cx = 32 + r * Math.cos(angle), cy = 32 + r * Math.sin(angle);
+    const radius = .7 + Math.random() * 4 * (1 - r / 28);
+    for (let y = 0; y < 64; ++y) for (let x = 0; x < 64; ++x) {
+      const d = (x-cx)**2 + (y-cy)**2;
+      if (d < radius ** 2) pixels.set([255,255,255, Math.round(255 * (1 - d / radius ** 2))], (64*y + x)*4);
+    }
+  }
+  spray = new THREE.DataTexture(pixels, 64, 64);
+  spray.magFilter = spray.minFilter = THREE.LinearFilter;
+  spray.needsUpdate = true;
+  return spray;
+}
+
 /** Tracers, muzzle flash, impact effects / bullet marks, shells, blood, explosions. */
 export class WeaponEffects {
   readonly scene: THREE.Scene;
@@ -1202,11 +1221,22 @@ export class WeaponEffects {
 
   blood(point: THREE.Vector3, dir?: THREE.Vector3): void {
     if (!getSettings().showBlood) return;
-    if (this.data?.effects.ExpHu01_1) {
+    const particles = this.data?.effects.ExpHu01_1?.particles;
+    if (particles?.length && particles.every(p => !p.tex || fxTexture(p.tex).image)) {
       this.play("ExpHu01_1", point, dir ? dir.clone().negate() : undefined);
-      return;
     }
-
+    // Keep a readable contact burst alongside the thin atlas streaks, even during streaming.
+    const material = new THREE.SpriteMaterial({ map: sprayTexture(), depthWrite: false, transparent: true,
+      rotation: Math.random() * Math.PI * 2, color: 0xe20b16 });
+    const sprite = new THREE.Sprite(material);
+    sprite.position.copy(point);
+    if (dir) sprite.position.addScaledVector(dir, -.08);
+    sprite.scale.setScalar(.34);
+    this.add({ obj: sprite, life: .23, max: .23, update(left, dt) {
+      sprite.scale.setScalar(.34 + .27 * (1 - left));
+      material.opacity = Math.min(1, left * 2);
+      sprite.position.y -= dt * (1 - left);
+    } });
   }
 
   /** shell ejection; with weaponfx.json `parent` (EmptyCartridgeFXDummy) carries the effect frame */

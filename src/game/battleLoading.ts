@@ -13,7 +13,7 @@
 //    from (7,833), 17 per row, 59 px pitch, one frame each 1/23 s (0x4dc759).
 //  - tip (0x4dc200): icon Gui/Main/UI_Source03.i3i uv (323,429)-(372,464) at (12,728) 49x35; text rand() % 7: 0..1 ->
 //    STBL_IDX_TIP_LOADING_SINGLE_%d at (70,737), 2..6 -> _DUAL_%d (n - 2) at (70,729); default font 14 pt, weight 400, white.
-// No progress bar exists in the Cross loading screen: the spinner is its only motion.
+// The web client adds stage progress and resource timing to the original spinner.
 import { UI_BASE } from "../lobby/ui/assets.ts";
 import { guiFont } from "../lobby/ui/i3Gui.ts";
 import { tOr } from "../lobby/ui/i18n.ts";
@@ -79,8 +79,45 @@ function markup(into: HTMLElement, s: string): void {
   }
 }
 
-/** The Cross screen has no progress bar; kept for main.ts's load milestones. */
-export function setBattleProgress(_p: number): void {}
+let progress: HTMLProgressElement | undefined;
+let stage: HTMLSpanElement | undefined;
+let resources: PerformanceObserver | undefined;
+
+export function setBattleProgress(p: number): void {
+  if (!progress || !stage || p < progress.value) return;
+  // The room handshake can advance before a slow map finishes.
+  if ((p === 0.93 || p === 0.97) && progress.value < 0.9) return;
+  progress.value = p;
+  stage.textContent = p >= 0.95 ? "Starting match" : p >= 0.9 ? "Waiting for players"
+    : p >= 0.85 ? "Preparing graphics" : p >= 0.6 ? "Loading equipment and audio"
+    : p > 0 ? "Loading map and players" : "Joining match";
+}
+
+function showProgress(el: HTMLElement): void {
+  const panel = document.createElement("div");
+  panel.style.cssText = "position:absolute;left:50%;bottom:8%;transform:translateX(-50%);width:min(400px,80vw);background:#080e16dd;padding:9px 14px;color:white;font:13px Arial;border-radius:3px";
+  const detail = document.createElement("span");
+  detail.style.float = "right";
+  stage = document.createElement("span");
+  progress = document.createElement("progress");
+  progress.setAttribute("aria-label", "Match preparation");
+  progress.style.cssText = "display:block;width:100%;height:5px;margin-top:6px;accent-color:#86d4ff";
+  panel.append(detail, stage, progress);
+  el.append(panel);
+  setBattleProgress(0);
+  if (typeof PerformanceObserver === "undefined" || !PerformanceObserver.supportedEntryTypes?.includes("resource")) return;
+  let files = 0, bytes = 0;
+  resources = new PerformanceObserver((list) => {
+    for (const entry of list.getEntries() as PerformanceResourceTiming[]) {
+      if (!entry.name.includes("/assets/")) continue;
+      files++;
+      bytes += entry.encodedBodySize || 0;
+    }
+    // Counts include cache hits. Cross-origin resources may withhold byte sizes.
+    if (files) detail.textContent = `${files} assets` + (bytes ? ` · ${(bytes / 1e6).toFixed(1)} MB` : "");
+  });
+  resources.observe({ entryTypes: ["resource"] });
+}
 
 /** Shows the loading screen (a second call while it is up does nothing). `_caption` = the room's start messages: the Cross
  * screen has no text box for them. */
@@ -131,9 +168,12 @@ export function showBattleLoading(info: BattleLoadingInfo, _caption?: string): v
   });
   markup(tip, tOr(n > 1 ? `STBL_IDX_TIP_LOADING_DUAL_${n - 2}` : `STBL_IDX_TIP_LOADING_SINGLE_${n}`, ""));
   el.append(tip);
+  showProgress(el);
 }
 
 export function hideBattleLoading(): void {
+  resources?.disconnect();
+  resources = progress = stage = undefined;
   clearInterval(spin);
   spin = 0;
   root?.remove();

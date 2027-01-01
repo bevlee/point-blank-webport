@@ -10,18 +10,22 @@ export interface LoadedSheet extends SheetJson { url: string }
  *  change) the browser drops the decoded bitmap and decodes again on the next visit; a live Image keeps it. Icons
  *  (small PNGs, ~2-30 KB) are an LRU capped at MAX_KEPT_ICONS; atlas sheets (`pinned`, a few MB each) stay outside the cap. */
 const MAX_KEPT_ICONS = 600;
-const kept = new Map<string, HTMLImageElement>();
+const kept = new Map<string, { img: HTMLImageElement; ready: Promise<void> }>();
 const icons = new Set<string>(); // kept urls that are LRU icons, oldest first
-export function keepImage(url: string, pinned = false): void {
+export function keepImage(url: string, pinned = false): Promise<void> | undefined {
   if (!url || typeof Image === "undefined") return;
-  if (kept.has(url)) {
-    if (icons.delete(url)) icons.add(url); // touched: newest
-    return;
+  const cached = kept.get(url);
+  if (cached) {
+    if (icons.delete(url) && !pinned) icons.add(url); // touched: newest
+    return cached.ready;
   }
   const img = new Image();
   img.decoding = "async";
   img.src = url;
-  kept.set(url, img);
+  const ready = img.decode().catch(() => {
+    if (kept.get(url)?.img === img) { kept.delete(url); icons.delete(url); }
+  });
+  kept.set(url, { img, ready });
   if (!pinned) {
     icons.add(url);
     if (icons.size > MAX_KEPT_ICONS) {
@@ -30,7 +34,7 @@ export function keepImage(url: string, pinned = false): void {
       kept.delete(oldest);
     }
   }
-  img.decode().catch(() => { kept.delete(url); icons.delete(url); });
+  return ready;
 }
 
 /** Arial: the Cross default font (PBCross PointBlank.exe 0x4ada40 -> SetDefaultFont 0x4ada60 at 0x69e8b7; i3Gui:

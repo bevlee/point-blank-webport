@@ -34,5 +34,11 @@ export function kitCards(kit: EquipmentKit): HTMLElement {
   tactical.append(pair); root.append(tactical); return root;
 }
 export function paintKit(root: HTMLElement): void {
-  root.querySelectorAll<HTMLElement>('.kit-art').forEach(box => { const sprite = box.firstElementChild; if (sprite instanceof HTMLElement) paintIcon(sprite, Number(box.dataset.item), box.clientWidth, box.clientHeight); });
+  const sizes = Array.from(root.querySelectorAll<HTMLElement>('.kit-art'), box => ({
+    box, width: box.clientWidth, height: box.clientHeight,
+  }));
+  for (const { box, width, height } of sizes) {
+    const sprite = box.firstElementChild;
+    if (sprite instanceof HTMLElement) paintIcon(sprite, Number(box.dataset.item), width, height);
+  }
 }

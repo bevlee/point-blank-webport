@@ -1,0 +1,77 @@
+.pb-gun-missions {
+  --gutter:20px;
+  box-sizing:border-box; width:min(840px,96vw); max-height:94dvh; padding:0; overflow:hidden;
+  background:var(--ops-stripes) right var(--gutter) top / 48px 4px no-repeat,
+    linear-gradient(90deg,var(--ops-action) 22%,#526f84 22%,transparent 80%) top / 100% 3px no-repeat,
+    radial-gradient(ellipse at 90% 0,#20394b,transparent 58%),var(--ops-base);
+  border:1px solid #506779; color:var(--ops-ink);
+  box-shadow:0 14px 50px #02080fc9; font:14px/1.4 system-ui,sans-serif; font-variant-numeric:tabular-nums;
+}
+.pb-gun-missions[open] { display:flex; flex-direction:column }
+.pb-gun-missions::backdrop { background:#020912de }
+.pb-gun-missions :where(header,footer,.gm-top,.gm-reward,.gm-meter) {
+  display:flex; align-items:center; justify-content:space-between; gap:12px;
+}
+.pb-gun-missions header { padding:16px var(--gutter); border-bottom:1px solid var(--ops-edge) }
+.pb-gun-missions :is(h2,h3,p) { margin:0 }
+.pb-gun-missions :is(h2,h3) { text-transform:uppercase; font-style:italic; font-weight:950; letter-spacing:-.035em; text-shadow:0 3px #030b14 }
+.pb-gun-missions h2 { font-size:28px; margin-right:auto; padding-left:4px }
+.pb-gun-missions h3 { font-size:20px; line-height:24px }
+.pb-gun-missions header span { color:var(--ops-ready); font-weight:600 }
+.pb-gun-missions button {
+  cursor:pointer; background:var(--ops-plate); border:1px solid #536d85; color:inherit; padding:0 16px;
+  height:42px; font:700 14px system-ui,sans-serif; clip-path:var(--ops-bevel); box-shadow:inset 0 1px #ffffff26,inset 0 -3px #050d1566;
+}
+.pb-gun-missions button:hover { border-color:var(--ops-action) }
+.pb-gun-missions :focus-visible { outline:2px solid var(--ops-action); outline-offset:-4px }
+.pb-gun-missions .gm-grid {
+  display:grid; grid-template-columns:repeat(auto-fit,minmax(min(288px,100%),1fr)); gap:12px;
+  padding:var(--gutter); overflow-y:auto; scrollbar-width:thin; scrollbar-color:#547088 transparent;
+}
+.pb-gun-missions article {
+  --accent:var(--ops-action);
+  display:grid; grid-row:span 5; grid-template-rows:subgrid; row-gap:4px;
+  isolation:isolate; position:relative; padding:14px 16px; clip-path:var(--ops-cut);
+  background:linear-gradient(#648195,#344a5d);
+}
+.pb-gun-missions article::before {
+  content:""; position:absolute; inset:1px; z-index:-1; clip-path:var(--ops-cut);
+  background:var(--ops-metal); box-shadow:inset 0 1px #90c6e733,inset 0 -3px #0003;
+}
+.pb-gun-missions .gm-complete { --accent:var(--ops-ready); background:#499e96 }
+.pb-gun-missions .gm-complete::before { background:linear-gradient(160deg,#224346,#142731 75%) }
+.pb-gun-missions :is(p,footer) { color:var(--ops-muted); font-size:13px }
+.pb-gun-missions .gm-top span { color:var(--accent); font:700 13px monospace; letter-spacing:.08em }
+.pb-gun-missions .gm-complete .gm-top span { font:700 12px/1.2 system-ui,sans-serif; letter-spacing:0; text-align:right }
+.pb-gun-missions .gm-meter strong { min-width:7ch; text-align:right }
+.pb-gun-missions .gm-meter { margin:4px 0 6px; color:var(--accent); font-size:12px }
+.pb-gun-missions progress {
+  appearance:none; flex:1; min-width:32px; width:0; height:6px; border:0;
+  background:#09121c; color:var(--accent); box-shadow:0 1px #ffffff21;
+}
+.pb-gun-missions progress::-webkit-progress-bar { background:#09121c }
+.pb-gun-missions progress::-webkit-progress-value { background:var(--accent) }
+.pb-gun-missions progress::-moz-progress-bar { background:var(--accent) }
+.pb-gun-missions .gm-art {
+  position:relative; width:196px; height:64px; justify-self:center;
+}
+.pb-gun-missions .gm-art::before {
+  content:""; position:absolute; inset:0 -16px;
+  background:radial-gradient(ellipse,#91cfff1c,transparent 72%);
+}
+.pb-gun-missions .gm-art>div { position:absolute; filter:drop-shadow(0 5px 3px #000a) }
+.pb-gun-missions .gm-reward { padding-top:9px; border-top:1px solid #ffffff21 }
+.pb-gun-missions .gm-reward span { color:var(--accent); font-weight:700 }
+.pb-gun-missions footer { padding:12px var(--gutter); border-top:1px solid var(--ops-edge); font-size:12px }
+@media(max-width:520px),(max-height:500px) {
+  .pb-gun-missions { --gutter:12px }
+  .pb-gun-missions header { padding-block:10px }
+  .pb-gun-missions h2 { font-size:22px }
+  .pb-gun-missions footer { padding-block:8px }
+}
+@media(max-width:460px) {
+  .pb-gun-missions header { display:grid; grid-template-columns:1fr auto; gap:0 8px }
+  .pb-gun-missions header span { font-size:12px }
+  .pb-gun-missions header button { grid-area:1/2/3 }
+  .pb-gun-missions article { padding:12px }
+}

@@ -1,3 +1,4 @@
+import { recordGunKills } from "./gunMissions.ts";
 // TS port of Server.Game (F2 + the F3 inventory/equip/shop handlers): GameManager listeners (one per game server
 // row of system_servers), GameClient.ProcessPacket dispatch, USER_ENTER, SELECT_CHANNEL, lobby, inventory, equip and
 // shop. Rooms/battle live in ./roomHandlers.ts. Wire format identical to the .NET GameClient (tcpSession.ts).
@@ -68,6 +69,7 @@ export class GameClient {
 }
 
 const roomServices = {
+  recordGunKills,
   getAccount: (pid: bigint) => onlineAccounts.get(pid) ?? null,
   send: (a: Account, b: Uint8Array) => (a.connection as GameClient | null)?.session.send(b),
   updateStatus: async (a: Account) => { await dao.update1("accounts", "status", a.status.buffer, "player_id", a.playerId); },
@@ -265,7 +267,7 @@ function roomListEntry(r: RoomModel): Uint8Array {
 
 function handleGetRoomList(c: GameClient): void {
   const p = c.player;
-  if (!p || p.durationSince("roomList") < 1.0) return;
+  if (!p || (p.last.roomList !== undefined && p.durationSince("roomList") < 1.0)) return;
   const ch = c.channelOf(p);
   if (!ch) return;
   p.last.roomList = Date.now();

@@ -9,7 +9,8 @@ import { adminReports } from "./adminReports.ts";
 import type net from "node:net";
 import { WebSocketServer } from "ws";
 import { config } from "../config.ts";
-import { pool } from "../db.ts";
+import { pool, accountByToken, isBanned } from "../db.ts";
+import { ensureGunMissions, readGunMissions } from "../game/gunMissions.ts";
 import { handleMatch, matchStats } from "../match/serverMatch.ts";
 import { credentialsSchema, sessionSchema } from "./accounts/validation.ts";
 import { registerAccount, loginAccount, resumeLocalAccount, AccountApiError } from "./accounts/accounts.ts";
@@ -31,6 +32,7 @@ export async function ensureAccountSchema(): Promise<void> {
   await ensureGuestSchema();
   await pool.query(`CREATE INDEX IF NOT EXISTS idx_player_items_owner_object
     ON player_items (owner_id, object_id)`);
+  await ensureGunMissions();
   await pool.query(`CREATE TABLE IF NOT EXISTS player_loadouts (
     owner_id bigint PRIMARY KEY REFERENCES accounts(player_id) ON DELETE CASCADE,
     data jsonb NOT NULL
@@ -128,6 +130,15 @@ async function handleApi(req: http.IncomingMessage, res: http.ServerResponse, pa
       if (isRateLimited(`login:${ip}`)) throw new AccountApiError(429, "too many requests, slow down");
       const body = credentialsSchema.parse(await readJsonBody(req));
       sendJson(res, 200, await loginAccount(body.username, body.password));
+      return;
+    }
+    if (req.method === "POST" && pathname === "/api/missions/read") {
+      if (isRateLimited(`missions:${ip}`, 120)) throw new AccountApiError(429, "Too many requests");
+      const body = await readJsonBody(req);
+      if (!body || typeof body !== "object" || !("token" in body) || typeof body.token !== "string" || body.token.length > 128) throw new AccountApiError(400, "Invalid session");
+      const account = await accountByToken(body.token);
+      if (!account || await isBanned(account)) throw new AccountApiError(401, "Session expired");
+      sendJson(res, 200, { progress: await readGunMissions(account.playerId) });
       return;
     }
     if (req.method === "POST" && (pathname === "/api/loadouts" || pathname === "/api/loadouts/read")) {

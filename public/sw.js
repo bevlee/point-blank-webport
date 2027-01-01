@@ -129,8 +129,17 @@ if (typeof module === 'object' && module.exports) {
       await self.clients.claim();
     })());
   });
+  const inFlight = new Map();
   self.addEventListener('fetch', (ev) => {
     const kind = strategyFor(ev.request.url, { assetOrigin, method: ev.request.method, range: ev.request.headers.has('range') });
-    if (kind !== 'bypass') ev.respondWith(handle(ev, kind));
+    if (kind === 'bypass') return;
+    if (kind !== 'cache-first') { ev.respondWith(handle(ev, kind)); return; }
+    const key = ev.request.url;
+    const active = inFlight.get(key);
+    if (active) { ev.respondWith(active.then(res => res.clone())); return; }
+    const task = handle(ev, kind).finally(() => inFlight.delete(key));
+    inFlight.set(key, task);
+    // Clone for waiting consumers before handing the original stream to the first caller.
+    ev.respondWith(task.then(res => res));
   });
 }

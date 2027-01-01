@@ -53,6 +53,17 @@ export async function startWebTransportServer(options: ListenerOptions): Promise
 }
 
 async function serveSession(session: WebTransportSession, url: URL, log: (message: string) => void): Promise<void> {
+  let rtt: number | undefined, sampling = false;
+  async function sampleRtt() {
+    if (sampling || done) return;
+    sampling = true;
+    try {
+      const { smoothedRtt } = await session.getStats();
+      if (Number.isFinite(smoothedRtt) && smoothedRtt > 0) rtt = smoothedRtt;
+    } catch { /* Optional QUIC statistics may be unavailable during shutdown. */ }
+    finally { sampling = false; }
+  }
+  let statsTimer: ReturnType<typeof setInterval> | undefined;
   const incoming = session.incomingBidirectionalStreams.getReader();
   let link: MatchPeerLink | null = null, done = false, queued = 0;
   let writer: WritableStreamDefaultWriter<Uint8Array> | null = null;
@@ -81,7 +92,7 @@ async function serveSession(session: WebTransportSession, url: URL, log: (messag
     if (done) return;
     const datagrams = session.datagrams.writable.getWriter();
     link = admitMatchPeer(url.searchParams.get('room') ?? '', Number(url.searchParams.get('slot')), claims.ticket, {
-      kind: 'webtransport',
+      kind: 'webtransport', rttMs: () => rtt,
       close,
       send(data, reliable) {
         if (done) return;
@@ -99,6 +110,8 @@ async function serveSession(session: WebTransportSession, url: URL, log: (messag
     }, log);
     if (!link || done) return;
     clearTimeout(timer);
+    void sampleRtt();
+    statsTimer = setInterval(sampleRtt, 1000);
     await streamWriter.write(encodeMatchFrame({ kind: 'control', data: new TextEncoder().encode('{"t":"ready"}') }));
     const peer = link;
     const receive = (wire: Uint8Array, reliable: boolean): void => {
@@ -120,5 +133,5 @@ async function serveSession(session: WebTransportSession, url: URL, log: (messag
     };
     await Promise.race([reliable(), unreliable(), extraStreams(), extraUnidirectional(), completion]);
   } catch { close(1008, 'INVALID_MATCH_DATA'); }
-  finally { clearTimeout(timer); close(1000, 'closed'); await completion; incoming.releaseLock(); }
+  finally { clearInterval(statsTimer); clearTimeout(timer); close(1000, 'closed'); await completion; incoming.releaseLock(); }
 }

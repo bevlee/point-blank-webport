@@ -16,6 +16,8 @@ build:
     - image: docker.io/bevdev1/pb
       docker:
         dockerfile: Dockerfile
+        buildArgs:
+          VITE_MATCH_WEBTRANSPORT_URL: "https://pb-wt.bevsoft.com/match-wt"
 deploy:
   kubectl:
     defaultNamespace: pb
@@ -32,6 +34,8 @@ profiles:
           - image: docker.io/bevdev1/pb
             docker:
               dockerfile: Dockerfile
+              buildArgs:
+                VITE_MATCH_WEBTRANSPORT_URL: "https://pb-wt.bevsoft.com/match-wt"
       - op: replace
         path: /manifests
         value:

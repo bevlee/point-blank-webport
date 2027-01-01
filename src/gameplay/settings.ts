@@ -42,6 +42,7 @@ export interface GameSettings {
   radioMessage: boolean;
   /** Option > Game "Efeito de texto" (STR_POPUP_DISPLAY_EFFECT): the kill banner text on / off */
   textEffect: boolean;
+  medalLayout: "row" | "column";
   /** Vídeo > "Texturas leves" [RECRIADO]: characters / weapons from the 256 px `models_lod` mirror (~10x less download); read when a model is first loaded */
   lowTextures: boolean;
   /** Vídeo > "Escala de renderização" [RECRIADO], live: see pixelRatioFor */
@@ -83,7 +84,7 @@ export const pixelRatioFor = (s: Pick<GameSettings, "renderScale">, dpr: number,
 /** sfxVolume 100 / bgmVolume 60 = the account defaults of the server */
 export const DEFAULT_SETTINGS: GameSettings = {
   sensitivity: MOUSE_SENS_DEFAULT, invertMouse: false, sfxVolume: 100, brightness: 50, fov: PB_FPS_CAMERA.fov, aimSensitivity: 50, showBlood: true,
-  bgmVolume: 60, bgmOn: true, sfxOn: true, uiVolume: 100, uiOn: true, radioMessage: true, textEffect: true, lowTextures: false, renderScale: "100", dynamicRes: true, antialias: true,
+  bgmVolume: 60, bgmOn: true, sfxOn: true, uiVolume: 100, uiOn: true, radioMessage: true, textEffect: true, medalLayout: "column", lowTextures: false, renderScale: "100", dynamicRes: true, antialias: true,
   normalMap: true, specularMap: true, reflection: true, rimLight: false, ibl: true, anisotropic: true, ragdoll: false, lobbyUi: "cross", // new players: every Gráficos effect on except Rim Light and the ragdoll (user choice: the ragdoll lagged, 2026-10-12)
 };
 const KEY = "pb.settings";
@@ -126,6 +127,7 @@ function load(): GameSettings {
     delete saved.bloom; delete saved.fxaa; // "HDR e Bloom" and "Anti-aliasing (FXAA)" removed (FPS cost)
     delete (saved as { physicsEffects?: boolean }).physicsEffects; // renamed to ragdoll (default off): an old "on" from the first build does not carry over
     if (!RENDER_SCALES.includes(saved.renderScale)) saved.renderScale = "100";
+    if (saved.medalLayout !== "row" && saved.medalLayout !== "column") delete saved.medalLayout;
     if (saved.lobbyUi !== undefined && !LOBBY_UIS.includes(saved.lobbyUi)) delete saved.lobbyUi;
     const s = { ...DEFAULT_SETTINGS, ...saved };
     s.sensitivity = sensOk(s.sensitivity);

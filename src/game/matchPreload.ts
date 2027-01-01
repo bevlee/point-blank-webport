@@ -50,11 +50,13 @@ export interface MatchSet {
 async function preloadBattleUi(localDefs: WeaponDef[]): Promise<void> {
   // Cross weapon icon index (ui/cross/icons, 1.3 MB): the T menu's weapon icons; sheet paths are under UI_BASE
   const icons = await jsonOnce<{ icons: Record<string, { sheet: string; status: string }> }>(`${UI_BASE}/cross/icons/index.json`).catch(() => null);
+  const sheets = new Set<string>();
   for (const d of localDefs) { // the T menu opens on the local loadout: its weapon icons
     const ic = icons?.icons[String(d.id)];
-    if (ic && ic.status !== "missing") keepImage(`${UI_BASE}/${ic.sheet}`);
+    if (ic && ic.status !== "missing") sheets.add(ic.sheet);
   }
   await Promise.all([
+    ...[...sheets].map(sheet => keepImage(`${UI_BASE}/${sheet}`)),
     loadStrings(), loadItemNames(), ClassicOptionWindow.preload(), EscMenu.preload(),
   ]);
 }
@@ -66,7 +68,7 @@ export interface WarmSet {
 }
 
 /** Loads `set` into the shared caches (sounds decoded, models parsed, textures decoded). Never rejects: a missing file is skipped. */
-export async function preloadMatch(set: MatchSet): Promise<WarmSet> {
+export async function preloadMatch(set: MatchSet, levelReady: Promise<unknown>): Promise<WarmSet> {
   const t0 = performance.now();
   const db = new WeaponDb();
   const sfx = new SfxCatalog(W);
@@ -102,19 +104,26 @@ export async function preloadMatch(set: MatchSet): Promise<WarmSet> {
   }));
   const charas = new Map<string, { itemId: number | null; team: Team; equip?: HeadEquip }>();
   for (const c of [...set.charas, { team: 0 as Team }, { team: 1 as Team }]) charas.set(`${c.itemId ?? 0}/${c.team}/${c.equip?.head ?? 0}/${c.equip?.face ?? 0}/${c.equip?.beret ?? 0}`, { ...c, itemId: c.itemId ?? null });
-  // the room map's breakable props (buildRealLevel ran before): their break effect + sound, played by Game.propBroken
-  const breakFx = new Set<string>(), breakSnd = new Set<string>();
-  for (const p of currentMapProps()?.props ?? []) {
-    for (const s of propSoundFiles(p.def)) breakSnd.add(`objects/${s}`); // break + the intact state's ambient loops (Game.onAmbient)
-    if (!p.def.breakable) continue;
-    for (const n of p.def.breakEffects ?? []) breakFx.add(n);
-  }
+  // Start independent downloads immediately. Only prop effects and sounds need the finished map.
+  const propAssets = levelReady.then(async () => {
+    // the room map's breakable props (buildRealLevel ran before): their break effect + sound, played by Game.propBroken
+    const breakFx = new Set<string>(), breakSnd = new Set<string>();
+    for (const p of currentMapProps()?.props ?? []) {
+      for (const s of propSoundFiles(p.def)) breakSnd.add(`objects/${s}`); // break + the intact state's ambient loops (Game.onAmbient)
+      if (!p.def.breakable) continue;
+      for (const n of p.def.breakEffects ?? []) breakFx.add(n);
+    }
+    await Promise.all([
+      preloadFx(defs, breakFx).then((o) => { objects.push(...o); }),
+      sfx.preloadFiles(breakSnd),
+    ]);
+  });
   // radio voices of the match's characters (RadioHud.receive: the sender's gender)
   const voices = new Set<"Man" | "Women">();
   for (const c of charas.values()) voices.add(radioVoiceOf(c.itemId, c.team));
   const skels = new Set<string>();
   for (const c of charas.values()) skels.add(animSkelFor(c.itemId, c.team));
-  await Promise.all([
+  const results = await Promise.allSettled([
     models.then(() => sfx.preloadMatch(defs, ais)),
     ...[...charas.values()].map(async (c) => {
       const name = await preloadChara(c.itemId, c.team);
@@ -128,10 +137,10 @@ export async function preloadMatch(set: MatchSet): Promise<WarmSet> {
     preloadViewmodel(localDefs),
     // 3PV clips of each skeleton family present (female bundle only when a female character is in the match)
     ...[...skels].flatMap((skel) => defs.map((d) => preloadWeaponAnim3pv(d.id, upperClassOf(d.family), skel))),
-    preloadFx(defs, breakFx).then((o) => { objects.push(...o); }),
-    sfx.preloadFiles(breakSnd),
+    propAssets,
     preloadRadioVoices(voices),
   ]);
+  for (const r of results) if (r.status === "rejected") console.warn("[preload]", r.reason);
   // one visual per character model of the match (skinned PB shader + its textures)
   const seen = new Set<string | null>();
   for (const c of charas.values()) {

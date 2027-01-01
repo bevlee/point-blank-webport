@@ -5,16 +5,16 @@ import { lockPointer, setTouchPlay } from "./lockPointer.ts";
 import { Game, type GameDeps } from "./game/game";
 import { Input } from "./game/input";
 import { buildTestLevel } from "./testLevel";
-import { buildRealLevel } from "./realLevel";
+import { buildRealLevel, prefetchRoomLevel } from "./realLevel";
 import { setCompressedTextureSupport } from "./render/compressedTex";
 import { assetExists } from "./assetProbe";
 import { PB_KEYS } from "./game/keymap";
-import { AssetPaths, CurrentMap, MAP_LABELS, setCurrentMap, type MapId } from "./config";
+import { AssetPaths, CurrentMap, MAP_LABELS, mapIndexEntry, setCurrentMap, type MapId } from "./config";
 import type { LevelBuildResult } from "./testLevel";
 import { setBattleProgress } from "./game/battleLoading";
 import { configurePbRenderer, pbLighting } from "./render/pbLighting";
 import { acquireRenderer, memSnap, releaseMatch, rendererStats } from "./render/sharedRenderer";
-import { levelCacheStats } from "./levelCache";
+import { levelCacheStats, texturesOfMaterial } from "./levelCache";
 import { brightnessFactor, getSettings, onSettings, pixelRatioFor, type GameSettings } from "./gameplay/settings";
 import { preloadMatch, type MatchSet } from "./game/matchPreload";
 import { warmScene } from "./render/warmup";
@@ -113,9 +113,65 @@ function localMatchSet(opts: StartGameOptions): MatchSet {
   return { weapons: [...weapons, BOT_WEAPON.id], charas: [{ itemId: opts.localChara, team }], local: { chara: opts.localChara, team, weapons }, bomb: opts.match?.mode === "BOMB" };
 }
 
+async function prepareLevel(world: RAPIER.World) {
+  const check = mapIndexEntry(CurrentMap)?.check;
+  const [hasVisual, hasCollision] = await Promise.all([
+    check?.visual || assetExists(AssetPaths.visualGlb),
+    check?.collisionGlb || assetExists(AssetPaths.collisionGlb),
+  ]);
+
+  let level: LevelBuildResult;
+  let levelName: string;
+
+  if (hasCollision) {
+    try {
+      level = await buildRealLevel(world, RAPIER, hasVisual);
+      levelName = `${MAP_LABELS[CurrentMap]} (${hasVisual ? "real assets" : "collision only"})`;
+    } catch (err) {
+      console.error("Failed to load real level, falling back to test level", err);
+      level = buildTestLevel(world, RAPIER);
+      levelName = "Test level (fallback, load error)";
+    }
+  } else {
+    level = buildTestLevel(world, RAPIER);
+    levelName = "Test level (placeholder)";
+  }
+
+  return { level, levelName };
+}
+
+let physicsReady: Promise<void> | undefined;
+function initPhysics(): Promise<void> {
+  return physicsReady ??= RAPIER.init().catch(e => { physicsReady = undefined; throw e; });
+}
+
+// Warm only immutable resources. The world, lighting and spawn still belong to the actual match.
+export async function warmRoomMap(map: MapId, active: () => boolean): Promise<void> {
+  const renderer = acquireRenderer(false);
+  setCompressedTextureSupport(renderer);
+  void initPhysics().catch(() => {}); // retry in prepare()
+  await prefetchRoomLevel(map, undefined, async root => {
+    if (!active()) return;
+    const textures = new Set<THREE.Texture>();
+    root.traverse(o => {
+      if (!(o instanceof THREE.Mesh)) return;
+      for (const mat of [o.material].flat()) for (const tex of texturesOfMaterial(mat)) textures.add(tex);
+    });
+    let start = performance.now();
+    for (const tex of textures) {
+      if (!active() || renderer.getContext().isContextLost()) return;
+      renderer.initTexture(tex);
+      if (performance.now() - start > 3) {
+        await new Promise(requestAnimationFrame);
+        start = performance.now();
+      }
+    }
+  });
+}
+
 async function prepare(map: MapId | undefined, set: MatchSet): Promise<Prepared> {
   if (map) setCurrentMap(map);
-  await RAPIER.init();
+  await initPhysics();
 
   const scene = new THREE.Scene();
   scene.background = new THREE.Color(0x111318); // [NÃO CONFIRMADO] DX clear colour; the i3World sky scene is not exported yet
@@ -142,28 +198,9 @@ async function prepare(map: MapId | undefined, set: MatchSet): Promise<Prepared>
   const world = new RAPIER.World(gravity);
 
   setBattleProgress(0.05); // real milestones of the load drive the loading screen's bar (game/battleLoading.ts)
-  const [hasVisual, hasCollision] = await Promise.all([
-    assetExists(AssetPaths.visualGlb),
-    assetExists(AssetPaths.collisionGlb),
-  ]);
-
-  let level: LevelBuildResult;
-  let levelName: string;
-
-  if (hasCollision) {
-    try {
-      level = await buildRealLevel(world, RAPIER, hasVisual);
-      levelName = `${MAP_LABELS[CurrentMap]} (${hasVisual ? "real assets" : "collision only"})`;
-    } catch (err) {
-      console.error("Failed to load real level, falling back to test level", err);
-      level = buildTestLevel(world, RAPIER);
-      levelName = "Test level (fallback, load error)";
-    }
-  } else {
-    level = buildTestLevel(world, RAPIER);
-    levelName = "Test level (placeholder)";
-  }
-
+  const levelReady = prepareLevel(world);
+  const assets = preloadMatch(set, levelReady).catch((e) => { console.warn("[preload]", e); return null; });
+  const { level, levelName } = await levelReady;
   setBattleProgress(0.6); // the map is the bulk of the download
   level.visualGroup.matrixAutoUpdate = false; // static: nothing moves/rotates/scales the group (children keep their own updates)
   level.visualGroup.updateMatrix();
@@ -185,7 +222,7 @@ async function prepare(map: MapId | undefined, set: MatchSet): Promise<Prepared>
   scene.add(debugGroup);
 
   // the match set's sounds / models / textures, then every program the map and the set need, before the first frame
-  const warm = await preloadMatch(set).catch((e) => { console.warn("[preload]", e); return null; });
+  const warm = await assets;
   setBattleProgress(0.85); // match assets (models, sounds) in
   await warmScene(renderer, scene, camera, warm?.objects).catch((e) => console.warn("[warmup]", e));
   warm?.dispose();
@@ -272,6 +309,7 @@ export async function startGame(opts: StartGameOptions = {}): Promise<GameHandle
   setTouchPlay(false); // each match starts at the blocker: a tap picks touch play, a click pointer lock
 
   const input = new Input(document.body);
+  setBattleProgress(0.99);
   const game = await Game.create({
     scene,
     camera,

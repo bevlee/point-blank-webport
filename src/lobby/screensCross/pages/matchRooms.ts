@@ -1,3 +1,4 @@
+import { openGunMissions } from "./gunMissions.ts";
 import { mapFromRoomMapId } from "../../../config.ts";
 import { KNUCKLE_STAGE, WEAPONS_FLAG, slotAllowed } from "../../../game/respawnSelect.ts";
 import type { RoomInfo } from "../../../net/gameClient.ts";
@@ -101,7 +102,7 @@ export class MatchRooms {
   private chat: HTMLButtonElement;
   showChat = false;
   private selectedId: number | null = null;
-  private signature = "";
+  private rows = new Map<number, { signature: string; button: HTMLButtonElement }>();
 
   constructor(private ctl: Lobby2017, private rooms: () => RoomInfo[], private mode: (r: RoomInfo) => string) {
     this.root.hidden = true;
@@ -109,7 +110,7 @@ export class MatchRooms {
     const loadouts = control("Loadouts", () => ctl.click("main", MAIN_BUTTONS.inventory));
     const create = control("Create room", () => ctl.click("roomlist", "btn04"));
     this.join = control("Join room", () => this.activate());
-    header.append(node("h2", "", "Match rooms"), loadouts, create);
+    header.append(node("h2", "", "Match rooms"), control("Missions", () => openGunMissions(ctl)), loadouts, control("Bot match", () => ctl.specialWar("modeBots")), create);
     const filter = node("label", "match-full-filter");
     this.showFull.type = "checkbox";
     this.showFull.addEventListener("change", () => this.paint());
@@ -124,43 +125,54 @@ export class MatchRooms {
     this.chat.className = "match-chat";
     footer.append(this.joinHint, this.join);
     this.root.append(header, filter, this.list, footer, this.chat);
-    void loadIconIndex().then(() => { this.signature = ""; ctl.draw(); });
+    void loadIconIndex().then(() => { this.rows.clear(); ctl.draw(); });
   }
 
   paint(): void {
     const c = this.ctl;
     this.root.hidden = c.page !== "lobby";
-    if (this.root.hidden) { this.showChat = false; this.selectedId = null; this.signature = ""; return; }
+    if (this.root.hidden) { this.showChat = false; return; }
     this.root.classList.toggle("match-chat-open", this.showChat);
     this.chat.textContent = this.showChat ? "Back to match rooms" : "Chat & players";
     this.chat.setAttribute("aria-expanded", String(this.showChat));
     const allRooms = this.rooms();
     const rooms = this.showFull.checked ? allRooms : allRooms.filter(room => !isFull(room));
-    const blocked = !!(c.loading || c.loadingRooms || c.busy || c.create || c.pwdPrompt || c.msg);
+    const blocked = !!(c.loading || c.busy || c.create || c.pwdPrompt || c.msg);
     this.root.inert = blocked;
     const selected = rooms.find(room => room.roomId === this.selectedId)
       ?? rooms.find(room => !isFull(room)) ?? rooms[0];
     const empty = c.loadingRooms ? "Loading rooms…" : allRooms.length ? "All rooms are full." : "No rooms yet. Create a room to start a match.";
-    const signature = JSON.stringify([rooms, empty]);
-    if (signature !== this.signature) {
-      const current = document.activeElement instanceof HTMLButtonElement && this.list.contains(document.activeElement)
-        ? document.activeElement.dataset.roomId : undefined;
-      this.signature = signature;
-      this.list.replaceChildren(...(rooms.length ? rooms.map(room => this.row(room))
-        : [node("p", "match-empty", empty)]));
-      if (current !== undefined) this.list.querySelector<HTMLButtonElement>(`[data-room-id="${current}"]`)?.focus({ preventScroll: true });
+    const next = new Map<number, { signature: string; button: HTMLButtonElement }>();
+    const focused = document.activeElement;
+    for (const [index, room] of rooms.entries()) {
+      const signature = JSON.stringify(room);
+      const old = this.rows.get(room.roomId);
+      const entry = old?.signature === signature ? old : { signature, button: this.row(room) };
+      next.set(room.roomId, entry);
+      const current = this.list.children.item(index);
+      if (current !== entry.button) this.list.insertBefore(entry.button, current);
+      if (old && old.button !== entry.button) {
+        old.button.remove();
+        if (focused === old.button) entry.button.focus({ preventScroll: true });
+      }
+    }
+    this.rows = next;
+    if (rooms.length) {
+      while (this.list.childElementCount > rooms.length) this.list.lastElementChild!.remove();
+    } else if (this.list.firstElementChild?.className !== "match-empty" || this.list.textContent !== empty) {
+      this.list.replaceChildren(node("p", "match-empty", empty));
     }
     this.select(selected);
   }
 
   private select(room: RoomInfo | undefined): void {
-    const id = this.selectedId = room?.roomId ?? null;
+    const id = room?.roomId ?? null;
+    if (this.selectedId !== null && this.selectedId !== id) this.rows.get(this.selectedId)?.button.setAttribute("aria-pressed", "false");
+    this.selectedId = id;
+    if (id !== null) this.rows.get(id)?.button.setAttribute("aria-pressed", "true");
     this.join.disabled = this.root.inert || !room || isFull(room);
     const hint = !room ? "" : isFull(room) ? "Room is full." : room.state === 7 ? "You may spectate before playing." : "";
     if (this.joinHint.textContent !== hint) this.joinHint.textContent = hint;
-    for (const button of this.list.querySelectorAll("button[data-room-id]")) {
-      button.setAttribute("aria-pressed", String(Number(button.getAttribute("data-room-id")) === id));
-    }
   }
 
   private activate(): void {
@@ -172,6 +184,7 @@ export class MatchRooms {
   private row(room: RoomInfo): HTMLButtonElement {
     const row = control("", () => this.select(room));
     row.className = "match-row";
+    row.setAttribute("aria-pressed", "false");
     row.dataset.roomId = String(room.roomId);
     row.ondblclick = () => this.activate();
     const map = room.flag & STAGE_RANDOM_MAP ? "Random map" : stageName(room.mapId);

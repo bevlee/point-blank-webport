@@ -71,6 +71,7 @@ export class Hud {
   private unsubCrossType: () => void;
 
   dispose(): void {
+    if (this.pendingMark) clearTimeout(this.pendingMark.timer);
     this.unsubCross();
     this.unsubCrossType();
     this.pb.dispose();
@@ -164,11 +165,7 @@ export class Hud {
     }
   }
 
-  /**
-   * Our own enemy kill: the kill-mark banner + announce voice (src/game/pbHud/killmarks.ts) and the kill star
-   * (killStars.ts). `multi` = another victim of the same shot (the exe gets all victims in ONE event: one star with the
-   * count, Piercing Shot; Mass Kill when `boom` = a blast or a shotgun), `victimStreak` = the victim's kills this life before it died (Chain Stopper when > 3).
-   */
+  /** Same-shot victims share a single piercing or mass-kill award. */
   registerOwnKill(k: { headshot: boolean; victimId: string; weapon: string; multi: boolean; boom?: boolean; victimStreak: number }): void {
     const isRevenge = k.victimId !== "" && k.victimId === this.lastKillerId;
     const cls = this.pb.weaponClassOf(k.weapon);
@@ -182,7 +179,6 @@ export class Hud {
     else this.flushMark();
     const marks = r.marks;
     this.pendingMark = { marks, timer: setTimeout(() => this.flushMark(), 350) };
-    if (!(k.multi && this.pb.bumpKillStar())) this.pb.addKillStar(r.star);
     if (isRevenge) this.lastKillerId = null;
   }
 
@@ -284,14 +280,23 @@ export class Hud {
    * HUD ever sees the death, and the next kill still counted the old streak (Chain Killer on the first kill).
    */
   ownDeath(killerId?: string | null): void {
+    this.flushMark();
     onDeath(this.streak);
-    this.pb.resetKillStars();
+    this.pb.resetMedalLife(false);
     this.lastKillerId = killerId ?? null;
   }
 
-  /** Round modes: a new round is a new life, the per-life kill stars start empty (the streak state is per life too). */
-  newRound(): void {
-    this.pb.resetKillStars();
+  /** Flush any posthumous award into the match tally before starting a fresh life. */
+  newLife(): void {
+    this.flushMark();
+    this.pb.resetMedalLife(true);
+    onDeath(this.streak);
+  }
+
+  newMatch(): void {
+    this.flushMark();
+    this.lastKillerId = null;
+    this.pb.resetMatchMedals();
     onDeath(this.streak);
   }
 

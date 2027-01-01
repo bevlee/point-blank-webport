@@ -1,8 +1,9 @@
 import './equipment.css';
-import { KIT_SLOTS, parseSavedLoadouts, type KitSlot } from '../../equipment/loadouts.ts';
+import { openGunMissions } from './gunMissions.ts';
+import { KIT_SLOTS, parseSavedLoadouts, type EquipmentKit, type KitSlot } from '../../equipment/loadouts.ts';
 import { MAIN_BUTTONS } from '../../core/model.ts';
 import { isEquipment, playerLevel, requiredLevel, weaponType, WEAPON_TYPES, type WeaponType } from '../../equipment/rules.ts';
-import { fmtInt, inventoryData, isUnequippableSlot } from '../../screens/model.ts';
+import { fmtInt, equipState, isUnequippableSlot } from '../../screens/model.ts';
 import { ItemPreview } from '../../screens/preview3d.ts';
 import { loadIconIndex, paintIcon } from '../../screens/icons.ts';
 import { equipSlotOf, tabOf, type ItemTab } from '../../state/itemInfo.ts';
@@ -27,7 +28,14 @@ function button(text: string, action: () => void, cls = 'eq-btn'): HTMLButtonEle
 function artwork(id: number, height: number, width: number): HTMLElement {
   const box = element('div', 'eq-art'), sprite = element('div', 'eq-sprite');
   box.dataset.itemId = String(id); box.setAttribute('role', 'img'); box.setAttribute('aria-label', itemName(id).name);
-  box.append(sprite); paintIcon(sprite, id, width, height); return box;
+  box.append(sprite);
+  paintIcon(sprite, id, width, height);
+  return box;
+}
+
+function equipmentView() {
+  const body = element('div', 'eq-body');
+  return { body, observer: undefined as IntersectionObserver | undefined, signature: '', detailSignature: '', selected: null as number | null };
 }
 
 export class EquipmentPage {
@@ -35,7 +43,10 @@ export class EquipmentPage {
   private lobbyCharacter = element('div', 'eq-lobby-character');
   private model?: ItemPreview;
   private lobbyCharacterId = -1;
-  private body = element('div', 'eq-body');
+  private views = { inventory: equipmentView(), shop: equipmentView() };
+  private body = this.views.inventory.body;
+  private session: PageCtx['ctl']['session'] = null;
+  private headerSignature = '';
   private wallet = element('div', 'eq-wallet');
   private identity = element('div', 'eq-player');
   private nav: HTMLButtonElement[];
@@ -46,7 +57,6 @@ export class EquipmentPage {
   private filter: WeaponType | 'all' = 'all';
   private search = '';
   private previousPage = '';
-  private signature = '';
   private iconsReady = false;
   private entries: Entry[] = [];
   private redraw = (): void => this.ctx.ctl.draw();
@@ -57,8 +67,9 @@ export class EquipmentPage {
     header.append(element('div', 'eq-brand', 'BLACKOUT'));
     const nav = element('nav', 'eq-nav'); nav.setAttribute('aria-label', 'Equipment navigation');
     this.nav = [button('Loadouts', () => { this.tab = 'weapon'; c.click('main', MAIN_BUTTONS.inventory); }), button('Shop', () => c.click('main', MAIN_BUTTONS.shop)), button('Characters', () => { this.tab = 'chara'; c.click('main', MAIN_BUTTONS.inventory); })];
-    nav.append(...this.nav); header.append(nav, this.wallet, this.identity, button('Back', () => c.click('main', MAIN_BUTTONS.back)));
-    this.root.append(header, this.presetBar, this.body);
+    nav.append(...this.nav, button('Missions', () => openGunMissions(c)));
+    header.append(nav, this.wallet, this.identity, button('Back', () => c.click('main', MAIN_BUTTONS.back)));
+    this.root.append(header, this.presetBar, this.views.inventory.body, this.views.shop.body);
     this.lobbyCharacter.hidden = true;
     ctx.layer.append(this.lobbyCharacter, this.root);
     void loadIconIndex().then(() => { this.iconsReady = true; this.lobbyCharacterId = -1; this.redraw(); });
@@ -66,11 +77,22 @@ export class EquipmentPage {
 
   paint(): void {
     const c = this.ctx.ctl, p = c.player, mode = c.page;
+    if (this.session !== c.session) {
+      this.session = c.session;
+      this.previousPage = '';
+      for (const view of Object.values(this.views)) {
+        view.observer?.disconnect();
+        view.body.replaceChildren();
+        view.signature = '';
+        view.selected = null;
+      }
+    }
     this.lobbyCharacter.hidden = mode !== 'lobby' || !p;
-    this.lobbyCharacter.inert = !!(c.loading || c.loadingRooms || c.msg || c.create || c.pwdPrompt || c.missionDone);
+    this.lobbyCharacter.inert = !!(c.loading || c.msg || c.create || c.pwdPrompt || c.missionDone);
     // Move one canvas between cards so changing menus preserves the pose and drag angle.
     if (this.lobbyCharacter.hidden) this.lobbyCharacterId = -1;
-    if (mode !== 'inventory' && this.lobbyCharacter.hidden) void this.model?.show(0, true);
+    this.model?.setPaused(!p || (mode !== 'inventory' && mode !== 'lobby'));
+    if (!p) void this.model?.show(0, true);
     if (!this.lobbyCharacter.hidden && p) {
       const id = p.teamCharas().red;
       this.showCharacter(id);
@@ -83,14 +105,24 @@ export class EquipmentPage {
     this.root.hidden = !visible;
     this.root.inert = !!(c.msg || c.menu.busy || c.loading || c.buy || c.missionDone || c.loadouts?.busy);
     if (!visible || !p) { this.previousPage = ''; return; }
-    if (this.previousPage !== mode) { this.signature = ''; this.previousPage = mode; c.menu.selected = null; }
+    const view = this.views[mode];
+    if (this.previousPage !== mode) {
+      this.previousPage = mode;
+      this.body = view.body;
+      for (const v of Object.values(this.views)) v.body.style.display = v === view ? '' : 'none';
+      c.menu.selected = view.selected;
+    }
     const loadoutView = mode === 'inventory' && this.tab === 'weapon';
     this.root.className = `pb-equipment ${mode}${loadoutView ? ' loadout-editor' : ''}`;
     this.presetBar.hidden = !loadoutView;
     this.nav.forEach((b, i) => b.setAttribute('aria-pressed', String(i === 1 ? mode === 'shop' : mode === 'inventory' && (i === 0 ? this.tab === 'weapon' : this.tab !== 'weapon'))));
     const profile = p.state.profile, level = playerLevel(profile?.rankHigh ?? 0), credits = p.state.wallet?.gold ?? profile?.gold ?? 0;
-    this.wallet.replaceChildren(element('small', '', 'CREDITS'), document.createTextNode(fmtInt(credits)));
-    this.identity.replaceChildren(document.createTextNode(profile?.nickname ?? ''), element('small', '', `Level ${level}`));
+    const headerSignature = JSON.stringify([credits, profile?.nickname, level]);
+    if (this.headerSignature !== headerSignature) {
+      this.headerSignature = headerSignature;
+      this.wallet.replaceChildren(element('small', '', 'CREDITS'), document.createTextNode(fmtInt(credits)));
+      this.identity.replaceChildren(document.createTextNode(profile?.nickname ?? ''), element('small', '', `Level ${level}`));
+    }
     const q = this.search.trim().toLowerCase();
     const all: Entry[] = mode === 'inventory'
       ? p.items().map(item => ({ kind: 'owned', item }))
@@ -101,6 +133,8 @@ export class EquipmentPage {
     this.entries = all.filter(e => (!loadoutView || Math.trunc(idOf(e) / 100000) === KIT_SLOTS.indexOf(this.slot) + 1) && tabOf(idOf(e)) === this.tab && (this.filter === 'all' || weaponType(idOf(e)) === this.filter) && (!q || itemName(idOf(e)).name.toLowerCase().includes(q)));
     const first = this.entries[0];
     if (!this.entries.some(e => keyOf(e) === c.menu.selected)) c.menu.selected = first ? keyOf(first) : null;
+    const previous = view.selected;
+    view.selected = c.menu.selected;
     c.menu.tab = this.tab;
     const selected = this.entries.find(e => keyOf(e) === c.menu.selected);
     const teams = p.teamCharas(), equippedCharacter = c.menu.team === 0 ? teams.red : teams.blue;
@@ -113,9 +147,41 @@ export class EquipmentPage {
         if (item.equip === ItemEquipType.Permanent) permanentlyOwned.add(item.itemId);
       }
     }
-    const signature = JSON.stringify([c.loadouts?.data, c.loadouts?.status, c.loadouts?.busy, c.loadouts?.error, this.editing, this.slot, this.iconsReady, characterId, teams.red, teams.blue, mode, this.tab, this.filter, this.search, level, credits, c.menu.selected, c.menu.busy, c.buy?.busy, c.session?.shop.status, c.session?.shop.error, this.entries.map(e => [keyOf(e), idOf(e), e.kind === 'offer' ? [e.option.priceGold, permanentlyOwned.has(idOf(e))] : p.isEquipped(e.item)]), p.equipPairs(), stats]);
-    if (signature === this.signature) return;
-    this.signature = signature;
+    const kit = loadoutView ? c.loadouts?.kit(this.editing) ?? p.weaponLoadout() : undefined;
+    const equipped = mode === 'inventory' && !loadoutView ? p.equippedObjectIds() : undefined;
+    const pageState = mode === 'shop'
+      ? [c.session?.shop.status, c.session?.shop.error]
+      : [c.menu.team, characterId, teams.red, teams.blue, p.equipPairs(), loadoutView &&
+          [kit, c.loadouts?.data, c.loadouts?.status, c.loadouts?.busy, c.loadouts?.error, this.editing, this.slot]];
+    const signature = JSON.stringify([pageState, this.iconsReady, mode, this.tab, this.filter, this.search, this.entries.map(e => [keyOf(e), idOf(e), e.kind === 'offer' ? [e.option.goodId, e.offer.options.indexOf(e.option), e.option.priceGold, permanentlyOwned.has(idOf(e))] : equipped?.has(e.item.objectId)])]);
+    const detailSignature = JSON.stringify([view.selected, stats, level, credits, c.menu.busy, c.buy?.busy]);
+    const reused = signature === view.signature;
+    if (reused) {
+      // The lobby may have borrowed this canvas since the last inventory paint.
+      const viewport = mode === 'inventory' && this.body.querySelector('.eq-character-model');
+      if (viewport && this.model && this.model.el.parentElement !== viewport) viewport.prepend(this.model.el);
+      if (view.detailSignature === detailSignature) return;
+    }
+    view.detailSignature = detailSignature;
+    const detail = this.detail(selected, level, credits, stats, permanentlyOwned, kit);
+    if (loadoutView) {
+      detail.classList.remove('eq-panel');
+      detail.querySelector('.eq-art')?.remove(); detail.querySelector('.eq-kind')?.remove(); detail.querySelector('.eq-permanent')?.remove();
+      const action = detail.querySelector('.eq-action'); if (action) detail.append(action);
+    }
+    if (reused) {
+      const old = this.body.querySelector<HTMLElement>('.eq-detail')!;
+      const scroll = old.scrollTop, focused = old.contains(document.activeElement);
+      this.body.querySelector(`[data-equipment-key="${previous}"]`)?.setAttribute('aria-pressed', 'false');
+      this.body.querySelector(`[data-equipment-key="${view.selected}"]`)?.setAttribute('aria-pressed', 'true');
+      old.replaceWith(detail);
+      this.paintArt(detail);
+      detail.scrollTop = scroll;
+      if (focused) detail.querySelector<HTMLButtonElement>('.eq-action:not(:disabled)')?.focus({ preventScroll: true });
+      return;
+    }
+    view.signature = signature;
+    view.observer?.disconnect();
     const oldScroll = this.body.querySelector('.eq-list')?.scrollTop ?? 0;
     const detailScroll = this.body.querySelector('.eq-detail')?.scrollTop ?? 0;
     const input = this.body.querySelector('input');
@@ -125,17 +191,14 @@ export class EquipmentPage {
     const activeKey = activeButton?.dataset.equipmentKey;
     const actionFocused = activeButton?.classList.contains('eq-action');
     const activeFilter = activeButton?.classList.contains('eq-btn') ? activeButton.textContent : null;
-    const catalogue = this.catalogue(mode, permanentlyOwned), detail = this.detail(selected, level, credits, stats, permanentlyOwned);
+    const catalogue = this.catalogue(mode, permanentlyOwned, equipped, kit);
     if (loadoutView) {
       this.paintPresets();
       catalogue.classList.add('eq-picker');
-      detail.classList.remove('eq-panel');
-      detail.querySelector('.eq-art')?.remove(); detail.querySelector('.eq-kind')?.remove(); detail.querySelector('.eq-permanent')?.remove();
-      const action = detail.querySelector('.eq-action'); if (action) detail.append(action);
       catalogue.append(detail);
-      this.body.replaceChildren(this.characterCard(equippedCharacter), this.loadoutSlots(), catalogue);
+      this.body.replaceChildren(this.characterCard(equippedCharacter), this.loadoutSlots(kit), catalogue);
     } else this.body.replaceChildren(...(mode === 'inventory' ? [this.loadout(characterId), catalogue, detail] : [catalogue, detail]));
-    this.body.querySelectorAll<HTMLElement>('.eq-art:not(.eq-character-card .eq-art)').forEach(box => { const sprite = box.firstElementChild; if (sprite instanceof HTMLElement) paintIcon(sprite, Number(box.dataset.itemId), box.clientWidth, box.clientHeight); });
+    this.paintArt(this.body);
     const list = this.body.querySelector('.eq-list'); if (list) list.scrollTop = oldScroll;
     const detailEl = this.body.querySelector('.eq-detail'); if (detailEl) detailEl.scrollTop = detailScroll;
     if (activeKey) this.body.querySelector<HTMLButtonElement>(`[data-equipment-key="${activeKey}"]`)?.focus();
@@ -144,7 +207,16 @@ export class EquipmentPage {
     if (focused) { const next = this.body.querySelector('input'); next?.focus(); next?.setSelectionRange(caret, caret); }
   }
 
-  private catalogue(mode: 'inventory' | 'shop', permanentlyOwned: ReadonlySet<number>): HTMLElement {
+  private paintArt(root: HTMLElement): void {
+    const boxes = root.querySelectorAll<HTMLElement>('.eq-art:not(.eq-character-card .eq-art, .eq-list .eq-art)');
+    const sizes = Array.from(boxes, box => ({ box, width: box.clientWidth, height: box.clientHeight }));
+    for (const { box, width, height } of sizes) {
+      const sprite = box.firstElementChild;
+      if (sprite instanceof HTMLElement) paintIcon(sprite, Number(box.dataset.itemId), width, height);
+    }
+  }
+
+  private catalogue(mode: 'inventory' | 'shop', permanentlyOwned: ReadonlySet<number>, equipped?: ReadonlySet<number>, kit?: EquipmentKit): HTMLElement {
     const panel = element('section', 'eq-panel eq-catalogue'), tools = element('div', 'eq-tools'), tabs = element('div', 'eq-tabs');
     panel.setAttribute('aria-label', mode === 'shop' ? 'Available equipment' : 'Owned equipment');
     const setFilter = (filter: WeaponType | 'all'): void => { this.filter = filter; this.ctx.ctl.menu.selected = null; this.redraw(); };
@@ -161,16 +233,44 @@ export class EquipmentPage {
     const search = element('input', 'eq-search'); search.type = 'search'; search.placeholder = 'Search equipment'; search.setAttribute('aria-label', 'Search equipment'); search.value = this.search;
     search.oninput = () => { this.search = search.value; this.ctx.ctl.menu.selected = null; this.redraw(); }; tools.append(search);
     const list = element('div', `eq-list${mode === 'inventory' && this.tab !== 'weapon' ? ' eq-grid' : ''}`);
-    for (const entry of this.entries) {
+    // Reserve the full scroll range and keyboard order. Prepare rows just outside the scrollport.
+    const pending = new WeakMap<Element, () => void>();
+    const observer = this.views[mode].observer = typeof IntersectionObserver === 'undefined' ? undefined : new IntersectionObserver(entries => {
+      for (const { target, isIntersecting } of entries) {
+        if (isIntersecting && list.isConnected && list.contains(target)) pending.get(target)?.();
+      }
+    }, { root: list, rootMargin: '180px 0px' });
+    const weapon = this.tab === 'weapon', slot = this.slot;
+    const grid = mode === 'inventory' && !weapon;
+    const initialRows = mode === 'inventory' && weapon ? 4 : 10;
+    const artWidth = grid ? 160 : mode === 'shop' ? 110 : 106;
+    for (const [index, entry] of this.entries.entries()) {
       const id = idOf(entry), row = button('', () => { this.ctx.ctl.menu.selected = keyOf(entry); this.redraw(); }, 'eq-row');
       row.dataset.equipmentKey = String(keyOf(entry));
       row.setAttribute('aria-pressed', String(this.ctx.ctl.menu.selected === keyOf(entry)));
-      row.append(artwork(id, mode === 'inventory' ? 50 : 44, mode === 'inventory' ? 160 : 112));
-      const info = element('span'); info.append(element('b', '', itemName(id).name), element('small', '', `${labelOf(id)}${mode === 'shop' ? ` · Level ${requiredLevel(id)}` : ''}`)); row.append(info);
-      if (entry.kind === 'offer') {
-        const owned = permanentlyOwned.has(id);
-        row.append(element('span', owned ? 'eq-badge' : 'eq-price', owned ? 'Owned' : `${fmtInt(entry.option.priceGold)} Credits`));
-      } else if (this.tab === 'weapon' ? this.ctx.ctl.loadouts?.kit(this.editing)[this.slot] === id : this.ctx.ctl.player?.isEquipped(entry.item)) row.append(element('span', 'eq-badge', this.tab === 'weapon' ? 'Assigned' : 'Equipped'));
+      const name = itemName(id).name;
+      const fill = () => {
+        pending.delete(row);
+        observer?.unobserve(row);
+        row.onfocus = null;
+        row.removeAttribute('aria-label');
+        const info = element('span');
+        info.append(element('b', '', name), element('small', '', `${labelOf(id)}${mode === 'shop' ? ` · Level ${requiredLevel(id)}` : ''}`));
+        row.append(artwork(id, grid ? 48 : 42, artWidth), info);
+        if (entry.kind === 'offer') {
+          const owned = permanentlyOwned.has(id);
+          row.append(element('span', owned ? 'eq-badge' : 'eq-price', owned ? 'Owned' : `${fmtInt(entry.option.priceGold)} Credits`));
+        } else if (weapon ? kit?.[slot] === id : equipped?.has(entry.item.objectId)) {
+          row.append(element('span', 'eq-badge', weapon ? 'Assigned' : 'Equipped'));
+        }
+      };
+      if (!observer || index < initialRows || this.ctx.ctl.menu.selected === keyOf(entry)) fill();
+      else {
+        row.setAttribute('aria-label', name);
+        pending.set(row, fill);
+        row.onfocus = fill;
+        observer.observe(row);
+      }
       list.append(row);
     }
     if (!this.entries.length) {
@@ -214,10 +314,9 @@ export class EquipmentPage {
     this.presetBar.append(tabs, row);
   }
 
-  private loadoutSlots(): HTMLElement {
+  private loadoutSlots(kit?: EquipmentKit): HTMLElement {
     const c = this.ctx.ctl, store = c.loadouts, panel = element('section', 'eq-slots');
     panel.setAttribute('aria-label', 'Loadout slots');
-    const kit = store?.kit(this.editing) ?? c.player?.weaponLoadout();
     if (!kit) return panel;
     const labels: Record<KitSlot, string> = { primary: 'Primary', secondary: 'Secondary', melee: 'Melee', grenade: 'Grenade', special: 'Flash / Smoke' };
     const mount = (slot: KitSlot): HTMLButtonElement => {
@@ -286,7 +385,7 @@ export class EquipmentPage {
     panel.append(body); return panel;
   }
 
-  private detail(entry: Entry | undefined, level: number, credits: number, stats: ReturnType<typeof weaponStats>, permanentlyOwned: ReadonlySet<number>): HTMLElement {
+  private detail(entry: Entry | undefined, level: number, credits: number, stats: ReturnType<typeof weaponStats>, permanentlyOwned: ReadonlySet<number>, kit?: EquipmentKit): HTMLElement {
     const c = this.ctx.ctl, panel = element('section', 'eq-panel eq-detail'); panel.setAttribute('aria-label', 'Equipment details');
     if (!entry) { panel.append(element('div', 'eq-empty', 'Select equipment to see its details.')); return panel; }
     const id = idOf(entry);
@@ -304,9 +403,9 @@ export class EquipmentPage {
       const buy = button(busy ? 'Buying…' : owned ? 'Owned' : !met ? `Requires Level ${required}` : credits < price ? 'Not enough Credits' : `Buy · ${fmtInt(price)} Credits`, () => this.buy(entry), 'eq-action');
       buy.disabled = !!busy || !!owned || !met || credits < price; panel.append(buy, element('div', 'eq-permanent', 'Permanent equipment'));
     } else {
-      const data = c.player ? inventoryData(c.player, c.menu) : null, slot = equipSlotOf(id);
+      const slot = equipSlotOf(id);
       if (this.tab === 'weapon') {
-        const store = c.loadouts, assigned = store?.kit(this.editing)[this.slot] === id;
+        const store = c.loadouts, assigned = kit?.[this.slot] === id;
         const assign = button(assigned ? 'Already assigned' : `Assign to ${store?.data.presets[this.editing]?.name ?? 'loadout'}`, () => {
           if (!store) return;
           const next = parseSavedLoadouts({ ...store.data, presets: store.data.presets.map((p, i) => i === this.editing ? { ...p, kit: { ...store.kit(i), [this.slot]: id } } : p) });
@@ -322,7 +421,7 @@ export class EquipmentPage {
         if (isUse) { c.msg = { text: `Use ${itemName(id).name}?`, onOk: () => { c.menu.confirming = true; void c.equip(); }, onCancel: () => {} }; c.draw(); }
         else void c.equip();
       }, 'eq-action');
-      action.disabled = c.menu.busy || (!isUse && !data?.actionEnabled); panel.append(action, element('div', 'eq-permanent', 'Owned equipment'));
+      action.disabled = c.menu.busy || (!isUse && (!c.player || !equipState(c.player, entry.item, c.menu.team).enabled)); panel.append(action, element('div', 'eq-permanent', 'Owned equipment'));
       }
     }
     const section = element('section', 'eq-stats'); section.append(element('div', 'eq-section-title', this.tab === 'weapon' ? 'Weapon stats' : 'Equipment'));

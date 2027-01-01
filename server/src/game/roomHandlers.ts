@@ -1,3 +1,5 @@
+import { missionForGun } from "../../../src/lobby/equipment/gunMissions.ts";
+import { pointCashAck } from "../auth/packets.ts";
 import {helmetDefenseOf} from "../../../src/game/actorEquip.ts";
 import { matchBombBlast } from "../match/serverMatch.ts";
 import { itemEffectsOf } from "../../../src/game/loadout.ts";
@@ -171,7 +173,7 @@ export function handleCreateRoom(c: GameClient, rd: PacketReader): void {
   const aiCount = rd.readC(), aiLevel = rd.readC(), aiType = rd.readC();
   const aiAllies = rd.remaining ? Math.min(7, rd.readC()) : 0;
   const p = c.player;
-  if (!p || p.durationSince("createRoom") < 4.0) return;
+  if (!p || (p.last.createRoom !== undefined && p.durationSince("createRoom") < 4.0)) return;
   const ch = c.channelOf(p);
   if (!(ch && p.nickname.length > 0 && !p.room)) return; // err 0x80000000 is set but never sent
   p.last.createRoom = Date.now();
@@ -623,6 +625,8 @@ export function handleStartBattle(c: GameClient): void {
  * RENDEZVOUS while its players spawned, and DEATH / TIMERSYNC (they need BATTLE) were ignored for the rest of the match. */
 const isOpeningSpawn = (r: RoomModel) => r.state >= RoomState.LOADING && r.state < RoomState.BATTLE;
 
+const soloTraining = (r: RoomModel) => r.isBotMode() && r.getAllPlayers().length === 1;
+
 function spawnReadyPlayers(r: RoomModel): void {
   const cdMode = r.thisModeHaveRounds() && [3, 5, 7, 9].includes(r.countdownIG);
   if (isOpeningSpawn(r) && !r.preMatchCD && cdMode && !r.isBotMode()) {
@@ -630,7 +634,7 @@ function spawnReadyPlayers(r: RoomModel): void {
     r.sendToPlayers(new Uint8Array([5275 & 0xff, 5275 >> 8, r.countdownIG]));
   }
   if (r.preMatchTimer) clearTimeout(r.preMatchTimer);
-  r.preMatchTimer = setTimeout(() => { r.preMatchTimer = null; executeSpawnReadyPlayers(r); }, r.countdownIG === 0 ? 0 : r.countdownIG * 1000 + 250);
+  r.preMatchTimer = setTimeout(() => { r.preMatchTimer = null; executeSpawnReadyPlayers(r); }, soloTraining(r) || r.countdownIG === 0 ? 0 : r.countdownIG * 1000 + 250);
 }
 
 const SPECTATE_TYPES: number[] = [RoomCondition.Bomb, RoomCondition.Annihilation, RoomCondition.Convoy, RoomCondition.Ace, RoomCondition.Glass];
@@ -656,7 +660,7 @@ function executeSpawnReadyPlayers(r: RoomModel): void {
   }
   r.updateSlotsInfo();
   const dinos = getDinossaurs(r, false, -1);
-  if (opening) { r.battleStart = r.isDinoMode() ? now + 5 * 60000 : now; r.matchStart = now;r.movementReadyAt=now+3000; setGameModeSpecificBars(r); matchStartTick(r.uniqueRoomId, r.seed); }
+  if (opening) { r.battleStart = r.isDinoMode() ? now + 5 * 60000 : now; r.matchStart = now; r.movementReadyAt = soloTraining(r) ? now : now + 3000; setGameModeSpecificBars(r); matchStartTick(r.uniqueRoomId, r.seed); }
   const b1 = rp.roundPreStartAck(r, dinos), b2 = rp.roundStartAck(r), b3 = rp.recordAck(r);
   let dinoFlag = false;
   for (const s of r.slots) {
@@ -1625,6 +1629,20 @@ export function fromServerMatch(r: RoomModel, m: GameSyncOut): void {
     return !!v && ((v.state === SlotState.BATTLE && v.playerId > 0n) || matchIsBot(r.uniqueRoomId, r.seed, v.id)) && !(v.deathState & DeadEnum.Dead);
   });
   if (!frags.length) return;
+  // Only deaths confirmed by the hosted match count, including hosted bot opponents.
+  const mission = missionForGun(m.weaponId);
+  if (mission && r.state === RoomState.BATTLE && r.svc.recordGunKills && ks.playerId > 0n && ks.state === SlotState.BATTLE && !ks.specGM && !ks.spectator && matchWeapons(r).has(m.weaponId)) {
+    const player = r.svc.getAccount(ks.playerId);
+    const enemies = new Set(frags.filter(d =>
+      d.slot !== ks.id && (r.roomType === RoomCondition.FreeForAll || r.slots[d.slot].team !== ks.team)
+      && (!("headshots" in mission) || d.deathType === 3)
+    ).map(d => d.slot));
+    if (player && enemies.size) void r.svc.recordGunKills(player, mission, enemies.size).then(item => {
+      if (!item) return;
+      send(player, inventoryGetInfoAck(0, player, [item]));
+      send(player, pointCashAck(0, player));
+    }).catch(error => log(`Gun mission ${mission.id} failed: ${String(error)}`));
+  }
   const [kx, ky, kz] = m.killerPos;
   const k: rp.FragInfo = {
     killingType: 0, killsCount: frags.length, killerIdx: ks.id, weapon: m.weaponId, x: kx, y: ky, z: kz, flag: 0, unk: 0, score: 0,

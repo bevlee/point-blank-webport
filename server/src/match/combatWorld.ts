@@ -70,25 +70,29 @@ export class CombatWorld {
     private nextId = 0;
     private tickNumber = 0;
     constructor(core: MatchCore, movement: PlayerMovement, emit: (e: CombatEvent, reliable: boolean) => void, rtt: (slot: number) => number) { this.core = core; this.movement = movement; this.emit = emit; this.rtt = rtt; }
-    private feet(slot: number, rewind = 0): Vector3 | null {
+    private feet(slot: number): Vector3 | null {
+        return this.pose(slot, Date.now())?.feet ?? null;
+    }
+    private pose(slot: number, at: number) {
         const p = this.core.rooms[0]?.players[slot];
         if (!p)
             return null;
         const samples = p.track.history;
         if (!samples.length)
             return null;
-        const at = Date.now() - rewind;
+        const sample = (s: typeof samples[number], feet = new Vector3(...s.p)) =>
+            ({ feet, crouch: s.crouching ?? this.crouch(slot) });
         // Position history resets on respawn. Do not interpolate across long gaps or teleports.
         for (let i = samples.length - 1; i > 0; --i) {
             const a = samples[i - 1], b = samples[i];
-            if (at >= b.at) return new Vector3(...b.p);
+            if (at >= b.at) return sample(b);
             if (at < a.at) continue;
             const start = new Vector3(...a.p), end = new Vector3(...b.p);
             const t = (at - a.at) / (b.at - a.at);
-            if (b.at - a.at > 150 || start.distanceToSquared(end) > 9) return t < .5 ? start : end;
-            return start.lerp(end, t);
+            if (b.at - a.at > 150 || start.distanceToSquared(end) > 9) return t < .5 ? sample(a) : sample(b);
+            return sample(a, start.lerp(end, t));
         }
-        return new Vector3(...samples[0].p);
+        return sample(samples[0]);
     }
     private crouch(slot: number): boolean { return !!((this.movement.state(slot)?.state[6] ?? 0) & 2); }
     eye(slot: number): Vector3 | null {
@@ -117,6 +121,7 @@ export class CombatWorld {
         if (shooter)
             shooter.protectedUntil = 0;
         const forward = this.direction(yaw, pitch), range = (w.family === 'KNIFE' && !(heavy && w.thrownMelee) ? Math.min(3, w.range) : w.range) + title.range, rewind = Math.min(250, Math.max(0, rewindMs ?? this.rtt(slot)));
+        const viewAt = Date.now() - rewind;
         for (let pellet = 0; pellet < w.pellets; pellet++) {
             const angle = spread * Math.PI / 180 * Math.sqrt(this.core.random()), az = this.core.random() * Math.PI * 2;
             const right = new Vector3(Math.cos(yaw), 0, -Math.sin(yaw)), up = new Vector3().crossVectors(right, forward);
@@ -142,10 +147,10 @@ export class CombatWorld {
                 for (const p of this.core.rooms[0]?.players ?? []) {
                     if (p.slot === slot || p.dead || !p.client)
                         continue;
-                    const f = this.feet(p.slot, rewind);
-                    if (!f)
+                    const pose = this.pose(p.slot, viewAt);
+                    if (!pose)
                         continue;
-                    const crouch = this.crouch(p.slot);
+                    const { feet: f, crouch } = pose;
                     const h = new RAPIER.Ball(.22).castRay(ray, { x: f.x, y: f.y + (crouch ? 1 : 1.6), z: f.z }, rotation, limit, true);
                     const body = new RAPIER.Capsule(crouch ? .18 : .38, .32).castRay(ray, { x: f.x, y: f.y + (crouch ? .5 : .85), z: f.z }, rotation, limit, true);
                     const head = h >= travelled && h < limit && !(body >= travelled && body < h);

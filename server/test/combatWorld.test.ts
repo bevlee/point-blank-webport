@@ -271,3 +271,21 @@ test('blast line of sight ignores the target prop itself while intervening world
         }
     }
 });
+
+test('rewind uses historical crouch and drops history on respawn', async () => {
+    const f = await fixture();
+    try {
+        const track = f.core.rooms[0].players[1].track;
+        const gun = f.catalog.get(103004)!;
+        track.reset(Date.now());
+        f.core.setMovementPosition(1, [0, 0, -6], true);
+        track.last!.at -= 120;
+        f.core.setMovementPosition(1, [0, 0, -6], false);
+        f.world.fire(0, gun, 0, 0, false, 0, fx, title, 1, 90);
+        assert.equal(f.core.rooms[0].players[1].life, 100);
+        track.reset(Date.now());
+        f.core.setMovementPosition(1, [0, 0, -6], false);
+        f.world.fire(0, gun, 0, 0, false, 0, fx, title, 2, 90);
+        assert.ok(f.core.rooms[0].players[1].life < 100);
+    } finally { f.movement.dispose(); }
+});

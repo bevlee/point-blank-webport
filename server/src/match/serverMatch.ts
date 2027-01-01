@@ -143,7 +143,7 @@ class HostedMatch {
           hold: !!p?.c4Time && Date.now() - p.c4Last < 250, weapon: this.combat?.current(slot) || p?.weaponId || p?.equip?.wpnPrimary || p?.equip?.wpnSecondary || p?.equip?.wpnMelee || matchData().defaultLoadout?.primary || 0 };
       },
       damage: (slot, amount) => this.core.movementDamage(slot, amount),
-      position: (slot, feet) => this.core.setMovementPosition(slot, feet),
+      position: (slot, feet, crouching) => this.core.setMovementPosition(slot, feet, crouching),
       send: (s, bytes) => { this.armCombat(s.slot,s.generation);this.publishVisibility();for (const p of this.peers.values()) if(this.visibility?.canSee(p.slot,s.slot))p.connection.send(bytes, false); },
       failed: error => { log(`match ${key}: movement unavailable: ${error instanceof Error ? error.message : String(error)}`); queueMicrotask(() => { opts.onMovementError?.(); matchEnd(uid, seed, 'MOVEMENT_UNAVAILABLE'); }); },
     });
